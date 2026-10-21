@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Background Gradient -->
+    <linearGradient id="bgGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+
+    <!-- Accent Gradient (Cyan to Indigo) -->
+    <linearGradient id="accentGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+
+    <!-- Card Fill -->
+    <linearGradient id="cardGradient" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Main Tile Outer Body -->
+  <rect x="32" y="32" width="448" height="448" rx="96" fill="url(#bgGradient)"/>
+  <rect x="32" y="32" width="448" height="448" rx="96" fill="none" stroke="#334155" stroke-width="4"/>
+
+  <!-- Split Screen Window -->
+  <rect x="80" y="80" width="352" height="352" rx="36" fill="url(#cardGradient)" stroke="#475569" stroke-width="3"/>
+  
+  <!-- Split Pane Divider -->
+  <line x1="256" y1="80" x2="256" y2="432" stroke="#475569" stroke-width="3" stroke-dasharray="10 8"/>
+
+  <!-- LEFT PANE: Editor (Markdown 'M') -->
+  <path d="M 120 280 V 196 L 156 236 L 192 196 V 280" fill="none" stroke="#F8FAFC" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  
+  <!-- Pencil / Edit Indicator Badge -->
+  <circle cx="156" cy="344" r="24" fill="#0F172A" stroke="#38BDF8" stroke-width="3"/>
+  <path d="M 148 352 L 164 336 M 156 352 H 164" stroke="#38BDF8" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- RIGHT PANE: Viewer (Rendered Output & Arrow) -->
+  <!-- Down Arrow (Classic MD Symbol) -->
+  <path d="M 352 196 V 260 M 330 240 L 352 262 L 374 240" fill="none" stroke="url(#accentGradient)" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Formatted Preview Lines -->
+  <rect x="296" y="296" width="72" height="12" rx="6" fill="url(#accentGradient)"/>
+  <rect x="296" y="322" width="112" height="10" rx="5" fill="#94A3B8"/>
+  <rect x="296" y="342" width="88" height="10" rx="5" fill="#64748B"/>
+</svg>

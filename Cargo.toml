@@ -1,0 +1,30 @@
+[package]
+name = "md-editor"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Markdown editor core (axum router) linked into the MD Editor XPC service"
+
+[lib]
+name = "md_editor"
+crate-type = ["staticlib", "rlib"]
+doctest = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "time", "sync", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rust-embed = { version = "8", features = ["debug-embed"] }
+percent-encoding = "2"
+# File-type icons (Nerd Font glyph + colour) for the macOS app's tab bar, served by /api/fileicon.
+devicons = "0.6.13"
+# Git-style line + word diff for the Compare view
+similar = { version = "3.2.0", features = ["inline"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

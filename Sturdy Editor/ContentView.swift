@@ -1,17 +1,180 @@
 import SwiftUI
-import Playgrounds
+import WebKit
 
 struct ContentView: View {
+
+    var viewModel: BrowserViewModel
+
+    @State private var windowWidth: CGFloat = 900          // matches minWidth, avoids a 0-width first frame
+    private let otherToolbarItemsWidth: CGFloat = 200   // was 260: now also covers the spacer + button
+
     var body: some View {
-        Text("Hello, world!")
-            .padding()
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 0) {
+                VStack {}
+                    .fileDropTarget { viewModel.open(fileURLs: $0) }       // native drop: real file paths
+                Divider()
+
+                // Exactly one WebView is mounted, and only the selected tab owns a WebPage at all
+                // (background tabs are suspended, see BrowserTab), so the app has one web process.
+                ZStack(alignment: .topTrailing) {
+                    if let tab = viewModel.selectedTab {
+                        if let page = tab.page {
+                            WebView(page)
+                                .id(tab.uuid)
+                                .webViewBackForwardNavigationGestures(.disabled)
+                                .webViewMagnificationGestures(.disabled)
+                                .webViewLinkPreviews(.disabled)
+                                .webViewElementFullscreenBehavior(.disabled)
+                                .scrollBounceBehavior(.basedOnSize)
+                        }
+
+                        // A file is being dragged over the page: catch it natively (real path).
+                        if tab.fileDragActive {
+                            FileDropOverlay(
+                                onDrop: { urls in
+                                    tab.fileDragActive = false
+                                    viewModel.open(fileURLs: urls)
+                                },
+                                onCancel: { tab.fileDragActive = false }
+                            )
+                        }
+
+                        if tab.loadFailed {
+                            LoadFailedView(tab: tab)
+                        }
+
+                        if tab.isFindBarVisible {
+                            FindBarView(tab: tab)
+                                .padding(12)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+                    }
+                }
+                .animation(.easeOut(duration: 0.15), value: viewModel.selectedTab?.isFindBarVisible)
+            }.background(WindowToolbarInstaller(viewModel: viewModel))
+        }
+        .frame(minWidth: 900, minHeight: 600)
+        .task {
+            // A file from Finder/Terminal may be about to create the first tab; wait a moment
+            // before falling back to a blank one.
+            try? await Task.sleep(for: .milliseconds(400))
+            viewModel.ensureAtLeastOneTab()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .newTabRequested)) { _ in
+            viewModel.addTab()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openFileRequested)) { _ in
+            viewModel.openWithPicker()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .closeTabRequested)) { _ in
+            viewModel.closeSelectedTab()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .nextTabRequested)) { _ in
+            viewModel.selectNextTab()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .previousTabRequested)) { _ in
+            viewModel.selectPreviousTab()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jumpToTabRequested)) { notification in
+            guard let index = notification.object as? Int else { return }
+            viewModel.selectTab(at: index)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .reloadRequested)) { _ in
+            viewModel.selectedTab?.reload()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .findRequested)) { _ in
+            viewModel.selectedTab?.showFindBar()
+        }
     }
 }
 
-#Preview {
-    ContentView()
+/// Shown when the helper server could not be started.
+private struct LoadFailedView: View {
+
+    var tab: BrowserTab
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 32))
+                .foregroundStyle(.orange)
+            Text("Could not start the editor")
+                .font(.headline)
+            Text(tab.loadError ?? "Unknown error")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+            Button("Try Again") { tab.reload() }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
 }
 
-#Playground {
-    _ = 1 + 2
+/// Floating "find in page" bar. Search-as-you-type forward, Return repeats forward,
+/// Escape closes.
+private struct FindBarView: View {
+
+    var tab: BrowserTab
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .font(.system(size: 11))
+
+            TextField("Find in page", text: Binding(
+                get: { tab.findQuery },
+                set: { newValue in
+                    tab.findQuery = newValue
+                    tab.performFind()
+                }
+            ))
+            .textFieldStyle(.plain)
+            .autocorrectionDisabled()
+            .frame(width: 160)
+            .focused($isFocused)
+            .onSubmit { tab.performFind() }
+            .onExitCommand { tab.hideFindBar() }
+
+            if tab.findHasNoMatch && !tab.findQuery.isEmpty {
+                Text("Not found")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            Divider().frame(height: 14)
+
+            Button(action: { tab.performFind(backwards: true) }) {
+                Image(systemName: "chevron.up")
+            }
+            .buttonStyle(.borderless)
+            .disabled(tab.findQuery.isEmpty)
+            .help("Previous match")
+
+            Button(action: { tab.performFind(backwards: false) }) {
+                Image(systemName: "chevron.down")
+            }
+            .buttonStyle(.borderless)
+            .disabled(tab.findQuery.isEmpty)
+            .help("Next match (↩)")
+
+            Button(action: { tab.hideFindBar() }) {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.borderless)
+            .help("Close (esc)")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator, lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
+        .onAppear { isFocused = true }
+    }
 }

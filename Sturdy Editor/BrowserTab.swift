@@ -1,0 +1,487 @@
+import UniformTypeIdentifiers
+import SwiftUI
+import WebKit
+import AppKit
+import Observation
+import os.log
+
+private let browserLog = Logger(subsystem: "com.mdeditor.app", category: "BrowserTab")
+
+/// One editor tab.
+///
+/// A tab is a lightweight record (id, last known title, last known state). Only the SELECTED tab
+/// owns a live `WebPage`; every other tab has `page == nil` and costs no web-content process at
+/// all. That is what keeps memory flat however many files are open: N tabs used to mean N WebKit
+/// processes, now there is one.
+///
+/// Each tab loads `/?tab=<uuid>`. The editor namespaces its cached draft / name / view / link by
+/// that id, so a tab that is re-created (after being in the background, or after a relaunch) finds
+/// its draft, name and file link exactly as they were.
+@Observable
+final class BrowserTab: NSObject, Identifiable {
+
+    /// Stable id: used for SwiftUI identity, restoring tabs, and the editor's per-tab cache.
+    let uuid: String
+    var id: String { uuid }
+
+    /// NavigationDeciding/DialogPresenting must be supplied at WebPage init time, so `self` can't
+    /// be passed directly — these forwarders hand every callback back to this tab.
+    private let navigationForwarder = NavigationForwarder()
+    private let dialogForwarder = DialogForwarder()
+
+    /// The live page, or nil while this tab is in the background.
+    private(set) var page: WebPage?
+    var isLive: Bool { page != nil }
+
+    private(set) var loadFailed: Bool = false
+    private(set) var loadError: String?
+
+    /// File this tab was opened with (absolute path as the server knows it). Duplicate detection
+    /// while the page is not live or still booting; the page itself is the source of truth.
+    private(set) var openedFile: String?
+    /// Handed to the page once (`?open=1&file=`); a later re-creation must not re-open it.
+    private var pendingOpenFile: String?
+
+    /// What the editor looked like when the page was last alive.
+    private struct Snapshot {
+        var title: String
+        var linkPath: String?
+        var isBlank = false
+    }
+    private var snapshot: Snapshot
+
+    var isFindBarVisible: Bool = false
+    var findQuery: String = ""
+    private(set) var findHasNoMatch: Bool = false
+
+    /// True while a file is being dragged over the page (shows the native drop overlay).
+    var fileDragActive: Bool = false
+
+    var title: String {
+        if let t = page?.title, !t.isEmpty { return t }
+        return snapshot.title
+    }
+    /// Title without the unsaved-changes bullet, e.g. "README.md". Used for the file-type icon.
+    var fileName: String { title.hasPrefix("• ") ? String(title.dropFirst(2)) : title }
+    var isLoading: Bool { page?.isLoading ?? false }
+
+    /// The editor prefixes the document title with "• " while there are unsaved changes.
+    var hasUnsavedChanges: Bool { title.hasPrefix("• ") }
+
+    private var loadTrackingTask: Task<Void, Never>?
+    private var suspendGeneration = 0
+
+    /// Watches the live page for a killed web-content process (crash, memory pressure).
+    private var crashWatchTask: Task<Void, Never>?
+    private var recentCrashes: [Date] = []
+
+    init(uuid: String = UUID().uuidString, openFile: String? = nil, title: String? = nil, linkPath: String? = nil) {
+        self.uuid = uuid
+        self.openedFile = openFile
+        self.pendingOpenFile = openFile
+        self.snapshot = Snapshot(
+            title: title ?? (openFile.map { ($0 as NSString).lastPathComponent } ?? "Markdown Editor"),
+            linkPath: linkPath ?? openFile
+        )
+        super.init()
+        navigationForwarder.tab = self
+        dialogForwarder.tab = self
+        // No page yet: BrowserViewModel activates the selected tab.
+    }
+
+    deinit {
+        browserLog.debug("BrowserTab deinit: \(self.uuid, privacy: .public)")
+    }
+
+    // MARK: - Live page lifecycle
+
+    /// Creates the page if the tab does not have one (idempotent).
+    func activate() {
+        suspendGeneration += 1                     // cancels a suspension that is still capturing state
+        guard page == nil else { return }
+
+        var configuration = WebPage.Configuration()
+        configuration.allowsAirPlayForMediaPlayback = false
+        // One shared persistent store: theme and per-tab drafts live in its localStorage.
+        configuration.websiteDataStore = .default()
+        configuration.allowsInlinePredictions = true
+        
+
+        // The editor is served by the Rust core in MDEditorHelper.xpc over XPC, never over TCP (see ServerManager).
+        if let scheme = URLScheme(ServerManager.scheme) {
+            configuration.urlSchemeHandlers[scheme] = LocalSchemeHandler()
+        }
+
+        // Native drag & drop bridge (see FileDrop.swift).
+        let controller = configuration.userContentController
+        controller.addUserScript(WKUserScript(source: dragBridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        controller.add(DragMessageHandler { [weak self] in self?.fileDragActive = true }, name: dragMessageName)
+
+        page = WebPage(
+            configuration: configuration,
+            navigationDecider: navigationForwarder,
+            dialogPresenter: dialogForwarder
+        )
+        if let page { watchForCrash(page) }
+        start()
+    }
+
+    /// `WebPage.navigations` reports every navigation of the page and fails with
+    /// `.webContentProcessTerminated` when the web-content process dies. The page is then blank and
+    /// nothing reloads it, so it is re-created here: the editor restores the draft it saved in web
+    /// storage (same `?tab=` id). Gives up after 3 crashes within 30 s (no endless reload loop) and
+    /// shows the normal "Try Again" screen instead.
+    private func watchForCrash(_ watched: WebPage) {
+        crashWatchTask?.cancel()
+        crashWatchTask = Task { [weak self, weak watched] in
+            guard let watched else { return }
+            do {
+                for try await _ in watched.navigations {
+                    if Task.isCancelled { return }
+                }
+            } catch WebPage.NavigationError.webContentProcessTerminated {
+                guard !Task.isCancelled else { return }
+                self?.recoverFromCrash(of: watched)
+            } catch {
+                // Any other failure is a failed navigation, handled where it was started.
+            }
+        }
+    }
+
+    private func recoverFromCrash(of crashed: WebPage) {
+        guard page === crashed else { return }       // tab was suspended / closed meanwhile
+        let now = Date()
+        recentCrashes = recentCrashes.filter { now.timeIntervalSince($0) < 30 } + [now]
+        browserLog.error("Web content process terminated (tab \(self.uuid, privacy: .public), \(self.recentCrashes.count) recent)")
+        tearDownPage()
+        if recentCrashes.count >= 3 {
+            loadFailed = true
+            loadError = "The page keeps crashing."
+            return
+        }
+        activate()
+    }
+
+    /// Frees the page (and with it the tab's web-content process). The editor's draft is written to
+    /// web storage first, and the state other code needs (title, file, blank?) is remembered.
+    /// `isSelected` is checked after the async capture: if the tab was selected again meanwhile,
+    /// nothing is torn down.
+    func suspend(unless isSelected: @escaping () -> Bool) async {
+        guard let live = page else { return }
+        let generation = suspendGeneration
+        let captured = await capture(from: live)
+        guard generation == suspendGeneration, page === live, !isSelected() else { return }
+        snapshot = captured
+        tearDownPage()
+    }
+
+    /// Final cleanup when the tab is closed.
+    func invalidate() {
+        suspendGeneration += 1
+        tearDownPage()
+    }
+
+    private func tearDownPage() {
+        crashWatchTask?.cancel()
+        crashWatchTask = nil
+        loadTrackingTask?.cancel()
+        loadTrackingTask = nil
+        page?.stopLoading()
+        page = nil
+        fileDragActive = false
+        isFindBarVisible = false
+        findQuery = ""
+    }
+
+    /// Flushes the editor's debounced draft save, then reads what the rest of the app needs.
+    private func capture(from live: WebPage) async -> Snapshot {
+        var s = snapshot
+        if !live.title.isEmpty { s.title = live.title }
+        if !live.isLoading {
+            _ = try? await live.callJavaScript("if (window.mdEditorFlush) window.mdEditorFlush(); return true")
+            if let path = try? await live.callJavaScript("return window.mdEditorLinkPath ? window.mdEditorLinkPath() : null") as? String {
+                s.linkPath = path
+            } else {
+                s.linkPath = nil
+            }
+            s.isBlank = (try? await live.callJavaScript("return window.mdEditorIsBlank ? window.mdEditorIsBlank() : false")) as? Bool == true
+        }
+        return s
+    }
+
+    // MARK: - Loading
+
+    private func start() {
+        guard let page else { return }
+        loadFailed = false
+        loadError = nil
+        loadTrackingTask?.cancel()
+        loadTrackingTask = Task { [weak self, weak page] in
+            guard let self, let page else { return }
+            do {
+                try await ServerManager.shared.ensureRunning()
+                if Task.isCancelled { return }
+                guard let url = self.makeURL() else { return }
+                for try await _ in page.load(URLRequest(url: url)) {
+                    if Task.isCancelled { return }
+                }
+            } catch WebPage.NavigationError.pageClosed {
+                // Tab closed mid-navigation.
+            } catch {
+                browserLog.error("Load failed: \(error.localizedDescription, privacy: .public)")
+                self.loadFailed = true
+                self.loadError = error.localizedDescription
+            }
+        }
+    }
+
+    private func makeURL() -> URL? {
+        var s = "\(ServerManager.scheme)://\(ServerManager.host)/?tab=\(uuid)"
+        if let file = pendingOpenFile {
+            pendingOpenFile = nil                    // only the first load opens it
+            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+            let encoded = file.addingPercentEncoding(withAllowedCharacters: allowed) ?? file
+            s += "&open=1&file=\(encoded)"
+        }
+        return URL(string: s)
+    }
+
+    func reload() {
+        // A reload must not re-open the file handed over at creation; the page already linked it.
+        if page == nil { activate() }
+        else if loadFailed { start() }
+        else { page?.reload() }
+    }
+
+    func stop() { page?.stopLoading() }
+
+    // MARK: - Page bridge
+
+    /// Absolute path of the file linked in the editor right now (nil: unlinked, or page not ready).
+    func currentFilePath() async -> String? {
+        guard let page else { return snapshot.linkPath }
+        for _ in 0..<20 where page.isLoading {            // wait for a booting page, up to 2 s
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        let result = try? await page.callJavaScript(
+            "return window.mdEditorLinkPath ? window.mdEditorLinkPath() : null"
+        )
+        return result as? String
+    }
+
+    /// True for an untouched new document: not linked to a file, not edited, still the sample text.
+    func isBlankDocument() async -> Bool {
+        guard let page else { return snapshot.isBlank }
+        for _ in 0..<20 where page.isLoading {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        let result = try? await page.callJavaScript(
+            "return window.mdEditorIsBlank ? window.mdEditorIsBlank() : false"
+        )
+        return result as? Bool == true
+    }
+
+    /// Loads `path` (already approved with the helper, see `ServerManager.registerFile`) into this
+    /// tab's editor in place, replacing whatever it shows. Works on the identity of the tab, not on
+    /// a new one: its position, id and per-tab cache stay as they are.
+    func openFile(_ path: String) async {
+        openedFile = path
+        snapshot.linkPath = path
+        snapshot.title = (path as NSString).lastPathComponent
+        snapshot.isBlank = false
+
+        // Suspended (background) tab: the next activation opens it through `?open=1&file=`.
+        guard page != nil else { pendingOpenFile = path; return }
+
+        // The page defines `mdEditorOpenFile` only once it has finished booting (link restored,
+        // server found), so wait for that instead of racing the boot sequence.
+        for _ in 0..<100 {
+            guard let live = page else { pendingOpenFile = path; return }
+            if !live.isLoading,
+               (try? await live.callJavaScript("return typeof window.mdEditorOpenFile === 'function'")) as? Bool == true {
+                _ = try? await live.callJavaScript("return await window.mdEditorOpenFile(path)", arguments: ["path": path])
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        // The editor never became ready (e.g. the helper failed to start): load it fresh, with the file.
+        pendingOpenFile = path
+        start()
+    }
+
+    /// Removes this tab's cached draft from web storage. Called when the user closes the tab.
+    /// Needs a live page (storage is reached through one); a background tab is woken for it.
+    func clearStoredState() async {
+        if page == nil { activate() }
+        guard let page else { return }
+        for _ in 0..<50 where page.isLoading {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        _ = try? await page.callJavaScript(
+            """
+            const suffix = '.' + tab;
+            for (const k of Object.keys(localStorage)) { if (k.endsWith(suffix)) localStorage.removeItem(k); }
+            return true
+            """,
+            arguments: ["tab": uuid]
+        )
+    }
+
+    /// Last known title / linked file, for restoring the tab strip after a relaunch.
+    var rememberedTitle: String { title }
+    var rememberedLinkPath: String? { snapshot.linkPath }
+
+// MARK: - Find in page
+
+    func showFindBar() { isFindBarVisible = true }
+
+    func hideFindBar() {
+        isFindBarVisible = false
+        findQuery = ""
+        findHasNoMatch = false
+        clearFindHighlight()
+    }
+
+    func performFind(backwards: Bool = false) {
+        let query = findQuery
+        guard !query.isEmpty else {
+            findHasNoMatch = false
+            clearFindHighlight()
+            return
+        }
+        // window.find(string, caseSensitive, backwards, wrapAround, wholeWord, searchInFrames, showDialog)
+        // callJavaScript evaluates a function body, so the value has to be returned explicitly.
+        // The query travels as an argument, never spliced into the script text.
+        let js = "return window.find(query, false, backwards, true, false, true, false)"
+        Task { [weak self] in
+            let result = try? await self?.page?.callJavaScript(js, arguments: ["query": query, "backwards": backwards])
+            self?.findHasNoMatch = (result as? Bool) == false
+        }
+    }
+
+    private func clearFindHighlight() {
+        Task { [weak self] in
+            _ = try? await self?.page?.callJavaScript("window.getSelection().removeAllRanges(); return true")
+        }
+    }
+}
+
+// MARK: - Navigation
+
+/// The editor is one page. Anything that leaves it — links in the preview, `window.open` /
+/// `target="_blank"` — goes to the default browser instead of replacing or cloning a tab.
+/// `action.target == nil` is how a new-window request shows up on WebPage.
+private final class NavigationForwarder: WebPage.NavigationDeciding {
+    weak var tab: BrowserTab?
+
+    func decidePolicy(
+        for action: WebPage.NavigationAction,
+        preferences: inout WebPage.NavigationPreferences
+    ) async -> WKNavigationActionPolicy {
+        guard let url = action.request.url else { return .allow }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == ServerManager.scheme {
+            // The editor itself. A new-window request (e.g. an image opened from the preview) opens
+            // the real file in its default app: the custom scheme means nothing outside this app.
+            if action.target == nil {
+                if url.path.hasPrefix("/media/") {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: String(url.path.dropFirst("/media".count))))
+                }
+                return .cancel
+            }
+            return .allow
+        }
+        guard scheme == "http" || scheme == "https" else { return .allow }   // about:, blob:, data:
+
+        // Everything on the web goes to the default browser.
+        NSWorkspace.shared.open(url)
+        return .cancel
+    }
+}
+
+// MARK: - JS dialogs (alert/confirm/prompt)
+
+private final class DialogForwarder: WebPage.DialogPresenting {
+    weak var tab: BrowserTab?
+
+    func handleJavaScriptAlert(message: String, initiatedBy frame: WebPage.FrameInfo) async {
+        let alert = makeAlert(informativeText: message, style: .informational)
+        alert.addButton(withTitle: "OK")
+        _ = await present(alert)
+    }
+
+    func handleJavaScriptConfirm(
+        message: String,
+        initiatedBy frame: WebPage.FrameInfo
+    ) async -> WebPage.JavaScriptConfirmResult {
+        let alert = makeAlert(informativeText: message, style: .warning)
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        return await present(alert) == .alertFirstButtonReturn ? .ok : .cancel
+    }
+
+    func handleJavaScriptPrompt(
+        message: String,
+        defaultText: String?,
+        initiatedBy frame: WebPage.FrameInfo
+    ) async -> WebPage.JavaScriptPromptResult {
+        let alert = makeAlert(informativeText: message, style: .informational)
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+
+        let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        textField.stringValue = defaultText ?? ""
+        alert.accessoryView = textField
+        alert.window.initialFirstResponder = textField
+
+        let response = await present(alert)
+        return response == .alertFirstButtonReturn ? .ok(textField.stringValue) : .cancel
+    }
+
+    func handleFileInputPrompt(
+        parameters: WKOpenPanelParameters,
+        initiatedBy frame: WebPage.FrameInfo
+    ) async -> WebPage.FileInputPromptResult {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canCreateDirectories = false
+        panel.message = "Choose a file"
+
+        guard await present(panel) == .OK else { return .cancel }
+        return .selected(panel.urls)
+    }
+
+    @MainActor
+    private func present(_ panel: NSOpenPanel) async -> NSApplication.ModalResponse {
+        guard let window = NSApp.keyWindow ?? NSApp.windows.first else {
+            return panel.runModal()
+        }
+        return await withCheckedContinuation { continuation in
+            panel.beginSheetModal(for: window) { response in
+                continuation.resume(returning: response)
+            }
+        }
+    }
+
+    private func makeAlert(informativeText: String, style: NSAlert.Style) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = tab?.title ?? "Markdown Editor"
+        alert.informativeText = informativeText
+        alert.alertStyle = style
+        return alert
+    }
+
+    @MainActor
+    private func present(_ alert: NSAlert) async -> NSApplication.ModalResponse {
+        guard let window = NSApp.keyWindow ?? NSApp.windows.first else {
+            return alert.runModal()
+        }
+        return await withCheckedContinuation { continuation in
+            alert.beginSheetModal(for: window) { response in
+                continuation.resume(returning: response)
+            }
+        }
+    }
+}

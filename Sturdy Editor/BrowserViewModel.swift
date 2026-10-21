@@ -1,0 +1,311 @@
+import SwiftUI
+import Observation
+import AppKit
+
+/// Owns the collection of tabs and which one is active. UI only talks to this class.
+///
+/// Open tabs are remembered across launches (ids only; each tab's draft lives in the editor's own
+/// per-tab cache), so quitting the app never loses unsaved text.
+@Observable
+final class BrowserViewModel {
+
+    private(set) var tabs: [BrowserTab] = []
+    var selectedTabID: String? {
+        didSet {
+            persist()
+            reconcileLivePages()
+        }
+    }
+
+    private static let tabsKey = "openTabIDs"
+    private static let selectedKey = "selectedTabID"
+    private static let titlesKey = "openTabTitles"
+    private static let filesKey = "openTabFiles"
+
+    init() {
+        let defaults = UserDefaults.standard
+        let ids = defaults.stringArray(forKey: Self.tabsKey) ?? []
+        let titles = defaults.dictionary(forKey: Self.titlesKey) as? [String: String] ?? [:]
+        let files = defaults.dictionary(forKey: Self.filesKey) as? [String: String] ?? [:]
+        tabs = ids.map { BrowserTab(uuid: $0, title: titles[$0], linkPath: files[$0]) }
+        let selected = defaults.string(forKey: Self.selectedKey)
+        selectedTabID = tabs.contains(where: { $0.uuid == selected }) ? selected : tabs.first?.uuid
+        reconcileLivePages()      // property observers do not run inside init
+    }
+
+    /// How many recently used tabs keep their live page besides the selected one. Switching
+    /// between them is instant (no process start, no reload). 0 = old behaviour (one live page).
+    /// Each live page is one web-content process, so keep this small: memory is bounded by
+    /// `1 + warmTabLimit` processes, however many tabs are open.
+    private static let warmTabLimit = 1
+
+    /// Tab ids, most recently selected first.
+    @ObservationIgnored private var recentIDs: [String] = []
+
+    /// The selected tab always has a live WebPage. The `warmTabLimit` most recently used tabs
+    /// keep theirs; every other tab is suspended: the editor's draft is already in web storage
+    /// and the tab is rebuilt from it when selected again.
+    private func reconcileLivePages() {
+        if let id = selectedTabID {
+            recentIDs.removeAll { $0 == id }
+            recentIDs.insert(id, at: 0)
+        }
+        let keep = Set(recentIDs.prefix(1 + Self.warmTabLimit))
+        for tab in tabs {
+            if tab.uuid == selectedTabID {
+                tab.activate()
+            } else if !keep.contains(tab.uuid), tab.isLive {
+                Task { [weak self, weak tab] in
+                    guard let tab else { return }
+                    await tab.suspend(unless: { self?.selectedTabID == tab.uuid })
+                    self?.persist()           // refresh remembered titles
+                }
+            }
+        }
+    }
+
+    var selectedTab: BrowserTab? {
+        guard let selectedTabID else { return nil }
+        return tabs.first { $0.uuid == selectedTabID }
+    }
+
+    func persist() {
+        let defaults = UserDefaults.standard
+        defaults.set(tabs.map(\.uuid), forKey: Self.tabsKey)
+        defaults.set(selectedTabID, forKey: Self.selectedKey)
+        defaults.set(Dictionary(uniqueKeysWithValues: tabs.map { ($0.uuid, $0.rememberedTitle) }), forKey: Self.titlesKey)
+        defaults.set(Dictionary(uniqueKeysWithValues: tabs.compactMap { tab in tab.rememberedLinkPath.map { (tab.uuid, $0) } }), forKey: Self.filesKey)
+    }
+
+    // MARK: - Tabs
+
+    @discardableResult
+    func addTab(openFile: String? = nil) -> BrowserTab {
+        let tab = BrowserTab(openFile: openFile)
+        tabs.append(tab)
+        selectedTabID = tab.uuid
+        return tab
+    }
+
+    /// Called shortly after launch: a file handed over by Finder/Terminal may already have created
+    /// a tab, in which case no blank one is wanted.
+    func ensureAtLeastOneTab() {
+        if tabs.isEmpty, !openRequested { addTab() }
+    }
+
+    /// Set the moment any file-open request arrives (before the helper has even answered), so the
+    /// launch fallback above never adds a blank document next to a file the app was started with.
+    private var openRequested = false
+
+    /// Closes a tab, asking first when the editor still has unsaved changes.
+    func closeTab(_ tab: BrowserTab) {
+        Task {
+            if tab.hasUnsavedChanges, !confirmDiscard(tab) { return }
+            await tab.clearStoredState()          // drop its cached draft
+            removeTab(tab)
+        }
+    }
+
+    private func removeTab(_ tab: BrowserTab) {
+        guard let index = tabs.firstIndex(where: { $0.uuid == tab.uuid }) else { return }
+        tab.invalidate()
+        recentIDs.removeAll { $0 == tab.uuid }
+        let wasSelected = selectedTabID == tab.uuid
+        tabs.remove(at: index)
+
+        if tabs.isEmpty {
+            addTab()                              // always keep one tab, like a browser
+        } else if wasSelected {
+            selectedTabID = tabs[min(index, tabs.count - 1)].uuid
+        } else {
+            persist()
+        }
+    }
+
+    private func confirmDiscard(_ tab: BrowserTab) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Close “\(tab.title.replacingOccurrences(of: "• ", with: ""))” without saving?"
+        alert.informativeText = "This tab has unsaved changes. They will be lost."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Close Without Saving")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    func closeSelectedTab() {
+        guard let tab = selectedTab else { return }
+        closeTab(tab)
+    }
+
+    func selectTab(_ tab: BrowserTab) { selectedTabID = tab.uuid }
+
+    /// 0-based index, used for ⌘1...⌘9.
+    func selectTab(at index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        selectedTabID = tabs[index].uuid
+    }
+
+    func selectNextTab() { moveSelection(by: 1) }
+    func selectPreviousTab() { moveSelection(by: -1) }
+
+    private func moveSelection(by offset: Int) {
+        guard let selectedTabID,
+              let index = tabs.firstIndex(where: { $0.uuid == selectedTabID }),
+              !tabs.isEmpty else { return }
+        self.selectedTabID = tabs[(index + offset + tabs.count) % tabs.count].uuid
+    }
+
+    // MARK: - Files handed over by Finder / `open -a "MD Editor" file.md`
+
+    private var openQueue: [URL] = []
+    private var isDraining = false
+
+    /// Every file gets its own tab. A file that is already open is brought to the front instead of
+    /// being opened twice, because two tabs saving to one file would overwrite each other.
+    func open(fileURLs: [URL]) {
+        openQueue.append(contentsOf: fileURLs.filter(\.isFileURL))
+        openRequested = true
+        guard !isDraining else { return }
+        isDraining = true
+        Task {
+            while !openQueue.isEmpty {
+                await openOne(openQueue.removeFirst())
+            }
+            isDraining = false
+            openRequested = false
+            ensureAtLeastOneTab()           // every open failed and nothing else is showing
+        }
+    }
+
+    private func openOne(_ url: URL) async {
+        guard let path = await register(url) else { return }
+        if let existing = await tab(showing: path) {
+            selectTab(existing)
+            return
+        }
+        let opened = addTab(openFile: path)
+        await removeBlankTabs(except: opened)
+    }
+
+    /// Approves the file with the helper and returns the path the helper will use; alerts and
+    /// returns nil when it refuses (unsupported type, unreadable, ...).
+    private func register(_ url: URL) async -> String? {
+        do {
+            return try await ServerManager.shared.registerFile(url.standardizedFileURL.path)
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Could not open \(url.lastPathComponent)"
+            alert.informativeText = error.localizedDescription
+            alert.alertStyle = .warning
+            alert.runModal()
+            return nil
+        }
+    }
+
+    /// The tab that already has `path` open, if any.
+    private func tab(showing path: String, excluding skip: BrowserTab? = nil) async -> BrowserTab? {
+        for tab in tabs where tab.uuid != skip?.uuid {
+            let current = await tab.currentFilePath()
+            if current == path || (current == nil && tab.openedFile == path) { return tab }
+        }
+        return nil
+    }
+
+    // MARK: - Toolbar "+" and ⌘O: new placeholder tab + native Open panel
+
+    @ObservationIgnored private var isPicking = false
+
+    /// 1. The selected tab is still the untouched placeholder → reuse it. Otherwise add a new
+    ///    placeholder tab. 2. Show the native Open panel. 3. On a pick, the file replaces the
+    ///    placeholder in that tab (Compare included) and the app comes to the front. On Cancel the
+    ///    placeholder tab simply stays, like a new browser tab.
+    /// A file that is already open in another tab is selected instead of being opened twice.
+    @MainActor
+    func openWithPicker() {
+        guard !isPicking else { return }          // the panel is already up
+        isPicking = true
+        Task {
+            defer { isPicking = false }
+
+            let target: BrowserTab
+            var created = false
+            if let current = selectedTab, await current.isBlankDocument(), !current.hasUnsavedChanges {
+                target = current                   // already the placeholder: don't add another one
+            } else {
+                target = addTab()
+                created = true
+            }
+
+            guard let url = await Self.chooseFile() else { return }     // cancelled
+            guard let path = await register(url) else { return }
+
+            if let existing = await tab(showing: path, excluding: target) {
+                if created {                       // the placeholder this click added has no use now
+                    await target.clearStoredState()
+                    selectTab(existing)
+                    removeTab(target)
+                } else {
+                    selectTab(existing)
+                }
+            } else {
+                selectTab(target)
+                await target.openFile(path)
+            }
+            Self.bringAppForward()
+        }
+    }
+
+    /// The system Open panel as a sheet on the main window (modal when there is none). Nothing is
+    /// filtered: the helper rejects unsupported types with a clear message, as for Finder opens.
+    @MainActor
+    private static func chooseFile() async -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.message = "Choose the Markdown file to edit"
+        panel.prompt = "Open"
+
+        NSApp.activate()
+        guard let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.canBecomeMain }) else {
+            return panel.runModal() == .OK ? panel.url : nil
+        }
+        let response = await withCheckedContinuation { continuation in
+            panel.beginSheetModal(for: window) { continuation.resume(returning: $0) }
+        }
+        return response == .OK ? panel.url : nil
+    }
+
+    @MainActor
+    private static func bringAppForward() {
+        NSApp.activate()
+        NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+    }
+
+    /// An empty "untitled" document (a restored or default blank tab) has nothing to lose, so a file
+    /// opened from outside replaces it instead of sitting next to it.
+    private func removeBlankTabs(except keep: BrowserTab) async {
+        for tab in tabs where tab.uuid != keep.uuid {
+            guard await tab.isBlankDocument(), !tab.hasUnsavedChanges else { continue }
+            await tab.clearStoredState()
+            removeTab(tab)
+        }
+    }
+
+    func reorderTab(from sourceID: String, to destinationID: String) {
+        guard
+            let sourceIndex = tabs.firstIndex(where: { $0.uuid == sourceID }),
+            let destinationIndex = tabs.firstIndex(where: { $0.uuid == destinationID }),
+            sourceIndex != destinationIndex
+        else {
+            return
+        }
+
+        var reorderedTabs = tabs
+        let movingTab = reorderedTabs.remove(at: sourceIndex)
+        reorderedTabs.insert(movingTab, at: destinationIndex)
+
+        tabs = reorderedTabs
+    }
+}

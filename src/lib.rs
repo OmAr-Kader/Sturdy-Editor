@@ -1,0 +1,84 @@
+//! Markdown Editor - in-process server core.
+//!
+//! MD Editor.app talks to this code through an XPC service (`MDEditorHelper.xpc`). There is no
+//! TCP port, no Unix socket and no child process: the axum `Router` is built once and each
+//! request the app forwards is run through it directly (`tower::ServiceExt::oneshot`). The XPC
+//! service links this crate as a static library and calls the C functions in [`ffi`].
+//!
+//! Safety: only `.md`/code/text files inside the root folder (plus files the user picked in the
+//! native dialog or opened from Finder) can be read or written, and every request must carry the
+//! page's own Host/Origin (`mdeditor://app`).
+mod api;
+mod assets;
+mod diff;
+pub mod ffi;
+mod media;
+mod paths;
+mod resolve;
+
+use axum::extract::{Request, State};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::Router;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+pub struct AppState {
+    pub root: PathBuf,
+    /// Files the user explicitly chose in the OS dialog may live outside `root`; nothing else may.
+    pub approved: Mutex<HashSet<PathBuf>>,
+    /// More folders (e.g. /Volumes for external drives).
+    pub extra_roots: Vec<PathBuf>,
+    /// Last file handed over by MD Editor.app (Finder: Open With / drop on the icon). Persisted.
+    pub last_open: Mutex<Option<PathBuf>>,
+    /// Secret the app presents when it reports the result of a native file dialog. Never sent to
+    /// the web page. Empty = dialogs disabled.
+    pub native_token: String,
+}
+
+async fn fallback(State(_st): State<Arc<AppState>>, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    if path.starts_with("/api/") {
+        return api::not_found(&req);
+    }
+    assets::serve(req.method(), &path)
+}
+
+pub fn router(st: Arc<AppState>) -> Router {
+    let guarded = Router::new()
+        .route("/api/ping", get(api::ping))
+        .route("/api/stats", post(api::stats))
+        .route("/api/export", post(api::export))
+        .route("/api/resolve", post(api::resolve_file))
+        .route("/api/pick", post(api::pick))
+        .route("/api/picksave", post(api::pick_save))
+        .route("/api/allow", post(api::allow))
+        .route("/api/open", post(api::open_file))
+        .route("/api/last", post(api::last_open))
+        .route("/api/fileicon", post(api::file_icon))
+        .route("/api/read", post(api::read))
+        .route("/api/ls", post(api::ls))
+        .route("/api/diff", post(api::diff))
+        .route("/api/save", post(api::save))
+        .route("/api/saveas", post(api::save_as))
+        .route_layer(axum::middleware::from_fn(api::guard_mw));
+    Router::new()
+        .route("/api/hello", get(api::hello))
+        .route("/media/{*p}", get(media::serve))
+        .merge(guarded)
+        .fallback(fallback)
+        .method_not_allowed_fallback(fallback)
+        .with_state(st)
+}
+
+/// Builds the shared state from the app's configuration.
+pub(crate) fn make_state(root: PathBuf, extra_roots: Vec<PathBuf>, native_token: String) -> Arc<AppState> {
+    Arc::new(AppState {
+        root,
+        approved: Mutex::new(api::load_allowed()),
+        extra_roots,
+        last_open: Mutex::new(api::load_last()),
+        native_token,
+    })
+}

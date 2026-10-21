@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Markdown Editor</title>
+  <link rel="icon" type="image/png" href="/favicon.png">
+  <link rel="apple-touch-icon" href="/favicon.png">
+  <script>
+    // Apply saved/system theme before first paint to avoid a flash
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem('mdEditor.theme'); } catch (e) {}
+      if (!t) t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app" id="app" data-view="split">
+    <header class="bar">
+      <div class="file">
+        <input id="docName" class="name" value="untitled" aria-label="File name" spellcheck="true" autocomplete="on" autocorrect="on" autocapitalize="sentences" writingsuggestions="true">
+        <span class="ext">.md</span>
+        <span id="link" class="link off" role="button" tabindex="0">Not linked</span>
+      </div>
+
+      <div class="seg" role="group" aria-label="View mode">
+        <button type="button" data-view="edit" aria-pressed="false">Edit</button>
+        <button type="button" data-view="split" aria-pressed="true">Split</button>
+        <button type="button" data-view="compare" aria-pressed="false" title="Edits on the left, the file on disk on the right">Compare</button>
+        <button type="button" data-view="preview" aria-pressed="false">Preview</button>
+      </div>
+
+      <div class="actions">
+        <label class="sel" title="Wrap selection in a fenced code block">
+          <span class="sr">Insert code block</span>
+          <select id="fence">
+            <option value="">Code block</option>
+            <option value="sql">SQL</option>
+            <option value="rust">Rust</option>
+            <option value="kotlin">Kotlin</option>
+            <option value="swift">Swift</option>
+            <option value="java">Java</option>
+            <option value="typescript">TypeScript</option>
+            <option value="javascript">JavaScript</option>
+            <option value="json">JSON</option>
+            <option value="bash">Bash</option>
+            <option value="yaml">YAML</option>
+            <option value="toml">TOML</option>
+            <option value="dart">Dart</option>
+            <option value="python">Python</option>
+            <option value="go">Go</option>
+            <option value="c">C</option>
+            <option value="css">CSS</option>
+            <option value="markup">HTML</option>
+            <option value="diff">Diff</option>
+            <option value="plain">Plain</option>
+          </select>
+        </label>
+        <button type="button" id="btnSave" class="primary" title="Overwrites the file you opened or dropped (Ctrl/Cmd+S)">Save .md</button>
+        <button type="button" id="btnSaveAs" hidden title="Choose a new file (Ctrl/Cmd+Shift+S)">Save as…</button>
+        <button type="button" id="btnExport" title="Download a standalone, highlighted HTML file">Export HTML</button>
+        <button type="button" id="btnTheme" aria-label="Toggle light and dark theme" title="Toggle theme">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.4 5.4 0 0 1-4.4 2.26 5.4 5.4 0 0 1-5.4-5.4c0-1.81.89-3.42 2.26-4.4A9.1 9.1 0 0 0 12 3Z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="panes" id="panes">
+      <section class="pane pane-edit" aria-label="Markdown source">
+        <div class="editor-wrap">
+          <div id="dl" aria-hidden="true"><div id="dlin"></div></div>
+          <pre id="hl" aria-hidden="true"></pre>
+          <textarea id="editor" spellcheck="true" writingsuggestions="true" aria-label="Markdown source"
+                    placeholder="Write Markdown here…"></textarea>
+        </div>
+      </section>
+      <section class="pane pane-preview" id="previewPane" aria-label="Preview">
+        <article id="preview" class="prose"></article>
+      </section>
+      <section class="pane pane-compare" id="comparePane" aria-label="File on disk (original), read only">
+        <div class="pbar">
+          <span class="plabel" id="cmpLabel">On disk</span>
+          <button type="button" class="pcopy" id="cmpCopy" title="Copy the original (file on disk)">Copy</button>
+        </div>
+        <div id="cmp"></div>
+      </section>
+    </main>
+
+    <footer class="status">
+      <span id="stats">0 words</span>
+      <span class="hint">Ctrl/Cmd: <b>B</b> bold · <b>I</b> italic · <b>K</b> link · <b>E</b> inline code · <b>S</b> save · <b>Shift+S</b> save as · Tab indents</span>
+      <span id="saved">Autosave on</span>
+    </footer>
+
+    <section class="diag" id="diag" hidden aria-live="polite"></section>
+
+    <div class="drop" id="drop" aria-hidden="true">Drop a Markdown file to open it</div>
+  </div>
+
+  <script type="text/plain" id="sample">
+# Hello, fenced code
+
+Type on the left, see the result on the right. Everything runs in your browser — nothing is uploaded.
+
+Pick **Code block** in the toolbar to wrap a selection in a fence, or type the language yourself after the three backticks.
+
+## SQL
+
+```sql
+-- Top 5 customers by revenue this quarter
+SELECT c.id,
+       c.name,
+       SUM(o.total_cents) / 100.0 AS revenue
+FROM customers AS c
+JOIN orders AS o ON o.customer_id = c.id
+WHERE o.created_at >= date_trunc('quarter', now())
+GROUP BY c.id, c.name
+ORDER BY revenue DESC
+LIMIT 5;
+```
+
+## Rust
+
+```rust
+use std::collections::HashMap;
+
+#[derive(Debug, Clone)]
+struct User<'a> {
+    id: u64,
+    name: &'a str,
+}
+
+fn index<'a>(users: &[User<'a>]) -> HashMap<u64, &'a str> {
+    users.iter().map(|u| (u.id, u.name)).collect()
+}
+
+fn main() {
+    let users = vec![User { id: 1, name: "Ada" }, User { id: 2, name: "Linus" }];
+    println!("{:?}", index(&users));
+}
+```
+
+## Kotlin
+
+```kotlin
+@Composable
+fun Greeting(name: String, modifier: Modifier = Modifier) {
+    var clicks by remember { mutableStateOf(0) }
+    Button(onClick = { clicks++ }, modifier = modifier) {
+        Text("Hello, $name! Clicked $clicks times")
+    }
+}
+```
+
+## Swift
+
+```swift
+struct GreetingView: View {
+    let name: String
+    @State private var clicks = 0
+
+    var body: some View {
+        Button("Hello, \(name)! Clicked \(clicks) times") {
+            clicks += 1
+        }
+        .buttonStyle(.borderedProminent)
+    }
+}
+```
+
+## Everything else GitHub-flavored
+
+| Language | Fence tag | Aliases |
+| -------- | --------- | ------- |
+| Rust     | `rust`    | `rs`    |
+| Kotlin   | `kotlin`  | `kt`    |
+| Swift    | `swift`   |         |
+| SQL      | `sql`     | `psql`, `mysql` |
+
+- [x] Syntax highlighting with Prism
+- [x] Live preview, autosave, open and save `.md`
+- [ ] Your next idea
+
+> Unknown fence tags still render as a plain code block with a copy button.
+</script>
+
+  <script>window.Prism = { manual: true };</script>
+  <script src="vendor/prism.bundle.js"></script>
+  <script src="vendor/marked.umd.js"></script>
+  <script src="vendor/purify.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
