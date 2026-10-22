@@ -8,7 +8,7 @@ async function openHandedOver(file) {
   try { r = await api('/api/last', file ? { path: file } : {}, 8000); }
   catch (err) { setStatus(`Could not open the file from MD Editor: ${err.message}`, true); return; }
   if (!r.path) { setStatus('MD Editor did not hand over a file', true); return; }
-  if (dirty && link && !confirm(`You have unsaved changes in ${link.name}.\nOpen ${r.name} anyway?`)) return;
+  if (dirty && link && !(await askYesNo('Unsaved changes', `You have unsaved changes in ${link.name}.\nOpen ${r.name} anyway?`, 'Open anyway'))) return;
   applyDocument(r.content, r.name, { kind: 'server', path: r.path, name: r.name }, r.mtime || null);
 }
 async function openLastFromLauncher() {
@@ -27,6 +27,13 @@ window.mdEditorFlush = () => {
   histSave();
   return true;
 };
+
+// Toolbar "+" / ⌘O / drop: the app picked a file (and approved it with the helper) for this tab. It exists from the
+// first moment, so an early call from the app is not lost; it simply waits until the link has been restored
+// (otherwise restoreLink() could overwrite the result).
+let bootDone;
+const bootReady = new Promise((resolve) => { bootDone = resolve; });
+window.mdEditorOpenFile = async (path) => { await bootReady; await openHandedOver(path); editor.focus(); return true; };
 
 // Read by MD Editor.app to avoid opening the same file in two tabs
 window.mdEditorIsBlank = () => {
@@ -53,8 +60,6 @@ restoreLink().then(() => {
   // a restored link has no disk copy yet: read it once so Unsaved is exact
   if (link && baseline === null && await ensureBaseline()) { dirty = lfText(editor.value) !== baseline; showLink(); }
   refreshView();       // Compare becomes available once the link and the server are known
-  // Toolbar "+" / ⌘O: the app picked a file (and approved it with the helper) for this tab. Defined
-  // only now so the app cannot call it while restoreLink() could still overwrite the result.
-  window.mdEditorOpenFile = async (path) => { await openHandedOver(path); editor.focus(); return true; };
+  bootDone();
   if (serverRoot && new URLSearchParams(location.search).has('open')) return openLastFromLauncher();
-});
+}).catch((err) => { bootDone(); console.error('Boot failed:', err); });

@@ -69,7 +69,7 @@ function showLink() {
     chipEl.className = 'link off';
     chipEl.textContent = 'Not linked';
     chipEl.title = serverRoot
-      ? 'Drop a file from inside ' + serverRoot + ' to overwrite it. Save as… picks a path.'
+      ? 'Open a file from MD Editor.app to overwrite it. Save as… picks a path.'
       : 'The Rust helper is not reachable, so Save downloads a copy.';
   }
 }
@@ -156,7 +156,7 @@ function diagReport() {
   ];
   let verdict;
   if (link) verdict = `All good: Save overwrites ${link.name}.`;
-  else if (serverRoot) verdict = 'Ready. Drop a file onto the page, or open it from MD Editor.app, to link it.';
+  else if (serverRoot) verdict = 'Ready. Open a file from MD Editor.app to link it.';
   else if (location.protocol === 'file:') verdict = 'This page was opened straight from disk, so the Rust helper cannot be reached. Open it from MD Editor.app.';
   else if (diag.err) verdict = `The page could not use the Rust helper: ${diag.err}`;
   else verdict = 'The Rust helper did not answer. Restart MD Editor.app.';

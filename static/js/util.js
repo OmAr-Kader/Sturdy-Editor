@@ -7,6 +7,7 @@ const $ = (s) => document.querySelector(s);
 const app = $('#app');
 const editor = $('#editor');
 const hl = $('#hl');
+const scroller = $('#edScroll');   // the ONE scroller of the editor: textarea, colour layer and diff bars scroll inside it
 const extEl = document.querySelector('.file .ext');
 const saveBtn = $('#btnSave');
 const hintEl = document.querySelector('.status .hint');
@@ -17,7 +18,6 @@ const nameInput = $('#docName');
 const statsEl = $('#stats');
 const savedEl = $('#saved');
 const fenceSelect = $('#fence');
-const dropEl = $('#drop');
 const dlin = $('#dlin');
 const cmpPane = $('#comparePane');
 const cmpEl = $('#cmp');

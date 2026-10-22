@@ -110,7 +110,7 @@ nameInput.addEventListener('input', () => {
 /* ---------- Editing helpers ---------- */
 // Uses execCommand so the browser's native undo stack keeps working.
 function replaceRange(start, end, text, selStart, selEnd) {
-  editor.focus();
+  editor.focus({ preventScroll: true });
   editor.setSelectionRange(start, end);
   let ok = false;
   try { ok = document.execCommand('insertText', false, text); } catch (e) { ok = false; }

@@ -7,7 +7,7 @@ import SwiftUI
 /// the source position while SwiftUI is simultaneously changing the tab order.
 struct TabBarView: View {
 
-    var viewModel: BrowserViewModel
+    @Binding var viewModel: BrowserViewModel
 
     @State private var tabFrames: [String: CGRect] = [:]
     @State private var draggedTabID: String?

@@ -44,7 +44,7 @@ function setBaseline(text, mtime = null) {
 function applyView(v) {
   app.dataset.view = v;
   document.querySelectorAll('.seg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === v)));
-  if (v === 'compare') { scheduleDiff(0); syncHlScroll(); }
+  if (v === 'compare') scheduleDiff(0);
 }
 async function setView(view, persist = true) {
   if (persist) { wanted = view; store.set(viewKey(), view); }
@@ -163,7 +163,6 @@ function paintCompare(old, r) {
     ? `<div class="cl del">${withEmphasis(h, marks.get(i))}</div>`
     : `<div class="cl">${h}</div>`)).join('');
   cmpLabel.textContent = r.new.length || r.old.length ? `On disk · +${r.new.length} −${r.old.length}` : 'On disk · no changes';
-  syncHlScroll();
   cmpFromEditor();
 }
 
@@ -180,7 +179,7 @@ function sync(from, to) {
 }
 // Compare: both sides follow the same code, mapped line by line from the diff
 function cmpFromEditor() {
-  const lh = LH(), y = editor.scrollTop, idx = Math.floor(y / lh);
+  const lh = LH(), y = scroller.scrollTop, idx = Math.floor(y / lh);
   const line = cmpMap.length ? (cmpMap[Math.min(idx, cmpMap.length - 1)] ?? idx) : idx;
   cmpPane.scrollTop = line * lh + (y - idx * lh);
 }
@@ -188,19 +187,18 @@ function editorFromCmp() {
   const lh = LH(), y = cmpPane.scrollTop, line = Math.floor(y / lh);
   let lo = 0, hi = cmpMap.length;                       // first new line whose old line is >= `line`
   while (lo < hi) { const mid = (lo + hi) >> 1; if (cmpMap[mid] < line) lo = mid + 1; else hi = mid; }
-  editor.scrollTop = (cmpMap.length ? lo : line) * lh + (y - line * lh);
+  scroller.scrollTop = (cmpMap.length ? lo : line) * lh + (y - line * lh);
 }
 const cmpScroll = (from, fn) => () => {
   if (app.dataset.view !== 'compare' || (syncing && syncing !== from)) return;
   syncing = from; fn();
   clearTimeout(sync.t); sync.t = setTimeout(() => { syncing = null; }, 90);
 };
-const editorCmpScroll = cmpScroll(editor, cmpFromEditor);
-// One scroll listener for the editor: colour layer first, then whichever pane follows it
-editor.addEventListener('scroll', () => {
-  syncHlScroll();
+const editorCmpScroll = cmpScroll(scroller, cmpFromEditor);
+// One scroll listener for the editor's scroller; the colour layer and diff bars scroll with it natively.
+scroller.addEventListener('scroll', () => {
   editorCmpScroll();
-  if (app.dataset.view === 'split') sync(editor, previewPane);
+  if (app.dataset.view === 'split') sync(scroller, previewPane);
 });
 cmpPane.addEventListener('scroll', cmpScroll(cmpPane, editorFromCmp));
-previewPane.addEventListener('scroll', () => { if (app.dataset.view === 'split') sync(previewPane, editor); });
+previewPane.addEventListener('scroll', () => { if (app.dataset.view === 'split') sync(previewPane, scroller); });

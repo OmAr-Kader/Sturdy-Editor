@@ -25,26 +25,38 @@ function typingAssist() {
 function setSuggActive(on) {
   if (on === suggActive) return;
   suggActive = on;
-  editor.parentElement.classList.toggle('sugg', on);
+  scroller.classList.toggle('sugg', on);
 }
 
-// scrollHeight is clamped to the box height for a short document, so measure again with temporary extra room.
-function textBlockHeight(el) {
-  const room = el.clientHeight + 400;
-  el.style.paddingBottom = room + 'px';
-  const h = el.scrollHeight - room;
-  el.style.paddingBottom = '';
+/* The textarea is stretched over #hl and never scrolls, so the height of the text inside it is read by giving it
+   temporary extra bottom padding (its box is fixed, so the text then overflows and scrollHeight reports it).
+   #hl is in the normal flow: its own height minus its bottom padding is its text height. */
+function textareaTextHeight() {
+  const room = editor.clientHeight + 400;
+  editor.style.paddingBottom = room + 'px';
+  const h = editor.scrollHeight - room;
+  editor.style.paddingBottom = '';
   return h;
+}
+function hlTextHeight() {
+  return hl.offsetHeight - (parseFloat(getComputedStyle(hl).paddingBottom) || 0);
+}
+
+// A suggestion is only ever drawn at the caret, at the end of a line of text. Anywhere else there is nothing to measure.
+function caretAtTextEnd() {
+  const v = editor.value, p = editor.selectionStart;
+  if (p !== editor.selectionEnd || p === 0) return false;
+  const eol = v.indexOf('\n', p);
+  return (eol === -1 ? v.length : eol) === p;
 }
 
 function checkSuggestion() {
-  if (codeLang || document.activeElement !== editor) { setSuggActive(false); return; }
-  let a = editor.scrollHeight, b = hl.scrollHeight;
-  if (a === b && a <= editor.clientHeight + 1) { a = textBlockHeight(editor); b = textBlockHeight(hl); }
-  setSuggActive(a - b >= LH() * 0.5);   // a suggestion only ever adds whole lines to the textarea
+  if (codeLang || document.activeElement !== editor || !caretAtTextEnd()) { setSuggActive(false); return; }
+  // a suggestion only ever adds whole lines to the textarea
+  setSuggActive(textareaTextHeight() - hlTextHeight() >= LH() * 0.5);
 }
 
-editor.addEventListener('focus', () => { clearInterval(suggTimer); suggTimer = setInterval(checkSuggestion, 120); });
+editor.addEventListener('focus', () => { clearInterval(suggTimer); suggTimer = setInterval(checkSuggestion, 150); });
 editor.addEventListener('blur', () => { clearInterval(suggTimer); setSuggActive(false); });
 editor.addEventListener('input', () => requestAnimationFrame(checkSuggestion));
 

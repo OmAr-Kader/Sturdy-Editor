@@ -32,11 +32,13 @@ struct MDEditorApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     private let shortcutMonitor = GlobalShortcutMonitor()
+    @State private var viewModel: BrowserViewModel
 
     init() {
         Self.enableTextServices()
         IconFont.register()
         shortcutMonitor.start()
+        self._viewModel = State(initialValue: AppModel.shared.viewModel)
     }
 
     /// Spell checking, autocorrect and writing suggestions (inline completion) are switched on for
@@ -56,7 +58,7 @@ struct MDEditorApp: App {
     var body: some Scene {
         // A single window: files handed over by Finder/Terminal become tabs, never new windows.
         Window("MD Editor", id: "main") {
-            ContentView(viewModel: AppModel.shared.viewModel)
+            ContentView(viewModel: $viewModel)
         }
         .windowResizability(.contentMinSize)
         .commands {

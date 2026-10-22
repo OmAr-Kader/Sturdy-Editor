@@ -241,9 +241,25 @@ document.addEventListener('click', (ev) => {
   if (!(t instanceof Element) || !t.closest('#preview')) return;
   const btn = t.closest('.mbtn');
   if (btn) { ev.preventDefault(); ev.stopPropagation(); toggleMedia(btn.closest('.media')); return; }
+  const a = t.closest('a[href]');
+  if (a) { ev.preventDefault(); openPreviewLink(a.getAttribute('href') || ''); return; }
   const m = t.closest('[data-open]');
   if (m) window.open(m.dataset.open, '_blank', 'noopener');
 });
+
+// A link in the preview must never replace the editor page itself (the draft would be reloaded away).
+// #fragment links scroll inside the preview; anything else is handed to the system as a new window.
+const slug = (t) => t.trim().toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').replace(/\s+/g, '-');
+function openPreviewLink(href) {
+  if (href[0] === '#') {
+    const want = decodeURIComponent(href.slice(1)).toLowerCase();
+    const target = Array.from(preview.querySelectorAll('h1,h2,h3,h4,h5,h6')).find((h) => slug(h.textContent) === want || h.id === want);
+    if (target) previewPane.scrollTop = target.offsetTop - 12;
+    return;
+  }
+  if (/^(javascript|data|vbscript):/i.test(href)) return;
+  window.open(href, '_blank', 'noopener');
+}
 
 function setMediaContext(dir, on) {
   if (dir === mediaBase && on === mediaOn) return;
@@ -337,6 +353,7 @@ function render() {
     activateMedia(preview);
   }
   paintEditor();
+  verifyEditorPaint();
   updateStats();
 }
 

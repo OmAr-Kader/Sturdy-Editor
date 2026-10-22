@@ -119,34 +119,59 @@ function highlightChunks(src) {
 }
 
 let paintedChunks = [];
-function paintEditor() {
-  const next = highlightChunks(editor.value);
-  const prev = paintedChunks;
-  let head = 0;
-  const max = Math.min(prev.length, next.length);
-  while (head < max && prev[head] === next[head]) head++;
-  let tail = 0;
-  while (tail < max - head && prev[prev.length - 1 - tail] === next[next.length - 1 - tail]) tail++;
+let paintFailed = false;
 
-  if (head === prev.length && head === next.length) return syncHlScroll(); // nothing changed
-
-  const kids = hl.children;
-  const stop = prev.length - tail;
-  const anchor = tail ? kids[stop] : null;          // first untouched chunk after the change
-  for (let k = stop - 1; k >= head; k--) kids[k].remove();
+// Throws away the colour layer and builds it again from scratch.
+function paintAll(next) {
+  hl.textContent = '';
   let html = '';
-  for (let k = head; k < next.length - tail; k++) html += '<span>' + next[k] + '</span>';
-  if (html) {
-    if (anchor) anchor.insertAdjacentHTML('beforebegin', html);
-    else hl.insertAdjacentHTML('beforeend', html);
-  }
+  for (const c of next) html += '<span>' + c + '</span>';
+  hl.insertAdjacentHTML('beforeend', html);
   paintedChunks = next;
-  syncHlScroll();
 }
-function syncHlScroll() {
-  const h = editor.clientHeight + 'px';
-  if (hl.style.height !== h) hl.style.height = h;
-  if (hl.scrollTop !== editor.scrollTop) hl.scrollTop = editor.scrollTop;
-  if (hl.scrollLeft !== editor.scrollLeft) hl.scrollLeft = editor.scrollLeft;
-  if (app.dataset.view === 'compare') dlin.style.transform = `translate(${-editor.scrollLeft}px, ${-editor.scrollTop}px)`;
+
+// Incremental repaint: only chunks that changed are touched. The colour layer must always hold exactly one <span> per
+// chunk; if that ever stops being true (an exception half way through, a chunk of malformed HTML) the old diff would
+// remove and insert the wrong nodes and the text would show twice. So the invariant is checked and, if broken, the
+// whole layer is rebuilt.
+function paintEditor() {
+  let next;
+  try { next = highlightChunks(editor.value); }
+  catch (e) { next = [escapeHtml(editor.value) + '\n']; }     // never leave the layer stale because a grammar threw
+  try {
+    if (hl.children.length !== paintedChunks.length) throw new Error('colour layer out of step');
+    const prev = paintedChunks;
+    let head = 0;
+    const max = Math.min(prev.length, next.length);
+    while (head < max && prev[head] === next[head]) head++;
+    let tail = 0;
+    while (tail < max - head && prev[prev.length - 1 - tail] === next[next.length - 1 - tail]) tail++;
+    if (head === prev.length && head === next.length) return;   // nothing changed
+
+    const kids = hl.children;
+    const stop = prev.length - tail;
+    const anchor = tail ? kids[stop] : null;          // first untouched chunk after the change
+    for (let k = stop - 1; k >= head; k--) kids[k].remove();
+    let html = '';
+    for (let k = head; k < next.length - tail; k++) html += '<span>' + next[k] + '</span>';
+    if (html) {
+      if (anchor) anchor.insertAdjacentHTML('beforebegin', html);
+      else hl.insertAdjacentHTML('beforeend', html);
+    }
+    paintedChunks = next;
+    if (hl.children.length !== next.length) throw new Error('colour layer out of step');
+  } catch (e) {
+    paintAll(next);
+  }
+}
+
+// Safety net, run after the debounced render: the colour layer must spell exactly the text in the textarea (plus the
+// final newline that keeps a last empty line measurable). If it does not, repaint it from scratch once.
+function verifyEditorPaint() {
+  const text = editor.value;
+  if (text.length > 300000) return;                 // very large files: skip the O(n) comparison
+  if (hl.textContent === text + '\n') { paintFailed = false; return; }
+  if (paintFailed) return;                          // a rebuild did not help (should not happen): stop, do not loop
+  paintAll(highlightChunks(text));
+  paintFailed = hl.textContent !== text + '\n';
 }

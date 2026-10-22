@@ -3,7 +3,7 @@ import WebKit
 
 struct ContentView: View {
 
-    var viewModel: BrowserViewModel
+    @Binding var viewModel: BrowserViewModel
 
     @State private var windowWidth: CGFloat = 900          // matches minWidth, avoids a 0-width first frame
     private let otherToolbarItemsWidth: CGFloat = 200   // was 260: now also covers the spacer + button
@@ -53,7 +53,7 @@ struct ContentView: View {
                     }
                 }
                 .animation(.easeOut(duration: 0.15), value: viewModel.selectedTab?.isFindBarVisible)
-            }.background(WindowToolbarInstaller(viewModel: viewModel))
+            }.background(WindowToolbarInstaller(viewModel: $viewModel))
         }
         .frame(minWidth: 900, minHeight: 600)
         .task {

@@ -12,12 +12,13 @@ extension NSToolbarItem.Identifier {
 @MainActor
 final class BrowserToolbarController: NSObject, NSToolbarDelegate {
 
-    private let viewModel: BrowserViewModel
+    @Binding var viewModel: BrowserViewModel
 
-    init(viewModel: BrowserViewModel) {
-        self.viewModel = viewModel
+    init(viewModel: Binding<BrowserViewModel>) {
+        self._viewModel = viewModel
+        super.init()
     }
-
+    
     func install(on window: NSWindow) {
         let toolbar = NSToolbar(identifier: "browser.toolbar")
         toolbar.delegate = self
@@ -42,7 +43,7 @@ final class BrowserToolbarController: NSObject, NSToolbarDelegate {
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         switch itemIdentifier {
         case .browserTabs:
-            let host = NSHostingView(rootView: TabBarView(viewModel: viewModel))
+            let host = NSHostingView(rootView: TabBarView(viewModel: $viewModel))
             host.sizingOptions = []                      // no constraints derived from SwiftUI content
             host.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
@@ -74,24 +75,45 @@ final class BrowserToolbarController: NSObject, NSToolbarDelegate {
     }
 }
 
-/// Attach with `.background(WindowToolbarInstaller(viewModel: viewModel))`.
+
 struct WindowToolbarInstaller: NSViewRepresentable {
 
-    let viewModel: BrowserViewModel
+    @Binding var viewModel: BrowserViewModel
+   
 
-    // The coordinator is the toolbar's delegate and lives as long as this representable.
     func makeCoordinator() -> BrowserToolbarController {
-        BrowserToolbarController(viewModel: viewModel)
+        BrowserToolbarController(
+            viewModel: $viewModel,
+        )
     }
 
     func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async { [weak view] in      // window is nil until the view is in the hierarchy
-            guard let window = view?.window, window.toolbar == nil else { return }
-            context.coordinator.install(on: window)
+        let view = ToolbarInstallerView()
+        view.onWindowAvailable = { [weak coordinator = context.coordinator] window in
+            coordinator?.install(on: window)
         }
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {}
+    func updateNSView(_ nsView: NSView, context: Context) {
+        guard let window = nsView.window else { return }
+        context.coordinator.install(on: window)
+    }
+}
+
+
+@MainActor
+private final class ToolbarInstallerView: NSView {
+
+    var onWindowAvailable: ((NSWindow) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window else { return }
+            self.onWindowAvailable?(window)
+        }
+    }
 }

@@ -3,7 +3,9 @@
   --ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
   --fs: 14px;        /* editor + compare font size */
-  --lh: 23.8px;      /* editor + compare line height: rows must line up exactly (JS reads it from the textarea) */
+  --lh: 24px;        /* editor + compare line height. Keep it a whole number of px: Compare rows are placed with
+                        calc(i * --lh) while the editor lays lines out in 1/64 px steps, so a fraction drifts */
+  --under: 40%;      /* how visible the textarea's own text is underneath the colour layer (see #editor below) */
   --padt: 22px;
   --padx: 26px;
   --add-bg: rgba(46, 160, 67, .15);
@@ -166,12 +168,14 @@ button, select, input { font: inherit; color: inherit; }
 [data-view="preview"] .panes { grid-template-columns: 1fr; }
 [data-view="preview"] .pane-edit { display: none; }
 
-.editor-wrap { position: relative; width: 100%; height: 100%; }
+/* The one scroller of the editor. #dl, #editor and #hl live inside .editor-stack and scroll with it. */
+.editor-wrap { position: relative; width: 100%; height: 100%; overflow: auto; overscroll-behavior: contain; }
+.editor-stack { position: relative; width: 100%; min-height: 100%; }
 
 /* ---------- Compare (git style): edits left, file on disk right ---------- */
 .pane-compare { display: none; overflow: auto; background: var(--panel); }
 #cmp { padding: var(--padt) 0 60px; min-width: max-content; }
-.cl, #dl .dl { height: var(--lh); font: var(--fs)/var(--lh) var(--mono); white-space: pre; tab-size: 2; }
+.cl, #dl .dl { height: var(--lh); white-space: pre; }
 .cl { padding: 0 var(--padx); border-left: 3px solid transparent; }
 .cl.del { background: var(--del-bg); border-left-color: #f85149; min-width: 100%; width: max-content; }
 .cl em, #dl .dl em { font-style: normal; }
@@ -187,10 +191,10 @@ button, select, input { font: inherit; color: inherit; }
 }
 .pcopy { pointer-events: auto; cursor: pointer; background: var(--panel); }
 .pcopy:hover { background: var(--hover); color: var(--text); }
-#dl { position: absolute; inset: 0; overflow: hidden; pointer-events: none; display: none; }
-#dlin { position: absolute; left: 0; top: 0; right: 0; will-change: transform; }
+#dl { position: absolute; inset: 0; pointer-events: none; display: none; z-index: 0; }
+#dlin { position: absolute; left: 0; top: 0; right: 0; }
 #dl .dl {
-  position: absolute; left: 0; right: -20000px; padding-left: var(--padx); color: transparent;
+  position: absolute; left: 0; right: 0; padding-left: var(--padx); color: transparent;
   background: var(--add-bg); box-shadow: inset 3px 0 0 #2ea043;
 }
 #dl .dl em { background: var(--add-em); border-radius: 2px; }
@@ -200,58 +204,72 @@ button, select, input { font: inherit; color: inherit; }
 [data-view="compare"] .pane-compare { display: block; }
 [data-view="compare"] .pane-edit { border-right: 1px solid var(--line); }
 [data-view="compare"] #dl { display: block; }
+/* Compare: no wrapping, so rows line up with the file on the right; the stack grows to the longest line */
 [data-view="compare"] #editor, [data-view="compare"] #hl { white-space: pre; overflow-wrap: normal; }
-[data-view="compare"] #editor { overflow-x: auto; }
-[data-view="compare"] #hl { overflow-x: hidden; }
+[data-view="compare"] .editor-stack { width: max-content; min-width: 100%; }
 
-/* The textarea sits on top with transparent text; #hl underneath paints the colors.
-   Both MUST share identical font, padding and wrapping so the layers line up. */
-#editor, #hl {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  border: 0;
-  padding: var(--padt) var(--padx) 60px;
-  font: var(--fs)/var(--lh) var(--mono);
-  letter-spacing: normal;
+/* ONE font rule for everything that shows source text: the textarea, its colour layer, the diff bars and the
+   original on the right of Compare. Listing them together is what keeps the editor and Compare in the same
+   typeface, size, weight and smoothing (a form control does not inherit these from <body>). */
+#editor, #hl, #dl .dl, .cl {
+  font-family: var(--mono);
+  font-size: var(--fs);
+  line-height: var(--lh);
+  font-weight: 400;
+  font-style: normal;
+  font-stretch: normal;
   font-variant-ligatures: none;   /* both layers must break and measure text identically */
   font-kerning: none;
   font-synthesis: none;
-  -webkit-text-size-adjust: 100%;
+  font-feature-settings: normal;
+  letter-spacing: 0;
+  word-spacing: 0;
+  text-transform: none;
+  text-rendering: auto;
   text-indent: 0;
   text-align: left;
   tab-size: 2;
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+}
+
+/* Layers, bottom to top: #dl (Compare bars) < #editor (native text, caret, selection, squiggles, suggestions)
+   < #hl (the same glyphs in token colours). #hl is in the normal flow and decides the height of the stack; the
+   textarea is stretched over it, never scrolls itself, and wraps at exactly the same width. */
+#editor, #hl {
+  margin: 0;
+  border: 0;
+  padding: var(--padt) var(--padx) 60px;
   white-space: pre-wrap;
   overflow-wrap: break-word;
   word-break: normal;
-  overflow-x: hidden;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
+  box-sizing: border-box;
 }
-#hl { color: var(--text); background: transparent; pointer-events: none; z-index: 2; overflow-y: hidden; scrollbar-gutter: stable; }
+#hl { position: relative; z-index: 2; display: block; color: var(--text); background: transparent; pointer-events: none; overflow: visible; }
 #editor {
-  display: block;
+  position: absolute; inset: 0; z-index: 1;
+  display: block; width: 100%; height: 100%;
+  overflow: hidden;               /* the .editor-wrap scrolls, not the textarea */
   resize: none;
   outline: none;
+  -webkit-appearance: none; appearance: none;
   background: transparent;
-  /* The textarea text must be painted (opaque): WebKit draws inline writing suggestions in
-     `::-internal-writing-suggestions { color: color-mix(currentColor 50%, transparent) }`, a UA-only
-     pseudo-element, so with a transparent `color` the suggestion is invisible. #hl is therefore stacked
-     ABOVE the textarea (z-index 2) and repaints the same glyphs in the token colors. */
-  color: var(--text);
+  /* The textarea text must stay painted: WebKit draws inline writing suggestions at 50% of the textarea's
+     `color` (a UA-only pseudo-element), so a transparent colour would hide them. #hl paints the same glyphs on top,
+     so the textarea copy is kept faint (--under) to avoid a second full-strength layer making the text look bolder
+     than in Compare. A suggestion is then shown at half of that. While a suggestion is on screen, see .sugg below. */
+  color: color-mix(in srgb, var(--text) var(--under), transparent);
   caret-color: var(--accent);
-  z-index: 1;
 }
 #editor::selection { background: color-mix(in srgb, var(--accent) 32%, transparent); color: transparent; }
 #hl .token { font-weight: 400; font-style: normal; } /* same glyphs as the textarea underneath (an id selector beats Prism's .token.x rules) */
 
-/* A WebKit inline suggestion is showing and has moved the textarea's text away from #hl (see js/suggest.js):
-   hide the colour layer and let the textarea paint its own text and selection until it is gone. */
+/* A WebKit inline suggestion has wrapped onto a new line and moved the textarea's text away from #hl (js/suggest.js):
+   hide the colour layer and let the textarea paint its own text at full strength until the suggestion is gone. */
 .editor-wrap.sugg #hl { visibility: hidden; }
+.editor-wrap.sugg #editor { color: var(--text); }
 .editor-wrap.sugg #editor::selection { color: inherit; }
-#tabSink { position: absolute; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; outline: none; pointer-events: none; }
+#tabSink { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; outline: none; pointer-events: none; }
 
 /* Markdown syntax colors (color only, so glyph widths never change) */
 .md-h      { color: var(--t-fn); }
@@ -268,32 +286,21 @@ button, select, input { font: inherit; color: inherit; }
 #editor::placeholder { color: var(--muted); }
 
 /* ---------- Status bar ---------- */
-/* Fixed layout height; on hover the bar grows upward over the panes (2x text, full-contrast text like
-   the <b> keys) without reflowing the editor, and returns to normal when the pointer leaves. */
-.status {
-  --status-h: 30px;
-  position: relative; z-index: 3; box-sizing: border-box; height: var(--status-h);
+/* The footer keeps a fixed height in the layout. Its content box (.status-in) is anchored to the bottom and, on
+   hover, grows UPWARD over the panes (2x text, full-contrast text). Growing the footer itself resized the editor
+   on every hover and made its text re-wrap. */
+.status { --status-h: 30px; position: relative; z-index: 3; height: var(--status-h); }
+.status-in {
+  position: absolute; left: 0; right: 0; bottom: 0; height: var(--status-h); box-sizing: border-box;
   display: flex; gap: 16px; align-items: center; justify-content: space-between;
   padding: 0 14px; font-size: 12px; line-height: 1.2; color: var(--muted);
   background: var(--panel); border-top: 1px solid var(--line);
-  transition: height .15s ease, margin-top .15s ease, font-size .15s ease, color .15s ease;
+  transition: height .15s ease, font-size .15s ease, color .15s ease;
 }
-.status:hover {
-  height: calc(var(--status-h) * 1.5); margin-top: calc(var(--status-h) * -1);
-  font-size: 18px; color: var(--text);
-}
-@media (prefers-reduced-motion: reduce) { .status { transition: none; } }
+.status:hover .status-in { height: calc(var(--status-h) * 1.5); font-size: 18px; color: var(--text); }
+@media (prefers-reduced-motion: reduce) { .status-in { transition: none; } }
 .status b { font-family: var(--mono); font-weight: 600; color: var(--text); }
 .hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-/* ---------- Drop overlay ---------- */
-.drop {
-  position: fixed; inset: 0; display: none; place-items: center;
-  background: color-mix(in srgb, var(--bg) 85%, transparent);
-  border: 2px dashed var(--accent); margin: 12px; border-radius: 14px;
-  font-size: 18px; font-weight: 600; z-index: 10; pointer-events: none;
-}
-.drop.on { display: grid; }
 
 /* ---------- Preview typography ---------- */
 .prose {
@@ -427,7 +434,7 @@ button, select, input { font: inherit; color: inherit; }
 
 /* ---------- Print: just the rendered document ---------- */
 @media print {
-  .bar, .status, .pane-edit, .drop, .codehead .copy { display: none !important; }
+  .bar, .status, .pane-edit, .codehead .copy { display: none !important; }
   html, body, .app { height: auto; }
   .panes { display: block; }
   .pane-preview { overflow: visible; background: #fff; }

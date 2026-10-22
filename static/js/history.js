@@ -73,9 +73,9 @@ function scrollCaretIntoView() {
   document.body.append(mirror);
   const top = mark.offsetTop, h = parseFloat(cs.lineHeight) || 24;
   mirror.remove();
-  const view = editor.clientHeight;
-  if (top < editor.scrollTop + h) editor.scrollTop = Math.max(0, top - view / 3);
-  else if (top + h * 2 > editor.scrollTop + view) editor.scrollTop = top - view * 2 / 3;
+  const view = scroller.clientHeight;
+  if (top < scroller.scrollTop + h) scroller.scrollTop = Math.max(0, top - view / 3);
+  else if (top + h * 2 > scroller.scrollTop + view) scroller.scrollTop = top - view * 2 / 3;
 }
 
 function histStep(undo) {

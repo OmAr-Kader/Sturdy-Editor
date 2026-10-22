@@ -34,15 +34,15 @@ async function saveAsServer(text) {
   } catch (err) {
     if (err.status === 409) return;
     if (!(err.data && err.data.nopicker)) throw err;
-    wanted = prompt(`Save to (path relative to ${serverRoot}):`, safeName() + '.' + docExt);   // no OS dialog available
-    if (!wanted) return;
+    setStatus('No save dialog is available, so the file was not saved', true);
+    return;
   } finally { dialogOpen = false; }
   let data;
   try {
     data = await api('/api/saveas', { path: wanted, content: text, overwrite });
   } catch (err) {
     if (err.status !== 409) throw err;
-    if (!confirm(`${err.data.path} already exists. Overwrite it?`)) return;
+    if (!(await askYesNo('Overwrite file?', `${err.data.path} already exists. Overwrite it?`, 'Overwrite'))) return;
     data = await api('/api/saveas', { path: wanted, content: text, overwrite: true });
   }
   link = { kind: 'server', path: data.path, name: baseName(data.path) };
@@ -178,6 +178,14 @@ function panel(title, lines, buttons) {
 }
 const closePanel = () => { diagEl.hidden = true; };
 
+// Promise-based replacement for confirm(): a WKWebView returns false for confirm() unless the app implements the dialog.
+function askYesNo(title, message, okLabel = 'OK') {
+  return new Promise((resolve) => {
+    const done = (v) => { closePanel(); resolve(v); };
+    panel(title, [message], [[okLabel, () => done(true), true], ['Cancel', () => done(false)]]);
+  });
+}
+
 // Switches between Markdown mode (editor + preview) and code mode (editor only) by file extension.
 // Does not repaint: callers run render() afterwards.
 function setDocExt(ext) {
@@ -211,7 +219,7 @@ function applyDocument(original, fileName, newLink, mtime = null) {
   histReset();
   nameInput.value = stripExt(fileName);
   fitName();
-  editor.scrollTop = 0;
+  scroller.scrollTop = 0;
   render();
   scheduleSave();
   showLink();
@@ -221,56 +229,6 @@ function applyDocument(original, fileName, newLink, mtime = null) {
   }
   // Already in Compare: refreshView() sees no view change, so repaint against the new baseline here
   if (app.dataset.view === 'compare') scheduleDiff(0);
-}
-
-/* In-page folder browser (fallback when the OS has no file dialog we can call) */
-async function browseFiles(onFile, dir = '') {
-  try {
-    const r = await api('/api/ls', { dir }, 8000);
-    const bar = panel('Choose a file', [`Folder: ${r.dir || r.root}`], [['Close', closePanel]]);
-    const list = document.createElement('div');
-    list.className = 'filelist';
-    const add = (label, fn) => {
-      const b = document.createElement('button'); b.type = 'button'; b.textContent = label; b.addEventListener('click', fn); list.append(b);
-    };
-    if (r.parent !== null) add('↑  Up', () => browseFiles(onFile, r.parent));
-    r.entries.forEach((en) => {
-      const full = r.dir ? `${r.dir}/${en.name}` : en.name;
-      if (en.type === 'dir') add(`${en.name}/`, () => browseFiles(onFile, full));
-      else add(en.name, () => onFile(full));
-    });
-    if (!r.entries.length) { const p = document.createElement('p'); p.textContent = 'No folders or Markdown files here.'; list.append(p); }
-    diagEl.insertBefore(list, bar);
-  } catch (err) { setStatus(`Could not list folder: ${err.message}`, true); }
-}
-
-// Link the document already in the editor to a file chosen by the user (no content change)
-async function linkExisting(p, original) {
-  try {
-    const r = await api('/api/read', { path: p }, 8000);
-    if (lfText(r.content) !== lfText(original) &&
-        !confirm(`${r.path} has different content than the file you opened.\nLink it anyway? Save will overwrite it.`)) return;
-    link = { kind: 'server', path: r.path, name: r.name };
-    baseline = lfText(r.content);
-    baselineMtime = r.mtime || null;
-    dirty = lfText(editor.value) !== baseline;
-    closePanel();
-    showLink();
-    setStatus(`Linked to ${r.path} — Save overwrites it`);
-  } catch (err) { setStatus(`Could not link: ${err.message}`, true); }
-}
-
-async function pickAndLink(original) {
-  if (dialogOpen) return;
-  dialogOpen = true;
-  try {
-    const r = await api('/api/pick', {});
-    if (r.cancelled) { setStatus('Not linked — Save will ask where to put the file'); return; }
-    await linkExisting(r.path, original);
-  } catch (err) {
-    if (err.data && err.data.nopicker) browseFiles((p) => linkExisting(p, original));
-    else if (err.status !== 409) setStatus(`Could not open the file dialog: ${err.message}`, true);
-  } finally { dialogOpen = false; }
 }
 
 // Permission step for a file outside the folder the server watches (e.g. an external drive).
@@ -287,70 +245,6 @@ function askAllow(p, then) {
     ]);
 }
 
-function askWhereItIs(name, original, why) {
-  setStatus(why, true);
-  panel(`Where is ${name}?`,
-    ['Your browser does not say where a dropped file lives, and it was not found in your home folder or on a mounted drive. Choose it once (this also allows access on an external drive) and Save will overwrite it from then on.'],
-    [
-      ['Choose the file…', () => pickAndLink(original), true],
-      ['Browse folders', () => browseFiles((p) => linkExisting(p, original))],
-      ['Not now', closePanel],
-    ]);
-}
-
-// Link a dropped file only through its EXACT full path. Never guess from the file name.
-//   - Chrome/Edge: the browser hands over a file handle (handled elsewhere)
-//   - Safari: the drop carries a file:// URL with the full path
-//   - anything else: the user picks the file in the OS dialog ("Choose the file…"), which gives the exact path
-const fileUrlToPath = (u) => {
-  try {
-    const url = new URL(u.trim());
-    if (url.protocol !== 'file:') return null;
-    let p = decodeURIComponent(url.pathname);
-    if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
-    return p;
-  } catch (e) { return null; }
-};
-
-async function bindViaServer(name, original, dropPath) {
-  if (!dropPath) {
-    link = null; showLink();
-    askWhereItIs(name, original, `This browser does not reveal where ${name} is, so it was not linked`);
-    return;
-  }
-  chipEl.className = 'link off';
-  chipEl.textContent = 'Linking…';
-  // The server accepts the path only if the file there has exactly the dropped content
-  try {
-    const r = await api('/api/resolve', { name, content: original, path: dropPath }, 9000);
-    if (r.identical.length === 1) {
-      link = { kind: 'server', path: r.identical[0], name: baseName(r.identical[0]) };
-      baselineMtime = r.mtime || null;
-      showLink();
-      setStatus(`Linked to ${fullPath(r.identical[0])} — Save overwrites it`);
-      return;
-    }
-  } catch (err) { /* handled below */ }
-  link = null; showLink();
-  setStatus(`${name}: the dropped path was not accepted — permission needed`, true);
-  askAllow(dropPath, () => linkExisting(dropPath, original));
-}
-
-function loadFile(file, dropPath = null) {
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    const original = String(reader.result);
-    applyDocument(original, file.name, null);
-    if (serverRoot) bindViaServer(file.name, original, dropPath);
-    else {
-      setStatus('Opened, but Save cannot overwrite this file yet. Click the "Not linked" chip to see why.', true);
-      openDiag(false);
-    }
-  };
-  reader.readAsText(file);
-}
-
 $('#btnSave').addEventListener('click', () => saveMd(false));
 $('#btnExport').addEventListener('click', exportHtml);
 
@@ -365,25 +259,8 @@ window.addEventListener('beforeunload', (ev) => {
   if (dirty && link) { ev.preventDefault(); ev.returnValue = ''; }
 });
 
-// Drag & drop a file anywhere on the page
-let dragDepth = 0;
+// Files are opened by MD Editor.app (toolbar, ⌘O, drop). If one still reaches the page, WebKit would navigate to it
+// (or paste its path into the text), replacing the editor. Swallow it.
 const hasFiles = (ev) => ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files');
-window.addEventListener('dragenter', (ev) => { if (hasFiles(ev)) { dragDepth++; dropEl.classList.add('on'); } });
-window.addEventListener('dragleave', (ev) => { if (hasFiles(ev) && --dragDepth <= 0) { dragDepth = 0; dropEl.classList.remove('on'); } });
 window.addEventListener('dragover', (ev) => { if (hasFiles(ev)) ev.preventDefault(); });
-window.addEventListener('drop', (ev) => {
-  if (!hasFiles(ev)) return;
-  ev.preventDefault();
-  dragDepth = 0;
-  dropEl.classList.remove('on');
-  const file = ev.dataTransfer.files[0];
-  // Safari exposes the dragged file's real location as a file:// URL; read it inside the event
-  let dropPath = null;
-  for (const t of ['public.file-url', 'text/uri-list', 'text/plain']) {
-    let v = '';
-    try { v = ev.dataTransfer.getData(t) || ''; } catch (e) { v = ''; }
-    dropPath = fileUrlToPath(v.split(/\r?\n/).find((l) => l.startsWith('file:')) || '');
-    if (dropPath) break;
-  }
-  loadFile(file, dropPath);
-});
+window.addEventListener('drop', (ev) => { if (hasFiles(ev)) ev.preventDefault(); });

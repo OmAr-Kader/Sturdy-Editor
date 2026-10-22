@@ -4,8 +4,6 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Markdown Editor</title>
-  <link rel="icon" type="image/png" href="/favicon.png">
-  <link rel="apple-touch-icon" href="/favicon.png">
   <meta name="color-scheme" content="light dark">
   <!-- First paint: a correct background before style.css arrives, and the theme resolved before anything draws.
        Rules: stored choice (light/dark) > ?scheme= hint from MD Editor.app > the system appearance. -->
@@ -72,7 +70,7 @@
             <option value="plain">Plain</option>
           </select>
         </label>
-        <button type="button" id="btnSave" class="primary" title="Overwrites the file you opened or dropped (Ctrl/Cmd+S)">Save .md</button>
+        <button type="button" id="btnSave" class="primary" title="Overwrites the file you opened (Ctrl/Cmd+S)">Save .md</button>
         <button type="button" id="btnExport" title="Download a standalone, highlighted HTML file">Export HTML</button>
         <button type="button" id="btnTheme" aria-label="Change theme" title="Change theme">
           <svg class="i-system" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm0 2a7 7 0 0 1 0 14V5Z"/></svg>
@@ -84,14 +82,19 @@
 
     <main class="panes" id="panes">
       <section class="pane pane-edit" aria-label="Markdown source">
-        <div class="editor-wrap">
-          <div id="dl" aria-hidden="true" inert><div id="dlin"></div></div>
-          <pre id="hl" aria-hidden="true" inert></pre>
-          <textarea id="editor" spellcheck="true" writingsuggestions="true" aria-label="Markdown source"
-                    placeholder="Write Markdown here…"></textarea>
-          <!-- Focus lands here only when Tab was NOT consumed by an inline suggestion; suggest.js then indents instead -->
-          <span id="tabSink" tabindex="0" aria-hidden="true"></span>
+        <!-- One scroller owns the scrollbars. The layers inside it (diff bars, textarea, colour layer) never
+             scroll on their own, so they cannot drift apart while scrolling. -->
+        <div class="editor-wrap" id="edScroll">
+          <div class="editor-stack">
+            <div id="dl" aria-hidden="true" inert><div id="dlin"></div></div>
+            <textarea id="editor" spellcheck="true" writingsuggestions="true" aria-label="Markdown source"
+                      placeholder="Write Markdown here…"></textarea>
+            <pre id="hl" aria-hidden="true" inert></pre>
+          </div>
         </div>
+        <!-- Focus lands here only when Tab was NOT consumed by an inline suggestion; suggest.js then indents instead.
+             Outside the scroller on purpose: focusing it must never scroll the document. -->
+        <span id="tabSink" tabindex="0" aria-hidden="true"></span>
       </section>
       <section class="pane pane-preview" id="previewPane" aria-label="Preview">
         <article id="preview" class="prose"></article>
@@ -105,15 +108,13 @@
       </section>
     </main>
 
-    <footer class="status">
+    <footer class="status"><div class="status-in">
       <span id="stats">0 words</span>
       <span class="hint">Ctrl/Cmd: <b>B</b> bold · <b>I</b> italic · <b>K</b> link · <b>E</b> inline code · <b>S</b> save · <b>Shift+S</b> save as · Tab indents</span>
       <span id="saved" role="status">Autosave on</span>
-    </footer>
+    </div></footer>
 
     <section class="diag" id="diag" hidden aria-live="polite"></section>
-
-    <div class="drop" id="drop" aria-hidden="true">Drop a Markdown file to open it</div>
   </div>
 
   <script type="text/plain" id="sample">
