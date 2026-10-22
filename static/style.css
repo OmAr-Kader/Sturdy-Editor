@@ -2,7 +2,8 @@
 :root {
   --ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
-  --lh: 23.8px;      /* editor + compare line height: rows must line up exactly */
+  --fs: 14px;        /* editor + compare font size */
+  --lh: 23.8px;      /* editor + compare line height: rows must line up exactly (JS reads it from the textarea) */
   --padt: 22px;
   --padx: 26px;
   --add-bg: rgba(46, 160, 67, .15);
@@ -73,6 +74,7 @@
 /* ---------- Base ---------- */
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
+html { background: var(--bg); }
 body {
   background: var(--bg);
   color: var(--text);
@@ -139,6 +141,10 @@ button, select, input { font: inherit; color: inherit; }
 .actions button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .actions button.primary:hover { filter: brightness(1.08); }
 #btnTheme { padding: 0 9px; display: inline-flex; align-items: center; }
+#btnTheme svg { display: none; }
+:root[data-theme-pref="system"] #btnTheme .i-system,
+:root[data-theme-pref="light"] #btnTheme .i-light,
+:root[data-theme-pref="dark"] #btnTheme .i-dark { display: block; }
 .sel select { padding-right: 6px; background: var(--panel); }
 
 /* ---------- Panes ---------- */
@@ -165,11 +171,11 @@ button, select, input { font: inherit; color: inherit; }
 /* ---------- Compare (git style): edits left, file on disk right ---------- */
 .pane-compare { display: none; overflow: auto; background: var(--panel); }
 #cmp { padding: var(--padt) 0 60px; min-width: max-content; }
-.cl, #dl .dl { height: var(--lh); font: 14px/var(--lh) var(--mono); white-space: pre; tab-size: 2; }
+.cl, #dl .dl { height: var(--lh); font: var(--fs)/var(--lh) var(--mono); white-space: pre; tab-size: 2; }
 .cl { padding: 0 var(--padx); border-left: 3px solid transparent; }
 .cl.del { background: var(--del-bg); border-left-color: #f85149; min-width: 100%; width: max-content; }
 .cl em, #dl .dl em { font-style: normal; }
-.cl .token { font-weight: 400 !important; }
+#cmp .cl .token { font-weight: 400; }
 .cl.del em { background: var(--del-em); border-radius: 2px; }
 .pbar {
   position: sticky; top: 8px; float: right; margin: 8px 12px 0 0; z-index: 2;
@@ -208,8 +214,14 @@ button, select, input { font: inherit; color: inherit; }
   margin: 0;
   border: 0;
   padding: var(--padt) var(--padx) 60px;
-  font: 14px/var(--lh) var(--mono);
+  font: var(--fs)/var(--lh) var(--mono);
   letter-spacing: normal;
+  font-variant-ligatures: none;   /* both layers must break and measure text identically */
+  font-kerning: none;
+  font-synthesis: none;
+  -webkit-text-size-adjust: 100%;
+  text-indent: 0;
+  text-align: left;
   tab-size: 2;
   white-space: pre-wrap;
   overflow-wrap: break-word;
@@ -233,7 +245,13 @@ button, select, input { font: inherit; color: inherit; }
   z-index: 1;
 }
 #editor::selection { background: color-mix(in srgb, var(--accent) 32%, transparent); color: transparent; }
-#hl .token { font-weight: 400 !important; font-style: normal !important; } /* same glyphs as the textarea underneath */
+#hl .token { font-weight: 400; font-style: normal; } /* same glyphs as the textarea underneath (an id selector beats Prism's .token.x rules) */
+
+/* A WebKit inline suggestion is showing and has moved the textarea's text away from #hl (see js/suggest.js):
+   hide the colour layer and let the textarea paint its own text and selection until it is gone. */
+.editor-wrap.sugg #hl { visibility: hidden; }
+.editor-wrap.sugg #editor::selection { color: inherit; }
+#tabSink { position: absolute; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; outline: none; pointer-events: none; }
 
 /* Markdown syntax colors (color only, so glyph widths never change) */
 .md-h      { color: var(--t-fn); }
@@ -420,7 +438,7 @@ button, select, input { font: inherit; color: inherit; }
 .link {
   margin-left: 10px; align-self: center;
   font-size: 12px; line-height: 1; padding: 5px 9px; border-radius: 999px;
-  border: 1px solid var(--line); color: var(--muted); white-space: nowrap;
+  border: 1px solid var(--line); color: var(--muted); white-space: nowrap; cursor: pointer;
   max-width: 34ch; overflow: hidden; text-overflow: ellipsis;
 }
 .link.on { color: var(--t-str); border-color: color-mix(in srgb, var(--t-str) 45%, var(--line)); }
@@ -428,7 +446,6 @@ button, select, input { font: inherit; color: inherit; }
 #saved { text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 55%; }
 #saved.err { color: var(--t-del); font-weight: 600; }
 
-.link { cursor: pointer; }
 .link:hover { background: var(--hover); }
 .diag {
   position: fixed; top: 58px; right: 14px; z-index: 20; width: min(440px, calc(100vw - 28px));

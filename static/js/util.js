@@ -1,0 +1,57 @@
+/* Shared elements, storage and file types.
+   Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
+'use strict';
+
+/* ---------- Elements & storage ---------- */
+const $ = (s) => document.querySelector(s);
+const app = $('#app');
+const editor = $('#editor');
+const hl = $('#hl');
+const extEl = document.querySelector('.file .ext');
+const saveBtn = $('#btnSave');
+const hintEl = document.querySelector('.status .hint');
+const MD_HINT = hintEl.innerHTML;
+const preview = $('#preview');
+const previewPane = $('#previewPane');
+const nameInput = $('#docName');
+const statsEl = $('#stats');
+const savedEl = $('#saved');
+const fenceSelect = $('#fence');
+const dropEl = $('#drop');
+const dlin = $('#dlin');
+const cmpPane = $('#comparePane');
+const cmpEl = $('#cmp');
+const cmpLabel = $('#cmpLabel');
+const cmpCopy = $('#cmpCopy');
+
+// MD Editor.app opens every tab as /?tab=<id>. Draft, name, view and link are then kept per tab, so
+// two tabs never overwrite each other's cache. Without ?tab (plain browser) the keys are unchanged.
+const TAB = (new URLSearchParams(location.search).get('tab') || '').replace(/[^\w-]/g, '');
+const tk = (k) => (TAB ? `${k}.${TAB}` : k);
+const KEYS = { doc: tk('mdEditor.doc'), name: tk('mdEditor.name'), theme: 'mdEditor.theme', view: tk('mdEditor.view'), link: tk('mdEditor.link'), dirty: tk('mdEditor.dirty'), docOf: tk('mdEditor.docOf'), ext: tk('mdEditor.ext') };
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); return true; } catch (e) { return false; } },
+};
+
+const FENCE = '`'.repeat(3);
+
+/* ---------- File types ----------
+   Markdown files get the editor + preview. Every other file whose language Prism already knows
+   (the same ones the code fences support) opens as a plain, colored code editor with just Edit | Compare
+   (no Split / Preview). Keep this list in step with `EXTS` in src/paths.rs and the document types in
+   MDEditor/Info.plist. */
+const MD_EXTS = ['md', 'markdown', 'mdown', 'txt'];
+const CODE_EXTS = {
+  py: 'python', pyw: 'python', c: 'c', h: 'c', go: 'go', jsx: 'jsx', tsx: 'tsx',
+  kt: 'kotlin', kts: 'kotlin', swift: 'swift', rs: 'rust', java: 'java', dart: 'dart',
+  js: 'javascript', mjs: 'javascript', cjs: 'javascript', ts: 'typescript', mts: 'typescript', cts: 'typescript',
+  json: 'json', jsonc: 'json', yaml: 'yaml', yml: 'yaml', toml: 'toml',
+  sh: 'bash', bash: 'bash', zsh: 'bash', sql: 'sql', css: 'css',
+  html: 'markup', htm: 'markup', xhtml: 'markup', xml: 'markup', svg: 'markup',
+  diff: 'diff', patch: 'diff',
+};
+const extOf = (name) => { const m = /\.([A-Za-z0-9]+)$/.exec(name || ''); return m ? m[1].toLowerCase() : ''; };
+const isKnownExt = (e) => MD_EXTS.includes(e) || e in CODE_EXTS;
+let docExt = 'md';                    // extension of the document being edited (new documents are .md)
+let codeLang = null;                  // Prism language when docExt is a code type, otherwise null (Markdown mode)

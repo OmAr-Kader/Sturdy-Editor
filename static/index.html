@@ -6,13 +6,26 @@
   <title>Markdown Editor</title>
   <link rel="icon" type="image/png" href="/favicon.png">
   <link rel="apple-touch-icon" href="/favicon.png">
+  <meta name="color-scheme" content="light dark">
+  <!-- First paint: a correct background before style.css arrives, and the theme resolved before anything draws.
+       Rules: stored choice (light/dark) > ?scheme= hint from MD Editor.app > the system appearance. -->
+  <style>
+    html { background: #f5f6f8; }
+    html[data-theme="dark"] { background: #0f1218; }
+    @media (prefers-color-scheme: dark) { html:not([data-theme]) { background: #0f1218; } }
+  </style>
   <script>
-    // Apply saved/system theme before first paint to avoid a flash
     (function () {
-      var t = null;
-      try { t = localStorage.getItem('mdEditor.theme'); } catch (e) {}
-      if (!t) t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-      document.documentElement.dataset.theme = t;
+      var hint = new URLSearchParams(location.search).get('scheme');
+      if (hint !== 'dark' && hint !== 'light') hint = 'dark';
+      var pref = null;
+      try { pref = localStorage.getItem('mdEditor.theme'); } catch (e) {}
+      if (pref !== 'light' && pref !== 'dark') pref = 'system';
+      var dark = pref === 'system' ? (hint ? hint === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches) : pref === 'dark';
+      var root = document.documentElement;
+      root.dataset.themePref = pref;
+      root.dataset.theme = dark ? 'dark' : 'light';
+      window.__mdSchemeHint = hint;   // theme.js trusts it until the web view reports its own appearance
     })();
   </script>
   <link rel="stylesheet" href="style.css">
@@ -21,7 +34,7 @@
   <div class="app" id="app" data-view="split">
     <header class="bar">
       <div class="file">
-        <input id="docName" class="name" value="untitled" aria-label="File name" spellcheck="true" autocomplete="on" autocorrect="on" autocapitalize="sentences" writingsuggestions="true">
+        <input id="docName" class="name" value="untitled" aria-label="File name">
         <span class="ext">.md</span>
         <span id="link" class="link off" role="button" tabindex="0">Not linked</span>
       </div>
@@ -60,10 +73,11 @@
           </select>
         </label>
         <button type="button" id="btnSave" class="primary" title="Overwrites the file you opened or dropped (Ctrl/Cmd+S)">Save .md</button>
-        <button type="button" id="btnSaveAs" hidden title="Choose a new file (Ctrl/Cmd+Shift+S)">Save as…</button>
         <button type="button" id="btnExport" title="Download a standalone, highlighted HTML file">Export HTML</button>
-        <button type="button" id="btnTheme" aria-label="Toggle light and dark theme" title="Toggle theme">
-          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.4 5.4 0 0 1-4.4 2.26 5.4 5.4 0 0 1-5.4-5.4c0-1.81.89-3.42 2.26-4.4A9.1 9.1 0 0 0 12 3Z"/></svg>
+        <button type="button" id="btnTheme" aria-label="Change theme" title="Change theme">
+          <svg class="i-system" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm0 2a7 7 0 0 1 0 14V5Z"/></svg>
+          <svg class="i-light" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Zm0-5h0a1 1 0 0 1 1 1v1.5a1 1 0 0 1-2 0V3a1 1 0 0 1 1-1Zm0 18a1 1 0 0 1 1 1v1a1 1 0 0 1-2 0v-1a1 1 0 0 1 1-1ZM4.2 4.2a1 1 0 0 1 1.4 0l1 1A1 1 0 0 1 5.2 6.6l-1-1a1 1 0 0 1 0-1.4Zm13.2 13.2a1 1 0 0 1 1.4 0l1 1a1 1 0 0 1-1.4 1.4l-1-1a1 1 0 0 1 0-1.4ZM2 12a1 1 0 0 1 1-1h1.5a1 1 0 0 1 0 2H3a1 1 0 0 1-1-1Zm17.5 0a1 1 0 0 1 1-1H22a1 1 0 0 1 0 2h-1.5a1 1 0 0 1-1-1ZM4.2 19.8a1 1 0 0 1 0-1.4l1-1a1 1 0 0 1 1.4 1.4l-1 1a1 1 0 0 1-1.4 0ZM17.4 6.6a1 1 0 0 1 0-1.4l1-1a1 1 0 0 1 1.4 1.4l-1 1a1 1 0 0 1-1.4 0Z"/></svg>
+          <svg class="i-dark" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.4 5.4 0 0 1-4.4 2.26 5.4 5.4 0 0 1-5.4-5.4c0-1.81.89-3.42 2.26-4.4A9.1 9.1 0 0 0 12 3Z"/></svg>
         </button>
       </div>
     </header>
@@ -71,10 +85,12 @@
     <main class="panes" id="panes">
       <section class="pane pane-edit" aria-label="Markdown source">
         <div class="editor-wrap">
-          <div id="dl" aria-hidden="true"><div id="dlin"></div></div>
-          <pre id="hl" aria-hidden="true"></pre>
+          <div id="dl" aria-hidden="true" inert><div id="dlin"></div></div>
+          <pre id="hl" aria-hidden="true" inert></pre>
           <textarea id="editor" spellcheck="true" writingsuggestions="true" aria-label="Markdown source"
                     placeholder="Write Markdown here…"></textarea>
+          <!-- Focus lands here only when Tab was NOT consumed by an inline suggestion; suggest.js then indents instead -->
+          <span id="tabSink" tabindex="0" aria-hidden="true"></span>
         </div>
       </section>
       <section class="pane pane-preview" id="previewPane" aria-label="Preview">
@@ -92,7 +108,7 @@
     <footer class="status">
       <span id="stats">0 words</span>
       <span class="hint">Ctrl/Cmd: <b>B</b> bold · <b>I</b> italic · <b>K</b> link · <b>E</b> inline code · <b>S</b> save · <b>Shift+S</b> save as · Tab indents</span>
-      <span id="saved">Autosave on</span>
+      <span id="saved" role="status">Autosave on</span>
     </footer>
 
     <section class="diag" id="diag" hidden aria-live="polite"></section>
@@ -191,6 +207,17 @@ struct GreetingView: View {
   <script src="vendor/prism.bundle.js"></script>
   <script src="vendor/marked.umd.js"></script>
   <script src="vendor/purify.min.js"></script>
+  <!-- App code, in this order. They are classic scripts that share one global scope. -->
+  <script src="js/util.js"></script>
+  <script src="js/preview.js"></script>
+  <script src="js/highlight.js"></script>
+  <script src="js/history.js"></script>
+  <script src="js/editor.js"></script>
+  <script src="js/suggest.js"></script>
+  <script src="js/link.js"></script>
+  <script src="js/files.js"></script>
+  <script src="js/compare.js"></script>
+  <script src="js/theme.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
