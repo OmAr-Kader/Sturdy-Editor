@@ -21,7 +21,7 @@ const isHigh = (c) => c >= 0xD800 && c <= 0xDBFF;
 const isLow = (c) => c >= 0xDC00 && c <= 0xDFFF;
 
 function histReset() {
-  undoStack = []; redoStack = []; histChars = 0; histLastAt = 0; histPrev = bigMode ? '' : editor.value;
+  undoStack = []; redoStack = []; histChars = 0; histLastAt = 0; histPrev = editor.value;
   store.set(HIST_KEY, '');
 }
 

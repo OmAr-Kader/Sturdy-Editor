@@ -65,7 +65,6 @@ editor.addEventListener('input', () => requestAnimationFrame(checkSuggestion));
 function likelySuggestion() {
   if (!TAB_NATIVE_FIRST) return false;
   if (suggActive) return true;
-  if (bigMode) return false; // CodeMirror owns Tab and completion behavior in large mode.
   const v = editor.value, p = editor.selectionStart;
   if (p !== editor.selectionEnd || p === 0) return false;
   const eol = v.indexOf('\n', p);

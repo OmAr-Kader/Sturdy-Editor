@@ -15,7 +15,6 @@ const hintEl = document.querySelector('.status .hint');
 const MD_HINT = hintEl.innerHTML;
 const preview = $('#preview');
 const previewPane = $('#previewPane');
-const largePreviewEl = $('#largePreview');
 const nameInput = $('#docName');
 const statsEl = $('#stats');
 const savedEl = $('#saved');

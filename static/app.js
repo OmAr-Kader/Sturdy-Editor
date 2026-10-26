@@ -41,13 +41,12 @@ window.mdEditorFlush = () => {
 // (otherwise restoreLink() could overwrite the result).
 let bootDone;
 const bootReady = new Promise((resolve) => { bootDone = resolve; });
-window.mdEditorOpenFile = async (path) => { await bootReady; await openHandedOver(path); documentFocus(); return true; };
+window.mdEditorOpenFile = async (path) => { await bootReady; await openHandedOver(path); editor.focus(); return true; };
 
 // Read by MD Editor.app to avoid opening the same file in two tabs
 window.mdEditorIsBlank = () => {
   const sample = $('#sample').textContent.replace(/^\n/, '');
-  const text = documentValue();
-  return !link && !dirty && (text.trim() === '' || text === sample);
+  return !link && !dirty && (editor.value.trim() === '' || editor.value === sample);
 };
 window.mdEditorLinkPath = () => (link && link.kind === 'server' ? fullPath(link.path) : null);
 // A dirty large file is intentionally not copied to localStorage. Keep its WebPage alive when the
@@ -58,7 +57,8 @@ window.mdEditorCanSuspend = () => !(bigMode && dirty);
 setDocExt(store.get(KEYS.ext) || 'md');
 const saved = store.get(KEYS.doc);
 editor.value = saved !== null ? saved : $('#sample').textContent.replace(/^\n/, '');
-if (editor.value.length > MAX_NATIVE_FILE_SIZE) setBigMode(true, editor.value);
+setBigMode(editor.value.length >= BIG_LIMIT);
+if (bigMode) indexBigLines(editor.value);
 histLoad();
 nameInput.value = store.get(KEYS.name) || 'untitled';
 fitName();
@@ -71,7 +71,7 @@ restoreLink().then(() => {
   return detectServer();
 }).then(async () => {
   // a restored link has no disk copy yet: read it once so Unsaved is exact
-  if (!bigMode && link && baseline === null && await ensureBaseline()) { dirty = lfText(documentValue()) !== baseline; showLink(); }
+  if (link && baseline === null && await ensureBaseline()) { dirty = lfText(editor.value) !== baseline; showLink(); }
   refreshView();       // Compare becomes available once the link and the server are known
   bootDone();
   if (serverRoot && new URLSearchParams(location.search).has('open')) return openLastFromLauncher();

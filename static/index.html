@@ -91,7 +91,6 @@
                       placeholder="Write Markdown here…"></textarea>
             <pre id="hl" aria-hidden="true" inert></pre>
           </div>
-          <div id="largeEditor" class="cm-host" aria-label="Large-file editor"></div>
         </div>
         <!-- Focus lands here only when Tab was NOT consumed by an inline suggestion; suggest.js then indents instead.
              Outside the scroller on purpose: focusing it must never scroll the document. -->
@@ -99,7 +98,6 @@
       </section>
       <section class="pane pane-preview" id="previewPane" aria-label="Preview">
         <article id="preview" class="prose"></article>
-        <div id="largePreview" class="cm-host" aria-label="Large-file preview, read only"></div>
       </section>
       <section class="pane pane-compare" id="comparePane" aria-label="File on disk (original), read only">
         <div class="pbar">
@@ -107,7 +105,6 @@
           <button type="button" class="pcopy" id="cmpCopy" title="Copy the original (file on disk)">Copy</button>
         </div>
         <div id="cmp"></div>
-        <div id="largeCompare" class="cm-host" aria-label="File on disk (original), read only"></div>
       </section>
     </main>
 
@@ -207,7 +204,6 @@ struct GreetingView: View {
 > Unknown fence tags still render as a plain code block with a copy button.
 </script>
 
-  <script src="vendor/codemirror6.js"></script>
   <!-- App code, in this order. They are classic scripts that share one global scope. -->
   <script src="js/util.js"></script>
   <script src="js/bigfile.js"></script>

@@ -331,11 +331,6 @@ async function renderPreview(src) {
 }
 
 function render() {
-  if (bigMode) {
-    if (!codeLang && ['split', 'preview'].includes(app.dataset.view)) scheduleBigPreview();
-    updateStats();
-    return;
-  }
   // the editor layer first: whatever happens to the preview below, typing must always show its colours
   paintEditor();
   verifyEditorPaint();

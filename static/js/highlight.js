@@ -244,7 +244,7 @@ function applyLocal(d) {
 
 // Brings the layer to the editor's text at once. Called on every edit and by render().
 function paintEditor() {
-  if (bigMode) return;
+  if (bigMode) { paintBigEditor(); return; }
   const text = editor.value;
   if (layerText === null || hl.children.length !== layerLines) {
     paintPlain(text);
@@ -367,7 +367,8 @@ let hlWatchShown = false;
 function hlWatch() {
   const epoch = hlEpoch;
   setTimeout(() => {
-    // CodeMirror owns large documents, so the native-overlay diagnostic does not apply there.
+    // Large mode has a separate visible-window colour pipeline. It intentionally never creates a
+    // whole-document highlight session, so applying the small-file diagnostic here is a false alarm.
     if (bigMode || hlWatchShown || epoch !== hlEpoch || !codeLang || hlOff) return;
     const text = editor.value;
     if (!text.trim()) return;

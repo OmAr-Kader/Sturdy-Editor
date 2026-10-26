@@ -43,7 +43,7 @@ function localStats(text) {
 }
 async function updateStats() {
   if (bigMode) {
-    statsEl.textContent = `${bigLength().toLocaleString()} chars · ${bigLines().toLocaleString()} lines · CodeMirror`;
+    statsEl.textContent = `${bigTextLength.toLocaleString()} chars · ${bigLineStarts.length.toLocaleString()} lines · large-file mode`;
     return;
   }
   const text = editor.value;
@@ -84,6 +84,7 @@ function scheduleSave() {
 }
 
 editor.addEventListener('input', () => {
+  refreshBigIndex();
   paintEditor(); scheduleRender(); scheduleSave();
   if (app.dataset.view === 'compare') scheduleDiff();
   // Unsaved = differs from the file on disk (baseline); without a known disk copy any edit counts
