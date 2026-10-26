@@ -284,6 +284,31 @@ mod tests {
     }
 
     #[test]
+    fn colouring_routes_work_through_the_router() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        // a route needs the same guard headers as every other one
+        assert_eq!(call("POST", "/api/hl/sync", &[("Host", "app"), ("Content-Type", "application/json")], "{}").0, 403);
+        let full = serde_json::json!({ "doc": "ffi-t", "mode": "code", "lang": "rs", "from": 0, "removed": 1, "lines": ["fn a() {}", "let x = 1;"], "n": 2, "len": 20, "full": true }).to_string();
+        let (s, _, b) = call("POST", "/api/hl/sync", &JSON, &full);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"from\":0") && b.contains("token keyword"), "{b}");
+        let delta = serde_json::json!({ "doc": "ffi-t", "mode": "code", "lang": "rs", "from": 1, "removed": 1, "lines": ["let y = 2;"], "n": 2, "len": 20 }).to_string();
+        let (s, _, b) = call("POST", "/api/hl/sync", &JSON, &delta);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"from\":1"), "{b}");
+        let bad = serde_json::json!({ "doc": "ffi-t", "mode": "code", "lang": "rs", "from": 1, "removed": 1, "lines": ["z"], "n": 5, "len": 1 }).to_string();
+        let (_, _, b) = call("POST", "/api/hl/sync", &JSON, &bad);
+        assert!(b.contains("resync"), "{b}");
+        let blocks = serde_json::json!({ "items": [{ "mode": "code", "lang": "json", "text": "{\"a\": 1}" }, { "mode": "code", "lang": "nope", "text": "x" }] }).to_string();
+        let (s, _, b) = call("POST", "/api/hl/blocks", &JSON, &blocks);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"ok\":true") && b.contains("\"ok\":false"), "{b}");
+        let (s, _, _) = call("POST", "/api/hl/close", &JSON, "{\"doc\":\"ffi-t\"}");
+        assert_eq!(s, 200);
+    }
+
+    #[test]
     fn save_read_roundtrip_and_dialog_token() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();

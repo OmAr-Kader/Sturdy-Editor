@@ -3,11 +3,11 @@
 //! `root/../etc/x` can never pass the "is inside root" test.
 use std::path::{Component, Path, PathBuf};
 
-pub const EXTS: [&str; 40] = [
+pub const EXTS: [&str; 41] = [
     // Markdown / text
     "md", "markdown", "mdown", "txt",
     // Code files opened as editor-only (keep in step with CODE_EXTS in static/app.js)
-    "py", "pyw", "c", "h", "go", "jsx", "tsx", "kt", "kts", "swift", "rs", "java", "dart", "js", "mjs", "cjs", "ts", "mts", "cts", "json", "jsonc", "yaml", "yml", "toml", "sh", "bash", "zsh", "sql", "css", "html", "htm", "xhtml", "xml", "svg", "diff", "patch",
+    "py", "pyw", "c", "h", "go", "jsx", "tsx", "kt", "kts", "swift", "rs", "java", "dart", "js", "mjs", "cjs", "ts", "mts", "cts", "json", "jsonc", "yaml", "yml", "toml", "sh", "bash", "zsh", "sql", "css", "html", "htm", "xhtml", "xml", "svg", "diff", "patch", "log",
 ];
 
 pub fn has_allowed_ext(p: &Path) -> bool {

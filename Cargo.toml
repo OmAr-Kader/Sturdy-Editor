@@ -2,7 +2,7 @@
 name = "md-editor"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Markdown editor core (axum router) linked into the MD Editor XPC service"
 
 [lib]
@@ -22,6 +22,16 @@ percent-encoding = "2"
 devicons = "0.6.13"
 # Git-style line + word diff for the Compare view
 similar = { version = "3.2.0", features = ["inline"] }
+
+# Markdown parsing and coloring + for all supported code syntax
+pulldown-cmark = "0.13"
+syntaxmate = { version = "0.2", default-features = false, features = ["bundled-grammars"] }
+# Markdown overlay colouring (same regexes as the old JS highlighter, backreferences included)
+fancy-regex = "0.14"
+
+# For ``log and `.log` files and output formatting
+tailspin = { version = "7.0", default-features = false }
+ansi-to-html = "0.2"
 
 [profile.release]
 opt-level = 3

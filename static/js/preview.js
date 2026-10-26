@@ -1,9 +1,9 @@
-/* Markdown rendering: Prism code blocks, media, block-diffed preview.
+/* Markdown rendering: code blocks (coloured by the Rust helper), media, block-diffed preview.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
 'use strict';
 
-/* ---------- Markdown + Prism ---------- */
-// Fence tags people actually type -> Prism grammar names
+/* ---------- Markdown + code blocks ---------- */
+// Fence tags people actually type -> language names (used for the label; the helper resolves tags itself)
 const ALIASES = {
   rs: 'rust', py: 'python', golang: 'go',
   kt: 'kotlin', kts: 'kotlin',
@@ -44,12 +44,54 @@ function sizedCache(maxEntries, maxChars) {
   };
 }
 
-// Prism is the expensive part of highlighting; unchanged fences are looked up, not re-tokenized.
+// Code blocks are coloured by the Rust helper (src/highlight.rs). A block shows as plain code first and is coloured as
+// soon as the answer arrives; all blocks of one render go in a single request, and a block seen before is
+// taken from this cache without any request.
 const hlCache = sizedCache(400, 1000000);
-function prismHtml(code, lang, grammar) {
-  const key = lang + '\u0000' + code;
-  const hit = hlCache.get(key);
-  return hit !== undefined ? hit : hlCache.set(key, Prism.highlight(code, grammar, lang));
+let blockQueue = [];
+let blockTimer = 0;
+
+function queueBlock(item) {
+  blockQueue.push(item);
+  if (!blockTimer) blockTimer = setTimeout(flushBlocks, 0);
+}
+
+async function flushBlocks() {
+  blockTimer = 0;
+  const batch = blockQueue;
+  blockQueue = [];
+  if (!batch.length) return;
+  const keys = [], items = [];
+  batch.forEach((it) => {
+    if (!keys.includes(it.key)) { keys.push(it.key); items.push({ mode: 'code', lang: it.raw, text: it.source }); }
+  });
+  let results = null;
+  hlBlockStat.asked += items.length;
+  try {
+    results = (await api('/api/hl/blocks', { items }, 20000)).results;
+  } catch (err) {
+    hlBlockStat.failed++;
+    // helper busy or restarting: try once more shortly, then leave the plain code as it is
+    const again = batch.filter((it) => (it.tries = (it.tries || 0) + 1) < 3);
+    again.forEach((it) => blockQueue.push(it));
+    if (again.length && !blockTimer) blockTimer = setTimeout(flushBlocks, 1500);
+    return;
+  }
+  batch.forEach((it) => {
+    const r = results[keys.indexOf(it.key)];
+    if (!r) return;
+    if (r.ok) {
+      hlBlockStat.coloured++;
+      let html = hlCache.get(it.key);
+      if (html === undefined) html = hlCache.set(it.key, r.lines.join('\n'));
+      it.code.innerHTML = html;
+      it.code.className = 'language-' + it.lang;
+      it.pre.className = 'language-' + it.lang;
+    } else {
+      hlBlockStat.plain++;
+      it.wrap.dataset.lang = 'text';                 // no colouring for this language
+    }
+  });
 }
 
 function enhanceCodeBlocks(root) {
@@ -58,20 +100,11 @@ function enhanceCodeBlocks(root) {
     const match = /(?:^|\s)language-([^\s]+)/.exec(code.className);
     const raw = match ? match[1].toLowerCase() : '';
     const lang = ALIASES[raw] || raw;
-    const grammar = Prism.languages[lang];
     const source = code.textContent.replace(/\n$/, '');
-
-    if (grammar) {
-      code.innerHTML = prismHtml(source, lang, grammar);
-      code.className = 'language-' + lang;
-      pre.className = 'language-' + lang;
-    } else {
-      code.textContent = source;
-    }
 
     const wrap = document.createElement('div');
     wrap.className = 'codeblock';
-    wrap.dataset.lang = grammar ? lang : 'text';
+    wrap.dataset.lang = lang && lang !== 'plain' ? lang : 'text';   // corrected when the helper says it has no colouring
 
     const head = document.createElement('div');
     head.className = 'codehead';
@@ -82,6 +115,19 @@ function enhanceCodeBlocks(root) {
 
     pre.replaceWith(wrap);
     wrap.append(head, pre);
+
+    if (!lang || lang === 'plain') { code.textContent = source; return; }
+    const key = raw + '\u0000' + source;
+    const hit = hlCache.get(key);
+    if (hit !== undefined) {
+      hlBlockStat.cached++;
+      code.innerHTML = hit;
+      code.className = 'language-' + lang;
+      pre.className = 'language-' + lang;
+      return;
+    }
+    code.textContent = source;
+    queueBlock({ code, pre, wrap, key, raw, lang, source });
   });
 }
 
@@ -348,12 +394,13 @@ function renderPreview(src) {
 }
 
 function render() {
+  // the editor layer first: whatever happens to the preview below, typing must always show its colours
+  paintEditor();
+  verifyEditorPaint();
   if (!codeLang) {
     renderPreview(editor.value);
     activateMedia(preview);
   }
-  paintEditor();
-  verifyEditorPaint();
   updateStats();
 }
 

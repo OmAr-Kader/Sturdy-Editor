@@ -178,3 +178,6 @@ private struct FindBarView: View {
         .onAppear { isFocused = true }
     }
 }
+
+
+

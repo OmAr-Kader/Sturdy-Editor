@@ -78,6 +78,7 @@
 				<string>svg</string>
 				<string>diff</string>
 				<string>patch</string>
+				<string>log</string>
 			</array>
 			<key>CFBundleTypeName</key>
 			<string>Source File</string>

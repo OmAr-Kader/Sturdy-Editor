@@ -37,7 +37,7 @@ const store = {
 const FENCE = '`'.repeat(3);
 
 /* ---------- File types ----------
-   Markdown files get the editor + preview. Every other file whose language Prism already knows
+   Markdown files get the editor + preview. Every other file whose language the helper can colour
    (the same ones the code fences support) opens as a plain, colored code editor with just Edit | Compare
    (no Split / Preview). Keep this list in step with `EXTS` in src/paths.rs and the document types in
    MDEditor/Info.plist. */
@@ -49,9 +49,9 @@ const CODE_EXTS = {
   json: 'json', jsonc: 'json', yaml: 'yaml', yml: 'yaml', toml: 'toml',
   sh: 'bash', bash: 'bash', zsh: 'bash', sql: 'sql', css: 'css',
   html: 'markup', htm: 'markup', xhtml: 'markup', xml: 'markup', svg: 'markup',
-  diff: 'diff', patch: 'diff',
+  diff: 'diff', patch: 'diff', log: 'log',
 };
 const extOf = (name) => { const m = /\.([A-Za-z0-9]+)$/.exec(name || ''); return m ? m[1].toLowerCase() : ''; };
 const isKnownExt = (e) => MD_EXTS.includes(e) || e in CODE_EXTS;
 let docExt = 'md';                    // extension of the document being edited (new documents are .md)
-let codeLang = null;                  // Prism language when docExt is a code type, otherwise null (Markdown mode)
+let codeLang = null;                  // set when docExt is a code type, otherwise null (Markdown mode)

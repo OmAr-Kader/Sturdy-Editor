@@ -1,6 +1,6 @@
 # Markdown Editor (Rust / axum)
 
-Colored code fences (Prism) in the editor and the preview. Offline. The UI in `static/` is compiled
+Colored code fences (Shiki) in the editor and the preview. Offline. The UI in `static/` is compiled
 into the Rust core in release builds.
 
 ## Architecture
@@ -88,10 +88,57 @@ Click the chip next to the file name ("Linked . file.md" / "Not linked"). It sho
 and can't reach and the exact fix. On macOS you may see a one-time prompt to let the app access
 Documents, Desktop or Downloads: choose Allow.
 
-## Add a language
-Append `prism-<name>.min.js` (from the `prismjs` npm package, `components/`) to
-`static/vendor/prism.bundle.js` (after any language it extends) and add an alias in `static/app.js`
-if needed. Rebuild.
+## Syntax highlighting (Shiki)
+
+Code is colored by [Shiki](https://shiki.style) (TextMate grammars, the same family VS Code uses).
+It runs fully offline from one classic script, no modules and no network.
+
+`static/vendor/` holds:
+
+| File | What it is |
+|---|---|
+| `marked.umd.js` | Markdown parser |
+| `purify.min.js` | HTML sanitizer |
+| `shiki.bundle.js` | Shiki + the chosen grammars + themes in one file. **Generated, do not edit by hand.** Exposes `window.ShikiHL` (`init`, `has`, `codeToHtml`) |
+| `SHIKI-LICENSE.txt` | Shiki license |
+| `VERSION.txt` | Shiki version the bundle was built with |
+
+- The bundle uses Shiki's JavaScript regex engine, so there is **no WASM file** to load.
+- Light and dark themes are both emitted as CSS variables (`--shiki-light`, `--shiki-dark`), so
+  switching the app theme needs no re-highlighting.
+- An unknown language falls back to plain text (`ShikiHL.has(lang)` tells you if a language is loaded).
+
+## Add a language or theme (rebuild the bundle)
+
+Node.js is needed **only to rebuild the bundle**, not to build or run the app. Do it in a scratch
+folder outside the repo so the project stays clean. The list of bundled languages and themes lives in
+`scripts/shiki/entry.js`.
+
+1. Check the language id: `node -e "import('shiki').then(s=>console.log(Object.keys(s.bundledLanguages).join('\n')))"`
+   (run inside the scratch folder after step 2).
+2. Build:
+
+   ```bash
+   PROJECT="/path/to/this/repo"
+   mkdir -p ~/Downloads/Temp/shiki-build && cd ~/Downloads/Temp/shiki-build
+   npm init -y
+   npm i shiki @shikijs/langs @shikijs/themes esbuild
+   cp "$PROJECT/scripts/shiki/entry.js" .
+   ```
+
+3. Edit `entry.js` (also in `scripts/shiki/`): add `import <name> from '@shikijs/langs/<id>'` and add
+   `<name>` to the `langs` array. Add an alias in `static/app.js` if the file extension differs from the
+   language id.
+4. Bundle and copy:
+
+   ```bash
+   npx esbuild entry.js --bundle --minify --format=iife --outfile=shiki.bundle.js
+   cp shiki.bundle.js "$PROJECT/static/vendor/shiki.bundle.js"
+   cp node_modules/shiki/LICENSE "$PROJECT/static/vendor/SHIKI-LICENSE.txt"
+   node -p "'shiki ' + require('./node_modules/shiki/package.json').version" > "$PROJECT/static/vendor/VERSION.txt"
+   ```
+
+5. Rebuild the app.
 
 ## The macOS app
 
@@ -139,4 +186,4 @@ xcodebuild -project MDEditor.xcodeproj \
            -destination 'platform=macOS' \
            ONLY_ACTIVE_ARCH=YES \
            build
->
+-->

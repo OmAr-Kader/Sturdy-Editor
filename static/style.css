@@ -399,6 +399,12 @@ button, select, input { font: inherit; color: inherit; }
 }
 .codeblock pre code { font: inherit; background: none; padding: 0; white-space: pre; }
 
+/* ---------- Log colours (src/logs.rs: tailspin -> ansi-to-html writes var(--red, ...) etc.) ---------- */
+:root {
+  --black: #11151c; --red: var(--t-var); --green: var(--t-str); --yellow: var(--t-meta);
+  --blue: var(--t-fn); --magenta: var(--t-kw); --cyan: var(--t-op); --white: var(--text);
+}
+
 /* ---------- Prism token colors ---------- */
 .token.comment, .token.prolog, .token.doctype, .token.cdata { color: var(--t-comment); font-style: italic; }
 .token.punctuation { color: var(--t-punct); }

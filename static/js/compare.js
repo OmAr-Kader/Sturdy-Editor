@@ -97,39 +97,26 @@ async function runDiff() {
   if (r.mtime) baselineMtime = r.mtime;
   paintCompare(old, r);
 }
-// The original gets the same coloring as the editor (Prism for code, the Markdown highlighter for
-// .md), cut into one HTML string per line; spans that cross a line break are closed and reopened.
-function splitHtmlLines(html) {
-  const lines = [], open = [];
-  let cur = '';
-  const re = /<\/?[^>]+>|[^<]+/g;
-  let m;
-  while ((m = re.exec(html))) {
-    const tok = m[0];
-    if (tok[0] === '<') {
-      if (tok[1] === '/') open.pop(); else if (!tok.endsWith('/>')) open.push(tok);
-      cur += tok;
-    } else {
-      tok.split('\n').forEach((part, k) => {
-        if (k > 0) { cur += '</span>'.repeat(open.length); lines.push(cur); cur = open.join(''); }
-        cur += part;
-      });
-    }
-  }
-  lines.push(cur);
-  return lines;
-}
-const plainOf = (h) => h.replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&amp;/g, '&');
-let cmpHl = { src: null, lang: null, lines: [] };
+// The original gets the same coloring as the editor (code languages and the Markdown highlighter, both done by the
+// Rust helper), one HTML string per line. It shows plain at once and is painted again when the colours arrive.
+let cmpHl = { src: null, key: null, lines: null };
+let cmpLast = null;
 function originalLines(old) {
-  if (cmpHl.src === old && cmpHl.lang === codeLang) return cmpHl.lines;
-  const src = old.split('\n');
-  let hl = null;
-  try { hl = splitHtmlLines(highlightChunks(old).join('')); } catch (e) { hl = null; }
-  // a line whose colored text does not match the source exactly falls back to plain text
-  const lines = src.map((t, i) => (hl && hl[i] !== undefined && plainOf(hl[i]) === t ? hl[i] : escapeHtml(t)));
-  cmpHl = { src: old, lang: codeLang, lines };
-  return lines;
+  const key = (codeLang ? 'code:' + docExt : 'md');
+  if (cmpHl.src === old && cmpHl.key === key) return cmpHl.lines || old.split('\n').map(escapeHtml);
+  cmpHl = { src: old, key, lines: null };
+  colourOriginal(old, key);
+  return old.split('\n').map(escapeHtml);
+}
+async function colourOriginal(old, key) {
+  try {
+    const r = await api('/api/hl/blocks', { items: [{ mode: codeLang ? 'code' : 'md', lang: codeLang ? docExt : null, text: old }] }, 30000);
+    const res = r.results && r.results[0];
+    if (cmpHl.src !== old || cmpHl.key !== key) return;                  // another file / type meanwhile
+    if (!res || !res.ok || res.lines.length !== old.split('\n').length) return;
+    cmpHl.lines = res.lines;
+    if (cmpLast && cmpLast.old === old && app.dataset.view === 'compare') paintCompare(cmpLast.old, cmpLast.r);
+  } catch (err) { /* stays plain */ }
 }
 // Marks changed words (<em>) inside an already colored line, closing <em> around every tag so nesting stays valid.
 function withEmphasis(html, segs) {
@@ -154,6 +141,7 @@ function withEmphasis(html, segs) {
 }
 
 function paintCompare(old, r) {
+  cmpLast = { old, r };
   cmpMap = r.map || [];
   // left: highlight bars behind the editor text (same font, so word marks line up)
   dlin.innerHTML = r.new.map((l) => `<div class="dl" style="top:calc(var(--padt) + ${l.i} * var(--lh))">${segHtml(l.s)}</div>`).join('');

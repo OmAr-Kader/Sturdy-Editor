@@ -629,6 +629,51 @@ pub async fn diff(State(st): St, req: Request) -> Res {
     ok(serde_json::to_value(r).map_err(|_| ApiError::new(500, "Diff failed"))?)
 }
 
+/* ---------- syntax colouring (see highlight.rs) ---------- */
+/// Colouring never runs on the request thread, and never more than one job at a time: it can be busy for a
+/// moment on a huge file, but it can never starve save / read / diff, which use other blocking threads.
+fn hl_gate() -> &'static tokio::sync::Semaphore {
+    static G: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    G.get_or_init(|| tokio::sync::Semaphore::new(1))
+}
+
+/// Edit of the text being typed: only the changed lines come in, only the re-coloured lines go out.
+pub async fn hl_sync(req: Request) -> Res {
+    let r: crate::highlight::SyncReq = body(req).await?;
+    let _permit = hl_gate().acquire().await.map_err(|_| ApiError::new(500, "Highlight failed"))?;
+    let ans = tokio::task::spawn_blocking(move || crate::highlight::sync(r))
+        .await
+        .map_err(|_| ApiError::new(500, "Highlight failed"))?;
+    ok(serde_json::to_value(ans).map_err(|_| ApiError::new(500, "Highlight failed"))?)
+}
+
+#[derive(Deserialize)]
+struct HlBlocksReq {
+    items: Vec<crate::highlight::BlockReq>,
+}
+
+/// Whole texts without a session: preview code blocks and the Compare original.
+pub async fn hl_blocks(req: Request) -> Res {
+    let HlBlocksReq { items } = body(req).await?;
+    let _permit = hl_gate().acquire().await.map_err(|_| ApiError::new(500, "Highlight failed"))?;
+    let results = tokio::task::spawn_blocking(move || crate::highlight::blocks(items))
+        .await
+        .map_err(|_| ApiError::new(500, "Highlight failed"))?;
+    ok(json!({ "results": results }))
+}
+
+#[derive(Deserialize)]
+struct HlCloseReq {
+    doc: String,
+}
+
+/// The page closed or switched file: forget its colouring session.
+pub async fn hl_close(req: Request) -> Res {
+    let HlCloseReq { doc } = body(req).await?;
+    crate::highlight::close(&doc);
+    ok(json!({ "ok": true }))
+}
+
 /* ---------- standalone HTML export ---------- */
 const EXPORT_CSS: &str = r#"
 :root{color-scheme:light}
@@ -656,7 +701,8 @@ body{margin:0;background:#fff;color:#1b2230}
 .token.atrule,.token.attr-value,.token.keyword{color:#8250df}
 .token.function,.token.class-name{color:#0b61c4}
 .token.regex,.token.important,.token.variable,.token.deleted{color:#c4302b}
-.token.macro,.token.attribute,.token.annotation,.token.lifetime-annotation,.token.label{color:#946a00}
+.token.macro,.token.attribute,.token.annotation,.token.lifetime-annotation,.token.label,.token.directive{color:#946a00}
+.token.bold{font-weight:700}.token.italic{font-style:italic}.token.interpolation-punctuation,.token.coord{color:#3b6ea5}
 .token.important,.token.bold{font-weight:700}"#;
 
 fn form_decode(s: &str) -> String {

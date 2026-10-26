@@ -191,6 +191,7 @@ function askYesNo(title, message, okLabel = 'OK') {
 function setDocExt(ext) {
   docExt = isKnownExt(ext) ? ext : 'md';
   codeLang = CODE_EXTS[docExt] || null;
+  hlReset();   // another file type: the colouring session starts over
   app.dataset.mode = codeLang ? 'code' : 'md';
   extEl.textContent = '.' + docExt;
   saveBtn.textContent = codeLang ? 'Save' : 'Save .md';
@@ -216,6 +217,7 @@ function applyDocument(original, fileName, newLink, mtime = null) {
   crlf = /\r\n/.test(original);
   dirty = false;
   editor.value = original.replace(/^\uFEFF/, '');
+  hlReset();   // a different document: colour it from scratch
   histReset();
   nameInput.value = stripExt(fileName);
   fitName();

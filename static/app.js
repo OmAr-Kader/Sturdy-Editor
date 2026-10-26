@@ -53,6 +53,9 @@ updateTitle();
 wanted = store.get(viewKey()) || '';
 refreshView();
 render();
+// Shiki loads asynchronously: until it is ready everything shows uncolored; onShikiReady() (highlight.js) then paints the colors once.
+if (window.ShikiHL) window.ShikiHL.init().then(onShikiReady).catch((err) => console.error('Shiki did not start:', err));
+else console.error('Shiki bundle did not load (static/vendor/shiki.bundle.js)');
 restoreLink().then(() => {
   if (link) setStatus(`Linked to ${link.kind === 'server' ? link.path : link.name} — Save overwrites it`);
   return detectServer();
