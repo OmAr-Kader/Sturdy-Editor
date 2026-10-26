@@ -7,12 +7,14 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
+use pulldown_cmark::{html, Options, Parser};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 pub type St = State<Arc<AppState>>;
 const MAX_BODY: usize = 20 * 1024 * 1024;
@@ -230,6 +232,11 @@ struct StatsReq {
     text: String,
 }
 
+#[derive(Deserialize, Default)]
+struct RenderReq {
+    text: Option<String>,
+}
+
 /// Counts exactly like the JavaScript status line did, but without allocating line/word arrays in
 /// the web-content process. `chars` is UTF-16 code units because that is what `String.length` reports.
 fn text_stats(text: &str) -> (usize, usize, usize) {
@@ -245,6 +252,29 @@ pub async fn stats(req: Request) -> Res {
         .await
         .map_err(|_| ApiError::new(500, "Stats failed"))?;
     ok(json!({ "words": words, "chars": chars, "lines": lines }))
+}
+
+/// Markdown rendering lives in Rust so Preview has no multi-megabyte JavaScript parser dependency.
+/// Raw HTML is disabled; this makes the returned fragment safe to insert directly in the app page.
+pub async fn render_markdown(req: Request) -> Res {
+    let RenderReq { text } = body(req).await?;
+    let text = text.unwrap_or_default();
+    let rendered = tokio::task::spawn_blocking(move || {
+        let mut options = Options::empty();
+        options.insert(Options::ENABLE_TABLES);
+        options.insert(Options::ENABLE_FOOTNOTES);
+        options.insert(Options::ENABLE_STRIKETHROUGH);
+        options.insert(Options::ENABLE_TASKLISTS);
+        let parser = Parser::new_ext(&text, options).filter(|event| {
+            !matches!(event, pulldown_cmark::Event::Html(_) | pulldown_cmark::Event::InlineHtml(_))
+        });
+        let mut out = String::new();
+        html::push_html(&mut out, parser);
+        out
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Preview rendering failed"))?;
+    ok(json!({ "html": rendered }))
 }
 
 #[derive(Deserialize, Default)]
@@ -389,6 +419,13 @@ struct PathReq {
 }
 
 #[derive(Deserialize, Default)]
+struct ReadRangeReq {
+    path: Option<String>,
+    offset: Option<u64>,
+    length: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
 struct IconReq {
     name: Option<String>,
     dark: Option<bool>,
@@ -498,6 +535,57 @@ pub async fn read(State(st): St, req: Request) -> Res {
         "name": file_name(&abs),
         "content": String::from_utf8_lossy(&bytes),
         "mtime": meta.map(|m| mtime_tag(&m)).unwrap_or_default(),
+    }))
+}
+
+/// Metadata is deliberately separate from `/api/read`: the page can choose the lightweight,
+/// incremental path before a large file is copied through XPC and WebKit as one giant JSON value.
+pub async fn file_meta(State(st): St, req: Request) -> Res {
+    let PathReq { path } = body(req).await?;
+    let abs = to_abs(&st, path)?;
+    let meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
+    if !meta.is_file() || meta.len() > MAX_FILE {
+        return Err(ApiError::new(404, "File not found or too large"));
+    }
+    ok(json!({
+        "path": rel(&st.root, &abs),
+        "name": file_name(&abs),
+        "bytes": meta.len(),
+        "mtime": mtime_tag(&meta),
+    }))
+}
+
+/// Reads at most 1 MiB and ends on a UTF-8 boundary. `next` is the byte offset for the following
+/// request. Text files are expected to be UTF-8; malformed bytes are replaced, matching `/api/read`.
+pub async fn read_range(State(st): St, req: Request) -> Res {
+    let ReadRangeReq { path, offset, length } = body(req).await?;
+    let abs = to_abs(&st, path)?;
+    let meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
+    if !meta.is_file() || meta.len() > MAX_FILE {
+        return Err(ApiError::new(404, "File not found or too large"));
+    }
+    let offset = offset.unwrap_or(0).min(meta.len());
+    let wanted = length.unwrap_or(512 * 1024).clamp(4096, 1024 * 1024);
+    let mut file = tokio::fs::File::open(&abs).await.map_err(io_err)?;
+    file.seek(std::io::SeekFrom::Start(offset)).await.map_err(io_err)?;
+    let remaining = (meta.len() - offset).min(wanted as u64 + 4) as usize;
+    let mut buf = vec![0; remaining];
+    let n = file.read(&mut buf).await.map_err(io_err)?;
+    buf.truncate(n);
+    let mut take = n.min(wanted);
+    if let Err(err) = std::str::from_utf8(&buf[..take]) {
+        // `None` means the final UTF-8 sequence is merely incomplete. End before it so the next
+        // request begins with the complete scalar. Malformed bytes inside the file remain lossy,
+        // matching the legacy whole-file endpoint.
+        if err.error_len().is_none() { take = err.valid_up_to(); }
+    }
+    let content = String::from_utf8_lossy(&buf[..take]);
+    let next = offset + take as u64;
+    ok(json!({
+        "content": content,
+        "offset": offset,
+        "next": next,
+        "done": next >= meta.len(),
     }))
 }
 

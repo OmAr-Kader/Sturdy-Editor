@@ -14,12 +14,11 @@ const tabSink = $('#tabSink');
 let suggActive = false;
 let tabProbe = false, tabProbeTimer = 0, suggTimer = 0;
 
-// Markdown prose gets spellcheck + suggestions; code files get neither (squiggles and predictions are noise there).
+// Keep WebKit's native spelling and inline completion available in every file mode. The alignment
+// probe below is only needed for Markdown's overlaid colours; native assistance itself stays on.
 function typingAssist() {
-  const on = !codeLang;
-  editor.spellcheck = on;
-  editor.setAttribute('writingsuggestions', String(on));
-  if (!on) setSuggActive(false);
+  editor.spellcheck = true;
+  editor.setAttribute('writingsuggestions', 'true');
 }
 
 function setSuggActive(on) {
@@ -51,7 +50,7 @@ function caretAtTextEnd() {
 }
 
 function checkSuggestion() {
-  if (codeLang || document.activeElement !== editor || !caretAtTextEnd()) { setSuggActive(false); return; }
+  if (bigMode || codeLang || document.activeElement !== editor || !caretAtTextEnd()) { setSuggActive(false); return; }
   // a suggestion only ever adds whole lines to the textarea
   setSuggActive(textareaTextHeight() - hlTextHeight() >= LH() * 0.5);
 }
@@ -64,8 +63,9 @@ editor.addEventListener('input', () => requestAnimationFrame(checkSuggestion));
    When a suggestion is plausible (caret at the end of a text line) the key is left alone. If nothing was
    accepted, WebKit moves focus to #tabSink; that is the signal to take focus back and indent instead. */
 function likelySuggestion() {
-  if (!TAB_NATIVE_FIRST || codeLang) return false;
+  if (!TAB_NATIVE_FIRST) return false;
   if (suggActive) return true;
+  if (bigMode) return false; // CodeMirror owns Tab and completion behavior in large mode.
   const v = editor.value, p = editor.selectionStart;
   if (p !== editor.selectionEnd || p === 0) return false;
   const eol = v.indexOf('\n', p);

@@ -94,3 +94,5 @@ build/
 xcuserdata/
 *.xcuserstate
 .DS_Store
+
+examples

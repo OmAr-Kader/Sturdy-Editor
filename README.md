@@ -83,6 +83,22 @@ Rust tests (no Xcode needed): `cargo test`.
 `/api/pick` · `/api/picksave` · `/api/allow` · `/api/open` · `/api/last` · `/api/fileicon` ·
 `/api/read` · `/api/ls` · `/api/diff` · `/api/save` · `/api/saveas` · `GET /media/{path}` (Range supported)
 
+## Large files
+
+`MAX_NATIVE_FILE_SIZE` in `static/js/bigfile.js` defaults to 500 KiB. Files larger than that use the
+bundled CodeMirror 6 editor; smaller files keep the native textarea, spell checking, writing
+suggestions, and the existing Rust syntax-colour overlay unchanged.
+
+The Rust core reports metadata first and sends large source in bounded `/api/readrange` chunks,
+avoiding one giant JSON/XPC transfer. CodeMirror owns large-file editing and virtualizes its DOM.
+Large Preview and Compare use separate read-only CodeMirror views, so no native textarea/highlight
+layer can overlap or drift. The top-bar view controls remain unchanged. Large drafts are not copied
+to localStorage, and a dirty large-file tab is kept alive until saved.
+
+Syntax aliases are configured in `src/highlight.rs` through the static `OPEN_AS` table. For example,
+`("bash", &["toml", "xml"])` means `OPEN_AS BASH=toml,xml`, applying Bash colouring to those file
+extensions and fenced-code tags. `.log` and ` ```log ` use the dedicated log highlighter.
+
 ## If something doesn't link
 Click the chip next to the file name ("Linked . file.md" / "Not linked"). It shows what the page can
 and can't reach and the exact fix. On macOS you may see a one-time prompt to let the app access

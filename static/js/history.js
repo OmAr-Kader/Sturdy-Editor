@@ -21,7 +21,7 @@ const isHigh = (c) => c >= 0xD800 && c <= 0xDBFF;
 const isLow = (c) => c >= 0xDC00 && c <= 0xDFFF;
 
 function histReset() {
-  undoStack = []; redoStack = []; histChars = 0; histLastAt = 0; histPrev = editor.value;
+  undoStack = []; redoStack = []; histChars = 0; histLastAt = 0; histPrev = bigMode ? '' : editor.value;
   store.set(HIST_KEY, '');
 }
 
@@ -39,6 +39,7 @@ function histMerge(last, e) {
 }
 
 function histRecord() {
+  if (bigMode) { histPrev = ''; return; }
   const cur = editor.value, prev = histPrev;
   if (cur === prev) return;
   const max = Math.min(prev.length, cur.length);
@@ -97,6 +98,7 @@ const undo = () => histStep(true);
 const redo = () => histStep(false);
 
 function histSave() {
+  if (bigMode) { store.set(HIST_KEY, ''); return; }
   let u = undoStack, s = '';
   for (let i = 0; i < 6; i++) {
     s = JSON.stringify({ v: 1, h: hashText(editor.value), u, r: redoStack });

@@ -126,6 +126,7 @@ if (HL_DEBUG) {
 // The document (or its file type) changed: start the helper's session over and rebuild the layer.
 function hlReset() {
   hlEpoch++;
+  hlWatchShown = false;
   setTimeout(hlWatch, 0);
   layerText = null;
   hlSent = null;
@@ -243,6 +244,7 @@ function applyLocal(d) {
 
 // Brings the layer to the editor's text at once. Called on every edit and by render().
 function paintEditor() {
+  if (bigMode) return;
   const text = editor.value;
   if (layerText === null || hl.children.length !== layerLines) {
     paintPlain(text);
@@ -256,6 +258,7 @@ function paintEditor() {
 
 // Safety net: the layer must spell exactly the editor's text. Run by render().
 function verifyEditorPaint() {
+  if (bigMode) return;
   const text = editor.value;
   if (text.length > 300000 || hl.textContent === text + '\n') return;
   paintPlain(text);
@@ -265,7 +268,7 @@ function verifyEditorPaint() {
 
 /* ---------- talking to the helper ---------- */
 function hlSchedule() {
-  if (hlOff || layerText === null) return;
+  if (bigMode || hlOff || layerText === null) return;
   if (layerText.length > HL_MAX_CHARS) { hlGiveUp('this file has ' + layerText.length.toLocaleString('en-US') + ' characters; colouring is limited to ' + HL_MAX_CHARS.toLocaleString('en-US')); return; }
   if (hlSending !== null) { hlAgain = true; return; }
   hlSend();
@@ -364,7 +367,8 @@ let hlWatchShown = false;
 function hlWatch() {
   const epoch = hlEpoch;
   setTimeout(() => {
-    if (hlWatchShown || epoch !== hlEpoch || !codeLang || hlOff) return;
+    // CodeMirror owns large documents, so the native-overlay diagnostic does not apply there.
+    if (bigMode || hlWatchShown || epoch !== hlEpoch || !codeLang || hlOff) return;
     const text = editor.value;
     if (!text.trim()) return;
     if (hl.querySelector('[style],[class^="token"]')) return;                    // coloured: nothing to say

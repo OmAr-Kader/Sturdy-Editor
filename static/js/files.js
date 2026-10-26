@@ -5,7 +5,7 @@
 const withEol = (text) => (crlf ? text.replace(/\n/g, '\r\n') : text);
 
 function markSaved() {
-  dirty = lfText(editor.value) !== baseline;   // text typed during the save stays Unsaved
+  dirty = bigMode ? false : lfText(editor.value) !== baseline;   // native edits typed during save stay Unsaved
   showLink();
   const where = link ? fullPath(link.path) : '';
   setStatus(`Saved to ${where} at ${clock()}`);
@@ -18,7 +18,8 @@ async function writeLinked(text) {
     if (err.data && err.data.outside) { askAllow(link.path, () => writeLinked(text)); return; }
     throw err;
   }
-  setBaseline(lfText(text), data.mtime || null);
+  if (bigMode) { baseline = null; baselineMtime = data.mtime || null; destroyBigCompare(); }
+  else setBaseline(lfText(text), data.mtime || null);
   markSaved();
 }
 
@@ -50,12 +51,13 @@ async function saveAsServer(text) {
   nameInput.value = stripExt(link.name);
   fitName();
   store.set(KEYS.name, nameInput.value);
-  setBaseline(lfText(text), data.mtime || null);
+  if (bigMode) { baseline = null; baselineMtime = data.mtime || null; destroyBigCompare(); }
+  else setBaseline(lfText(text), data.mtime || null);
   markSaved();
 }
 
 async function saveMd(saveAs = false) {
-  const text = withEol(editor.value);
+  const text = withEol(documentValue());
   try {
     if (link && !saveAs) return await writeLinked(text);
     if (serverRoot) return await saveAsServer(text);
@@ -209,20 +211,31 @@ function setDocExt(ext) {
 }
 
 // One place that puts a document into the editor and links it to its file (when known).
-function applyDocument(original, fileName, newLink, mtime = null) {
+function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded = false, openedCrlf = false) {
   link = newLink;
-  baseline = newLink ? lfText(original) : null;   // before setDocExt: refreshView() may enter Compare
+  baseline = newLink && !alreadyLoaded ? lfText(original) : null;
   baselineMtime = mtime;
   setDocExt(extOf(fileName));
-  crlf = /\r\n/.test(original);
+  crlf = alreadyLoaded ? openedCrlf : /\r\n/.test(original);
   dirty = false;
-  editor.value = original.replace(/^\uFEFF/, '');
-  hlReset();   // a different document: colour it from scratch
-  histReset();
+  let openedLarge = alreadyLoaded;
+  if (!alreadyLoaded) {
+    const text = original.replace(/^\uFEFF/, '');
+    openedLarge = text.length > MAX_NATIVE_FILE_SIZE;
+    if (openedLarge) setBigMode(true, text);
+    else { setBigMode(false); editor.value = text; }
+  }
+  if (!openedLarge) {
+    hlReset();   // native editor only
+    histReset();
+  } else {
+    store.set(HIST_KEY, '');
+  }
   nameInput.value = stripExt(fileName);
   fitName();
   scroller.scrollTop = 0;
-  render();
+  if (openedLarge) { updateStats(); refreshView(); }
+  else render();
   scheduleSave();
   showLink();
   if (newLink) {
@@ -231,6 +244,22 @@ function applyDocument(original, fileName, newLink, mtime = null) {
   }
   // Already in Compare: refreshView() sees no view change, so repaint against the new baseline here
   if (app.dataset.view === 'compare') scheduleDiff(0);
+}
+
+async function openDocument(path) {
+  const meta = await api('/api/filemeta', { path }, 8000);
+  const newLink = { kind: 'server', path: meta.path, name: meta.name };
+  if (meta.bytes > MAX_NATIVE_FILE_SIZE) {
+    // Establish the real file mode before any source is shown: .log opens as log, never as the
+    // previous tab's Markdown mode while progressive loading is under way.
+    link = newLink;
+    setDocExt(extOf(meta.name));
+    const loaded = await readDocumentIncrementally(path, meta);
+    applyDocument('', meta.name, newLink, meta.mtime || null, true, loaded.crlf);
+  } else {
+    const original = (await api('/api/read', { path }, 8000)).content;
+    applyDocument(original, meta.name, newLink, meta.mtime || null);
+  }
 }
 
 // Permission step for a file outside the folder the server watches (e.g. an external drive).

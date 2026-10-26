@@ -17,8 +17,6 @@ const ALIASES = {
 };
 const LABELS = { markup: 'html', plain: 'text', '': 'text' };
 
-marked.setOptions({ gfm: true, breaks: false });
-
 function escapeHtml(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
@@ -251,9 +249,8 @@ function enhanceMedia(root) {
   });
 }
 
-// Sanitized HTML is built in a detached fragment that belongs to DOMPurify's inert document.
-// Safari/WebKit drops loads that start for <img>/<video> while they sit there, so the real `src`
-// is only assigned here, after the nodes are in the visible preview.
+// Safari/WebKit can drop loads that start before a media node reaches the visible preview, so the
+// real `src` is assigned only after enhancement has inserted the wrapper.
 function activateMedia(root) {
   root.querySelectorAll('[data-msrc]').forEach((n) => {
     const u = n.dataset.msrc;
@@ -314,92 +311,36 @@ function setMediaContext(dir, on) {
   scheduleRender();
 }
 
-/* Preview: rendered per top-level block and diffed, so an edit rebuilds only the blocks that
-   changed (the old code replaced the entire preview DOM on every keystroke: ~0.5 s of layout
-   on a 100 KB document). Raw HTML blocks can span several blocks (<details> ... </details>
-   around Markdown), and link definitions affect other blocks, so those cases fall back to one
-   whole-document render. */
-let previewItems = null; // [{ key, nodes }] describing #preview, or null when built in one piece
-let previewLinks = '';
+/* Preview is parsed by the Rust core. Keeping the parser outside WebKit avoids another large JS
+  dependency and keeps unsafe raw HTML out of the document. */
+let previewItems = null;
 
-function renderPreviewWhole(src) {
-  preview.innerHTML = DOMPurify.sanitize(marked.parse(src));
-  enhance(preview);
-  previewItems = null;
-}
-
-function blockNodes(tok, links) {
-  const html = marked.parser(Object.assign([tok], { links }));
-  const frag = DOMPurify.sanitize(html, { RETURN_DOM_FRAGMENT: true });
-  enhance(frag);
-  return Array.from(frag.childNodes);
-}
-
-// From scratch: one sanitize pass over every block (per-block sanitizing is ~2x slower for the
-// thousands of blocks in a big file), cut back into blocks at marker elements. Returns false
-// if the markers don't line up (e.g. someone typed the same inline HTML), so the caller can
-// fall back to a whole render.
-function buildPreview(next, links) {
-  const SEP = '<hr data-mdsep>';
-  const html = next.map((it) => marked.parser(Object.assign([it.tok], { links })) + SEP).join('');
-  const frag = DOMPurify.sanitize(html, { RETURN_DOM_FRAGMENT: true });
-  enhance(frag);
-  const groups = [[]];
-  for (const n of Array.from(frag.childNodes)) {
-    if (n.nodeType === 1 && n.tagName === 'HR' && n.hasAttribute('data-mdsep')) groups.push([]);
-    else groups[groups.length - 1].push(n);
+let previewSeq = 0;
+async function renderPreview(src) {
+  if (bigMode) return;
+  const seq = ++previewSeq;
+  try {
+    const r = await api('/api/render', { text: src }, 20000);
+    if (seq !== previewSeq || bigMode) return;
+    preview.innerHTML = r.html || '';
+    enhance(preview);
+    activateMedia(preview);
+  } catch (err) {
+    if (seq === previewSeq) setStatus(`Preview failed: ${err.message}`, true);
   }
-  groups.pop(); // empty tail after the last marker
-  if (groups.length !== next.length) return false;
-  const out = document.createDocumentFragment();
-  next.forEach((it, i) => { it.nodes = groups[i]; groups[i].forEach((n) => out.append(n)); });
-  preview.replaceChildren(out);
-  previewItems = next.map(({ key, nodes }) => ({ key, nodes }));
-  return true;
-}
-
-function renderPreview(src) {
-  const toks = marked.lexer(src);
-  if (toks.some((t) => t.type === 'html')) return renderPreviewWhole(src);
-  const links = toks.links || {};
-  const sig = JSON.stringify(links);
-  if (sig !== previewLinks) { previewItems = null; previewLinks = sig; }
-
-  const next = toks.filter((t) => t.type !== 'space').map((t) => ({ key: t.type + '\u0000' + t.raw, tok: t, nodes: null }));
-  let prev = previewItems;
-  if (!prev) {
-    preview.replaceChildren();
-    return buildPreview(next, links) || renderPreviewWhole(src);
-  }
-
-  let head = 0;
-  const max = Math.min(prev.length, next.length);
-  while (head < max && prev[head].key === next[head].key) head++;
-  let tail = 0;
-  while (tail < max - head && prev[prev.length - 1 - tail].key === next[next.length - 1 - tail].key) tail++;
-
-  // first node that belongs to an untouched block after the change (null = append at the end)
-  let anchor = null;
-  for (let k = prev.length - tail; k < prev.length && !anchor; k++) anchor = prev[k].nodes[0] || null;
-  for (let k = head; k < prev.length - tail; k++) prev[k].nodes.forEach((n) => n.remove());
-
-  for (let k = 0; k < head; k++) next[k].nodes = prev[k].nodes;
-  for (let k = 0; k < tail; k++) next[next.length - 1 - k].nodes = prev[prev.length - 1 - k].nodes;
-  for (let k = head; k < next.length - tail; k++) {
-    const nodes = blockNodes(next[k].tok, links);
-    next[k].nodes = nodes;
-    nodes.forEach((n) => preview.insertBefore(n, anchor));
-  }
-  previewItems = next.map(({ key, nodes }) => ({ key, nodes }));
 }
 
 function render() {
+  if (bigMode) {
+    if (!codeLang && ['split', 'preview'].includes(app.dataset.view)) scheduleBigPreview();
+    updateStats();
+    return;
+  }
   // the editor layer first: whatever happens to the preview below, typing must always show its colours
   paintEditor();
   verifyEditorPaint();
   if (!codeLang) {
     renderPreview(editor.value);
-    activateMedia(preview);
   }
   updateStats();
 }

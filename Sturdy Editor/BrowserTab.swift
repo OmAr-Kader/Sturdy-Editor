@@ -168,6 +168,12 @@ final class BrowserTab: NSObject, Identifiable {
     /// nothing is torn down.
     func suspend(unless isSelected: @escaping () -> Bool) async {
         guard let live = page else { return }
+        if !live.isLoading,
+           (try? await live.callJavaScript(
+               "return window.mdEditorCanSuspend ? window.mdEditorCanSuspend() : true"
+           )) as? Bool == false {
+            return
+        }
         let generation = suspendGeneration
         let captured = await capture(from: live)
         guard generation == suspendGeneration, page === live, !isSelected() else { return }
@@ -351,11 +357,17 @@ final class BrowserTab: NSObject, Identifiable {
         }
         // window.find(string, caseSensitive, backwards, wrapAround, wholeWord, searchInFrames, showDialog)
         // callJavaScript evaluates a function body, so the value has to be returned explicitly.
+        // Large documents use CodeMirror's virtual DOM, so its document model performs the search.
         // The query travels as an argument, never spliced into the script text.
-        let js = "return window.find(query, false, backwards, true, false, true, false)"
+        let js = "return window.mdEditorFind ? window.mdEditorFind(query, backwards) : window.find(query, false, backwards, true, false, true, false)"
         Task { [weak self] in
             let result = try? await self?.page?.callJavaScript(js, arguments: ["query": query, "backwards": backwards])
             self?.findHasNoMatch = (result as? Bool) == false
+            if result as? Bool == true {
+                _ = try? await self?.page?.callJavaScript(
+                    "if (window.mdEditorRevealFind) window.mdEditorRevealFind(); return true"
+                )
+            }
         }
     }
 

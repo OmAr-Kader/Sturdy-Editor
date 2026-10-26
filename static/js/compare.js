@@ -23,8 +23,32 @@ function validView(v) {
 }
 
 async function readDisk() {
+  if (bigMode && link) {
+    const meta = await api('/api/filemeta', { path: link.path }, 8000);
+    if (meta.bytes > MAX_NATIVE_FILE_SIZE) {
+      let offset = 0, pendingCr = '';
+      const chunks = [];
+      while (offset < meta.bytes) {
+        const part = await api('/api/readrange', { path: link.path, offset, length: BIG_CHUNK }, 15000);
+        let chunk = pendingCr + (part.content || '');
+        pendingCr = !part.done && chunk.endsWith('\r') ? '\r' : '';
+        if (pendingCr) chunk = chunk.slice(0, -1);
+        chunks.push(chunk.replace(/\r\n/g, '\n'));
+        offset = part.next;
+        if (part.done) break;
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+      return { text: lfText(chunks.join('')), mtime: meta.mtime || null };
+    }
+  }
   const r = await api('/api/read', { path: link.path }, 8000);
   return { text: lfText(r.content), mtime: r.mtime || null };
+}
+async function loadBigCompareFromDisk() {
+  const disk = await readDisk();
+  baselineMtime = disk.mtime;
+  showBigCompare(disk.text);
+  return disk.text;
 }
 async function ensureBaseline() {
   if (baseline !== null) return true;
@@ -44,12 +68,17 @@ function setBaseline(text, mtime = null) {
 function applyView(v) {
   app.dataset.view = v;
   document.querySelectorAll('.seg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === v)));
+  if (bigMode && (v === 'split' || v === 'preview')) scheduleBigPreview();
+  if (bigMode && v === 'compare') {
+    if (baseline !== null) showBigCompare(baseline);
+    else loadBigCompareFromDisk().catch((err) => setStatus(`Compare: ${err.message}`, true));
+  }
   if (v === 'compare') scheduleDiff(0);
 }
 async function setView(view, persist = true) {
   if (persist) { wanted = view; store.set(viewKey(), view); }
   let v = validView(view);
-  if (v === 'compare' && !(await ensureBaseline())) v = codeLang ? 'edit' : 'split';
+  if (v === 'compare' && !bigMode && !(await ensureBaseline())) v = codeLang ? 'edit' : 'split';
   applyView(v);
 }
 // Re-evaluates the wanted view (link restored, server found, file type changed, link lost).
@@ -78,6 +107,12 @@ cmpCopy.addEventListener('click', () => {
 
 function scheduleDiff(ms = 150) { clearTimeout(diffTimer); diffTimer = setTimeout(runDiff, ms); }
 async function runDiff() {
+  if (bigMode) {
+    if (app.dataset.view !== 'compare') return;
+    if (!bigCompare) await loadBigCompareFromDisk();
+    cmpLabel.textContent = dirty ? 'On disk · original' : 'On disk · no changes';
+    return;
+  }
   if (app.dataset.view !== 'compare' || baseline === null) return;
   const seq = ++diffSeq, text = lfText(editor.value);
   const req = link.kind === 'server'

@@ -42,6 +42,10 @@ function localStats(text) {
   };
 }
 async function updateStats() {
+  if (bigMode) {
+    statsEl.textContent = `${bigLength().toLocaleString()} chars · ${bigLines().toLocaleString()} lines · CodeMirror`;
+    return;
+  }
   const text = editor.value;
   if (!serverRoot) {
     const s = localStats(text);
@@ -69,7 +73,10 @@ let saveTimer = 0;
 function scheduleSave() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    const ok = store.set(KEYS.doc, editor.value) && store.set(KEYS.name, nameInput.value) && store.set(KEYS.docOf, linkId());
+    // localStorage synchronously copies strings into WebKit's storage process. Avoid that multi-MB
+    // copy after every edit; linked large files remain recoverable from disk and keep dirty state.
+    const docOk = bigMode ? store.set(KEYS.doc, '') : store.set(KEYS.doc, editor.value);
+    const ok = docOk && store.set(KEYS.name, nameInput.value) && store.set(KEYS.docOf, linkId());
     histSave();
     cacheMsg = ok ? 'cached ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'cache unavailable';
     renderStatus();
@@ -80,7 +87,7 @@ editor.addEventListener('input', () => {
   paintEditor(); scheduleRender(); scheduleSave();
   if (app.dataset.view === 'compare') scheduleDiff();
   // Unsaved = differs from the file on disk (baseline); without a known disk copy any edit counts
-  const d = link && baseline !== null ? lfText(editor.value) !== baseline : true;
+  const d = bigMode ? true : (link && baseline !== null ? lfText(editor.value) !== baseline : true);
   if (d !== dirty) { dirty = d; showLink(); }
 });
 const fitName = () => { nameInput.style.width = Math.max(6, nameInput.value.length + 1) + 'ch'; };

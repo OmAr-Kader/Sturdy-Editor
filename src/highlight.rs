@@ -38,17 +38,17 @@ fn catalog() -> &'static Catalog {
     C.get_or_init(Catalog::bundled)
 }
 
-/// Files / fence tags that are coloured as ANOTHER language: language -> names (file extensions or fence tags).
-/// Edit this table to change it. `("bash", &["toml", "xml"])` means: .toml and .xml files, and ```toml / ```xml
-/// fences, are coloured like bash.
-static CONVERT_AS: &[(&str, &[&str])] = &[("bash", &["toml", "xml"])];
+/// Static OPEN_AS mapping: target language -> file extensions / fence tags opened as that target.
+/// Example: `("bash", &["toml", "xml"])` is `OPEN_AS BASH=toml,xml`: `.toml`, `.xml`,
+/// ```toml and ```xml all use Bash colouring. Keep each source name in one entry.
+static OPEN_AS: &[(&str, &[&str])] = &[("bash", &["toml", "xml"])];
 
 /// Turns anything the page can send (a Prism name such as `markup`, a fence tag such as `rs` or `yml`,
 /// a file extension) into a syntaxmate language id (or `log`, which is coloured by tailspin, see `logs.rs`).
-/// `None` = no colouring for it. The `CONVERT_AS` table is applied first.
+/// `None` = no colouring for it. The `OPEN_AS` table is applied first.
 pub fn resolve_lang(raw: &str) -> Option<String> {
     let t = raw.trim().to_ascii_lowercase();
-    match CONVERT_AS.iter().find(|(_, names)| names.contains(&t.as_str())) {
+    match OPEN_AS.iter().find(|(_, names)| names.contains(&t.as_str())) {
         Some((target, _)) => resolve_plain(target),
         None => resolve_plain(&t),
     }
@@ -1115,7 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_as_table_colours_toml_and_xml_like_bash() {
+    fn open_as_table_colours_toml_and_xml_like_bash() {
         let text = "name = \"x\"\nif [ -f a ]; then echo \"$HOME\"; fi\n";
         let item = |lang: &str| BlockReq { mode: "code".into(), lang: Some(lang.into()), text: text.into() };
         let r = blocks(vec![item("toml"), item("xml"), item("bash"), item("json")]);
