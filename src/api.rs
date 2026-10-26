@@ -670,69 +670,14 @@ async fn save_impl(st: Arc<AppState>, req: Request, save_as: bool) -> Res {
     }))
 }
 
-#[derive(Deserialize)]
-struct DiffReq {
-    /// Server-linked compare reads this path itself; the client no longer posts the disk copy.
-    path: Option<String>,
-    /// Tag previously returned by /api/read or /api/save. When it still matches, the disk copy does
-    /// not have to be returned to the page again.
-    mtime: Option<String>,
-    /// Browser File System Access links still use the legacy request shape.
-    old: Option<String>,
-    new: String,
-}
-
-/// Compare view: `old` = the file on disk, `new` = the editor text (both already LF).
-pub async fn diff(State(st): St, req: Request) -> Res {
-    let DiffReq { path, mtime, old, new } = body(req).await?;
-    if let Some(path) = path {
-        let abs = to_abs(&st, Some(path))?;
-        let meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
-        if !meta.is_file() || meta.len() > MAX_FILE {
-            return Err(ApiError::new(404, "File not found or too large"));
-        }
-        let tag = mtime_tag(&meta);
-        let bytes = tokio::fs::read(&abs).await.map_err(io_err)?;
-        let disk = resolve::lf(&String::from_utf8_lossy(&bytes));
-        let include_old = mtime.as_deref() != Some(tag.as_str());
-        let (r, returned_old) = tokio::task::spawn_blocking(move || {
-            let r = crate::diff::diff(&disk, &new);
-            (r, include_old.then_some(disk))
-        })
-        .await
-        .map_err(|_| ApiError::new(500, "Diff failed"))?;
-        let mut v = serde_json::to_value(r).map_err(|_| ApiError::new(500, "Diff failed"))?;
-        let obj = v.as_object_mut().ok_or_else(|| ApiError::new(500, "Diff failed"))?;
-        obj.insert("mtime".into(), Value::String(tag));
-        if let Some(disk) = returned_old {
-            obj.insert("old".into(), Value::String(disk));
-        }
-        return ok(v);
-    }
-
-    let old = old.ok_or_else(|| ApiError::new(400, "Missing path or old text"))?;
-    let r = tokio::task::spawn_blocking(move || crate::diff::diff(&old, &new))
-        .await
-        .map_err(|_| ApiError::new(500, "Diff failed"))?;
-    ok(serde_json::to_value(r).map_err(|_| ApiError::new(500, "Diff failed"))?)
-}
-
 /* ---------- syntax colouring (see highlight.rs) ---------- */
 /// Colouring never runs on the request thread, and never more than one job at a time: it can be busy for a
-/// moment on a huge file, but it can never starve save / read / diff, which use other blocking threads.
+/// moment on a huge file, but it can never starve save / read, which use other blocking threads.
+/// Only whole-text colouring is left (the preview's code blocks): the editor colours itself with
+/// CodeMirror 6 now, so the incremental /api/hl/sync session protocol is gone.
 fn hl_gate() -> &'static tokio::sync::Semaphore {
     static G: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     G.get_or_init(|| tokio::sync::Semaphore::new(1))
-}
-
-/// Edit of the text being typed: only the changed lines come in, only the re-coloured lines go out.
-pub async fn hl_sync(req: Request) -> Res {
-    let r: crate::highlight::SyncReq = body(req).await?;
-    let _permit = hl_gate().acquire().await.map_err(|_| ApiError::new(500, "Highlight failed"))?;
-    let ans = tokio::task::spawn_blocking(move || crate::highlight::sync(r))
-        .await
-        .map_err(|_| ApiError::new(500, "Highlight failed"))?;
-    ok(serde_json::to_value(ans).map_err(|_| ApiError::new(500, "Highlight failed"))?)
 }
 
 #[derive(Deserialize)]
@@ -740,7 +685,7 @@ struct HlBlocksReq {
     items: Vec<crate::highlight::BlockReq>,
 }
 
-/// Whole texts without a session: preview code blocks and the Compare original.
+/// Whole texts without a session: preview code blocks (```rust fences and so on).
 pub async fn hl_blocks(req: Request) -> Res {
     let HlBlocksReq { items } = body(req).await?;
     let _permit = hl_gate().acquire().await.map_err(|_| ApiError::new(500, "Highlight failed"))?;
@@ -748,18 +693,6 @@ pub async fn hl_blocks(req: Request) -> Res {
         .await
         .map_err(|_| ApiError::new(500, "Highlight failed"))?;
     ok(json!({ "results": results }))
-}
-
-#[derive(Deserialize)]
-struct HlCloseReq {
-    doc: String,
-}
-
-/// The page closed or switched file: forget its colouring session.
-pub async fn hl_close(req: Request) -> Res {
-    let HlCloseReq { doc } = body(req).await?;
-    crate::highlight::close(&doc);
-    ok(json!({ "ok": true }))
 }
 
 /* ---------- standalone HTML export ---------- */

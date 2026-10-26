@@ -85,10 +85,10 @@ struct MDEditorApp: App {
                 }
                 .keyboardShortcut("r", modifiers: .command)
 
-                Button("Find in Page…") {
+                /*Button("Find in Page…") {
                     NotificationCenter.default.post(name: .findRequested, object: nil)
                 }
-                .keyboardShortcut("f", modifiers: .command)
+                .keyboardShortcut("f", modifiers: .command)*/
             }
 
             CommandMenu("Tabs") {

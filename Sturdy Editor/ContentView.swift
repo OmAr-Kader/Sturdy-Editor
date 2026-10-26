@@ -84,9 +84,9 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .reloadRequested)) { _ in
             viewModel.selectedTab?.reload()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .findRequested)) { _ in
+        /*.onReceive(NotificationCenter.default.publisher(for: .findRequested)) { _ in
             viewModel.selectedTab?.showFindBar()
-        }
+        }*/
     }
 }
 

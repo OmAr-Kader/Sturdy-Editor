@@ -70,6 +70,9 @@
             <option value="plain">Plain</option>
           </select>
         </label>
+        <button type="button" id="btnLines" aria-pressed="false" title="Show line numbers">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M4 5.2h1.6V7H4zM9.2 5h10.4q.6 0 .6.6v.8q0 .6-.6.6H9.2q-.6 0-.6-.6v-.8q0-.6.6-.6ZM4 11.1h1.6v1.8H4zM9.2 10.9h10.4q.6 0 .6.6v.8q0 .6-.6.6H9.2q-.6 0-.6-.6v-.8q0-.6.6-.6ZM4 17h1.6v1.8H4zM9.2 16.8h10.4q.6 0 .6.6v.8q0 .6-.6.6H9.2q-.6 0-.6-.6v-.8q0-.6.6-.6Z"/></svg>
+        </button>
         <button type="button" id="btnSave" class="primary" title="Overwrites the file you opened (Ctrl/Cmd+S)">Save .md</button>
         <button type="button" id="btnExport" title="Download a standalone, highlighted HTML file">Export HTML</button>
         <button type="button" id="btnTheme" aria-label="Change theme" title="Change theme">
@@ -82,28 +85,25 @@
 
     <main class="panes" id="panes">
       <section class="pane pane-edit" aria-label="Markdown source">
-        <!-- One scroller owns the scrollbars. The layers inside it (diff bars, textarea, colour layer) never
-             scroll on their own, so they cannot drift apart while scrolling. -->
+        <!-- CodeMirror 6 mounts here (js/editor.js). Its own .cm-scroller owns the scrollbars;
+             syntax colouring, undo, spellcheck and inline suggestions are all native to it. -->
         <div class="editor-wrap" id="edScroll">
-          <div class="editor-stack">
-            <div id="dl" aria-hidden="true" inert><div id="dlin"></div></div>
-            <textarea id="editor" spellcheck="true" writingsuggestions="true" aria-label="Markdown source"
-                      placeholder="Write Markdown here…"></textarea>
-            <pre id="hl" aria-hidden="true" inert></pre>
-          </div>
+          <div class="editor-stack" id="edStack"></div>
         </div>
         <!-- Focus lands here only when Tab was NOT consumed by an inline suggestion; suggest.js then indents instead.
-             Outside the scroller on purpose: focusing it must never scroll the document. -->
+             Outside the editor on purpose: focusing it must never scroll the document. -->
         <span id="tabSink" tabindex="0" aria-hidden="true"></span>
       </section>
       <section class="pane pane-preview" id="previewPane" aria-label="Preview">
         <article id="preview" class="prose"></article>
       </section>
-      <section class="pane pane-compare" id="comparePane" aria-label="File on disk (original), read only">
+      <section class="pane pane-compare" id="comparePane" aria-label="Compare your edits with the file on disk">
         <div class="pbar">
           <span class="plabel" id="cmpLabel">On disk</span>
           <button type="button" class="pcopy" id="cmpCopy" title="Copy the original (file on disk)">Copy</button>
         </div>
+        <!-- @codemirror/merge mounts here (js/compare.js): your editable text on the left with
+             diff bars, the file on disk read-only on the right, scrolling locked together. -->
         <div id="cmp"></div>
       </section>
     </main>
@@ -204,18 +204,26 @@ struct GreetingView: View {
 > Unknown fence tags still render as a plain code block with a copy button.
 </script>
 
+  <!-- The CodeMirror 6 bundle is an ES module: this module script loads it and exposes window.CM6
+       for the classic scripts below. It loads in PARALLEL with them (a pending module graph does not
+       reliably hold back deferred classic scripts in every browser), so the app's boot in app.js
+       waits on the cm6Ready promise from js/util.js instead of relying on script ordering.
+       Note: ES modules do not load from file:// — open the page through the md-editor server. -->
+  <script type="module">
+    import { createEditor, createCompareView, detectLanguage, languageNames } from '/vendor/codemirror6.js';
+    window.CM6 = window.CodeMirror6 = { createEditor, createCompareView, detectLanguage, languageNames };
+  </script>
+
   <!-- App code, in this order. They are classic scripts that share one global scope. -->
-  <script src="js/util.js"></script>
-  <script src="js/bigfile.js"></script>
-  <script src="js/preview.js"></script>
-  <script src="js/highlight.js"></script>
-  <script src="js/history.js"></script>
-  <script src="js/editor.js"></script>
-  <script src="js/suggest.js"></script>
-  <script src="js/link.js"></script>
-  <script src="js/files.js"></script>
-  <script src="js/compare.js"></script>
-  <script src="js/theme.js"></script>
-  <script src="app.js"></script>
+  <script src="js/util.js" defer></script>
+  <script src="js/editor.js" defer></script>
+  <script src="js/bigfile.js" defer></script>
+  <script src="js/preview.js" defer></script>
+  <script src="js/suggest.js" defer></script>
+  <script src="js/link.js" defer></script>
+  <script src="js/files.js" defer></script>
+  <script src="js/compare.js" defer></script>
+  <script src="js/theme.js" defer></script>
+  <script src="app.js" defer></script>
 </body>
 </html>

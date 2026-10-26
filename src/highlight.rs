@@ -1,20 +1,19 @@
-//! Syntax colouring for the editor, the preview code blocks and the Compare view.
+//! Syntax colouring for the preview's code blocks (and any whole text the page asks about).
 //!
-//! This replaces the JavaScript Prism pass. Three rules drive the design:
+//! The editor itself is CodeMirror 6 now and colours code natively, so the incremental
+//! /api/hl/sync session protocol and its per-page sessions are gone. What is left is the one
+//! stateless entry point the page still needs — the Markdown preview's fenced code blocks
+//! (```rust and friends) — served by [`blocks`] through /api/hl/blocks. Two rules drive the design:
 //!
 //! 1. **Same look.** syntaxmate only tokenizes (TextMate scopes, no themes). Every token is mapped
 //!    to the Prism class names the stylesheet already colours (`token keyword`, `token string`, ...),
 //!    so `style.css`, the light/dark palette and `EXPORT_CSS` stay exactly as they were.
-//! 2. **Only the edited part is coloured again.** A document is a list of lines; for every line the
-//!    tokenizer state at its start is remembered. An edit re-colours the changed lines, then walks
-//!    forward only while the state at a line start differs from the remembered one (opening a block
-//!    comment, for example) and stops at the first line where it is the same again.
-//! 3. **Nothing heavy on the UI side.** Everything runs here, on a blocking thread, behind a
+//! 2. **Nothing heavy on the UI side.** Everything runs here, on a blocking thread, behind a
 //!    one-job-at-a-time gate (see `api.rs`).
 //!
 //! Two modes share the same machinery:
-//! * `Code`: a whole file in one language (a `.rs`, `.json`, ... tab). One tokenizer for the file.
-//! * `Md`: the Markdown editor overlay (headings, bold, links, quotes, ...) with fenced code blocks
+//! * `Code`: a whole text in one language (a ```rs fence, a .json block, ...).
+//! * `Md`: the Markdown overlay (headings, bold, links, quotes, ...) with fenced code blocks
 //!   coloured by their own language. This is a port of the old `lineMd` / `inlineMd` /
 //!   `highlightChunks` functions.
 use fancy_regex::Regex;
@@ -25,7 +24,6 @@ use syntaxmate::{Catalog, PreparedLanguage, Tokenizer, TokenizerOptions, Tokeniz
 
 /// Hard limits. They protect the helper, they are not tuned for speed.
 const MAX_DOC_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SESSIONS: usize = 8;
 /// A source line longer than this is shown uncoloured (regexes on a minified line would crawl).
 const MAX_LINE_BYTES: usize = 16 * 1024;
 
@@ -540,7 +538,6 @@ struct Doc {
     utf16: usize,
     toks: HashMap<String, Tokenizer>,
     buf: Vec<syntaxmate::Token>,
-    synced: bool,
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -549,7 +546,7 @@ fn utf16_len(s: &str) -> usize {
 
 impl Doc {
     fn new(mode: Mode) -> Doc {
-        let mut d = Doc { mode, lines: vec![String::new()], html: vec![String::new()], starts: Vec::new(), utf16: 0, toks: HashMap::new(), buf: Vec::new(), synced: false };
+        let mut d = Doc { mode, lines: vec![String::new()], html: vec![String::new()], starts: Vec::new(), utf16: 0, toks: HashMap::new(), buf: Vec::new() };
         let init = d.initial_state();
         d.starts = vec![init.clone(), init];
         d
@@ -676,77 +673,8 @@ impl Doc {
 }
 
 /* ===================================================================================================
-   Sessions (one per open editor page)
-=================================================================================================== */
-
-#[derive(Default)]
-struct Sessions {
-    map: HashMap<String, Arc<Mutex<Doc>>>,
-    /// least recently used first
-    order: Vec<String>,
-}
-
-fn sessions() -> &'static Mutex<Sessions> {
-    static S: OnceLock<Mutex<Sessions>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(Sessions::default()))
-}
-
-fn session(id: &str, mode: &Mode) -> Arc<Mutex<Doc>> {
-    let mut s = sessions().lock().unwrap_or_else(|e| e.into_inner());
-    s.order.retain(|x| x != id);
-    s.order.push(id.to_owned());
-    while s.order.len() > MAX_SESSIONS {
-        let old = s.order.remove(0);
-        s.map.remove(&old);
-    }
-    s.map.entry(id.to_owned()).or_insert_with(|| Arc::new(Mutex::new(Doc::new(mode.clone())))).clone()
-}
-
-fn drop_session(id: &str) {
-    let mut s = sessions().lock().unwrap_or_else(|e| e.into_inner());
-    s.order.retain(|x| x != id);
-    s.map.remove(id);
-}
-
-/// The page closed or switched file.
-pub fn close(id: &str) {
-    drop_session(id);
-}
-
-/* ===================================================================================================
    Requests / answers
 =================================================================================================== */
-
-#[derive(Deserialize)]
-pub struct SyncReq {
-    pub doc: String,
-    /// "md" or "code"
-    pub mode: String,
-    /// language name for code mode (Prism name, fence tag or file extension)
-    #[serde(default)]
-    pub lang: Option<String>,
-    /// first line that was replaced
-    pub from: usize,
-    /// how many old lines were replaced
-    pub removed: usize,
-    /// the new lines (at least one)
-    pub lines: Vec<String>,
-    /// total number of lines AFTER the edit, and the page's `text.length` AFTER the edit: a cheap check that both
-    /// sides hold the same text. A mismatch makes the helper ask for the whole text again.
-    pub n: usize,
-    pub len: usize,
-    /// start the session from scratch (the whole text is in `lines`)
-    #[serde(default)]
-    pub full: bool,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-pub enum SyncAns {
-    Patch { ok: bool, from: usize, lines: Vec<String> },
-    Resync { resync: bool },
-    TooLarge { too_large: bool },
-}
 
 fn mode_of(mode: &str, lang: &Option<String>) -> Mode {
     if mode == "md" {
@@ -754,58 +682,6 @@ fn mode_of(mode: &str, lang: &Option<String>) -> Mode {
     } else {
         Mode::Code(lang.as_deref().and_then(resolve_lang))
     }
-}
-
-pub fn sync(req: SyncReq) -> SyncAns {
-    let resync = || SyncAns::Resync { resync: true };
-    if req.lines.is_empty() || req.removed == 0 {
-        return resync();
-    }
-    let bytes: usize = req.lines.iter().map(|l| l.len() + 1).sum();
-    if bytes > MAX_DOC_BYTES {
-        drop_session(&req.doc);
-        return SyncAns::TooLarge { too_large: true };
-    }
-    let mode = mode_of(&req.mode, &req.lang);
-    let doc = session(&req.doc, &mode);
-    let mut d = doc.lock().unwrap_or_else(|e| e.into_inner());
-
-    let (from, removed) = if req.full || d.mode != mode {
-        *d = Doc::new(mode);
-        (0, 1)
-    } else {
-        (req.from, req.removed)
-    };
-    if !d.synced && !req.full {
-        drop(d);
-        drop_session(&req.doc);
-        return resync();
-    }
-    if from + removed > d.lines.len() {
-        drop(d);
-        drop_session(&req.doc);
-        return resync();
-    }
-    let (n, len) = (req.n, req.len);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.splice(from, removed, req.lines)));
-    let Ok((from, lines)) = result else {
-        drop(d);
-        drop_session(&req.doc);
-        return resync();
-    };
-    d.synced = true;
-    if d.lines.len() != n || d.utf16 != len {
-        drop(d);
-        drop_session(&req.doc);
-        return resync();
-    }
-    let total: usize = d.lines.iter().map(|l| l.len() + 1).sum();
-    if total > MAX_DOC_BYTES {
-        drop(d);
-        drop_session(&req.doc);
-        return SyncAns::TooLarge { too_large: true };
-    }
-    SyncAns::Patch { ok: true, from, lines }
 }
 
 #[derive(Deserialize)]
@@ -1046,25 +922,6 @@ mod tests {
     }
 
     #[test]
-    fn sync_protocol_full_delta_and_resync() {
-        let id = "t-sync".to_string();
-        let mk = |from, removed, lines: Vec<&str>, n, len, full| SyncReq { doc: id.clone(), mode: "code".into(), lang: Some("rust".into()), from, removed, lines: lines.into_iter().map(String::from).collect(), n, len, full };
-        // delta before any full text: asks for resync
-        assert!(matches!(sync(mk(0, 1, vec!["x"], 1, 1, false)), SyncAns::Resync { .. }));
-        // full text "let a = 1;\nlet b;" = 10 + 1 + 6 = 17 chars, 2 lines
-        assert!(matches!(sync(mk(0, 1, vec!["let a = 1;", "let b;"], 2, 17, true)), SyncAns::Patch { .. }));
-        // edit line 1
-        match sync(mk(1, 1, vec!["let bb;"], 2, 18, false)) {
-            SyncAns::Patch { from, lines, .. } => assert_eq!((from, lines.len()), (1, 1)),
-            _ => panic!("expected a patch"),
-        }
-        // wrong checksum: resync and the session is gone
-        assert!(matches!(sync(mk(1, 1, vec!["let c;"], 2, 999, false)), SyncAns::Resync { .. }));
-        assert!(matches!(sync(mk(1, 1, vec!["let c;"], 2, 17, false)), SyncAns::Resync { .. }));
-        close(&id);
-    }
-
-    #[test]
     fn blocks_batch_colours_and_reports_unknown() {
         let r = blocks(vec![
             BlockReq { mode: "code".into(), lang: Some("rs".into()), text: "fn a() {}\nlet x = 1;".into()},
@@ -1074,16 +931,6 @@ mod tests {
         assert!(r[0].ok && r[0].lines.len() == 2);
         assert!(!r[1].ok);
         assert!(r[2].ok && r[2].lines[0].contains("md-h"));
-    }
-
-    #[test]
-    fn every_session_is_capped() {
-        for i in 0..20 {
-            let id = format!("cap-{i}");
-            sync(SyncReq { doc: id, mode: "md".into(), lang: None, from: 0, removed: 1, lines: vec!["a".into()], n: 1, len: 1, full: true });
-        }
-        let s = sessions().lock().unwrap();
-        assert!(s.map.len() <= MAX_SESSIONS + 1);
     }
 
     #[test]

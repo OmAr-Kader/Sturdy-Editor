@@ -5,7 +5,7 @@
 const withEol = (text) => (crlf ? text.replace(/\n/g, '\r\n') : text);
 
 function markSaved() {
-  dirty = bigMode ? false : lfText(editor.value) !== baseline;   // text typed during the save stays Unsaved
+  dirty = bigMode ? false : lfText(ed.getValue()) !== baseline;   // text typed during the save stays Unsaved
   showLink();
   const where = link ? fullPath(link.path) : '';
   setStatus(`Saved to ${where} at ${clock()}`);
@@ -57,7 +57,7 @@ async function saveAsServer(text) {
 }
 
 async function saveMd(saveAs = false) {
-  const text = withEol(editor.value);
+  const text = withEol(ed.getValue());
   try {
     if (link && !saveAs) return await writeLinked(text);
     if (serverRoot) return await saveAsServer(text);
@@ -188,22 +188,28 @@ function askYesNo(title, message, okLabel = 'OK') {
   });
 }
 
+// The name the editor's language detection runs on: the linked file, or "untitled.<docExt>".
+// The CODE_EXTS map above stays the source of truth for which files open as code; the actual
+// language NAME is resolved by the wrapper's detectLanguage() from this file name.
+function editorFilename() {
+  return link ? link.name : (nameInput.value.trim() || 'untitled') + '.' + docExt;
+}
+
 // Switches between Markdown mode (editor + preview) and code mode (editor only) by file extension.
 // Does not repaint: callers run render() afterwards.
 function setDocExt(ext) {
   docExt = isKnownExt(ext) ? ext : 'md';
   codeLang = CODE_EXTS[docExt] || null;
-  hlReset();   // another file type: the colouring session starts over
   app.dataset.mode = codeLang ? 'code' : 'md';
   extEl.textContent = '.' + docExt;
   saveBtn.textContent = codeLang ? 'Save' : 'Save .md';
-  editor.placeholder = codeLang ? '' : 'Write Markdown here…';
-  editor.setAttribute('aria-label', codeLang ? 'Source code' : 'Markdown source');
+  ed.setPlaceholder(codeLang ? '' : 'Write Markdown here…');
+  ed.view.contentDOM.setAttribute('aria-label', codeLang ? 'Source code' : 'Markdown source');
   hintEl.innerHTML = codeLang
     ? 'Ctrl/Cmd: <b>S</b> save · <b>Shift+S</b> save as · Tab indents'
     : MD_HINT;
   hintEl.title = hintEl.textContent;
-  typingAssist();
+  ed.setLanguage(null, editorFilename());   // CodeMirror re-detects the language from the file name
   store.set(KEYS.ext, docExt);
   updateTitle();
   wanted = store.get(viewKey()) || '';
@@ -218,14 +224,13 @@ function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded 
   setDocExt(extOf(fileName));
   crlf = alreadyLoaded ? openedCrlf : /\r\n/.test(original);
   dirty = false;
-  if (!alreadyLoaded) editor.value = original.replace(/^\uFEFF/, '');
-  setBigMode(editor.value.length >= BIG_LIMIT);
-  if (bigMode && !alreadyLoaded) indexBigLines(editor.value);
-  hlReset();   // a different document: colour it from scratch
-  histReset();
+  // Fresh document: fresh undo history (the wrapper's loadDocument), language re-detected from the name.
+  // For the big path, `original` is the text the chunked reader assembled.
+  ed.loadDocument(original.replace(/^\uFEFF/, ''), fileName);
+  setBigMode(ed.getValue().length >= BIG_LIMIT);
   nameInput.value = stripExt(fileName);
   fitName();
-  scroller.scrollTop = 0;
+  resetScroll();
   render();
   scheduleSave();
   showLink();
@@ -234,7 +239,7 @@ function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded 
     setStatus(`Linked to ${newLink.kind === 'server' ? fullPath(newLink.path) : newLink.name} — Save overwrites it`);
   }
   // Already in Compare: refreshView() sees no view change, so repaint against the new baseline here
-  if (app.dataset.view === 'compare') scheduleDiff(0);
+  if (app.dataset.view === 'compare') refreshCompare();
 }
 
 async function openDocument(path) {
@@ -245,8 +250,8 @@ async function openDocument(path) {
     // previous tab's Markdown mode while progressive loading is under way.
     link = newLink;
     setDocExt(extOf(meta.name));
-    const loaded = await readDocumentIncrementally(path, meta);
-    applyDocument('', meta.name, newLink, meta.mtime || null, true, loaded.crlf);
+    const loaded = await readDocumentIncrementally(path, meta);   // chunked /api/readrange
+    applyDocument(loaded.text, meta.name, newLink, meta.mtime || null, true, loaded.crlf);
   } else {
     const original = (await api('/api/read', { path }, 8000)).content;
     applyDocument(original, meta.name, newLink, meta.mtime || null);

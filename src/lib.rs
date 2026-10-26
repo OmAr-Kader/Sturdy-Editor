@@ -10,7 +10,6 @@
 //! page's own Host/Origin (`mdeditor://app`).
 mod api;
 mod assets;
-mod diff;
 mod highlight;
 #[allow(dead_code)]
 mod logs;
@@ -65,10 +64,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/api/filemeta", post(api::file_meta))
         .route("/api/readrange", post(api::read_range))
         .route("/api/ls", post(api::ls))
-        .route("/api/diff", post(api::diff))
-        .route("/api/hl/sync", post(api::hl_sync))
         .route("/api/hl/blocks", post(api::hl_blocks))
-        .route("/api/hl/close", post(api::hl_close))
         .route("/api/save", post(api::save))
         .route("/api/saveas", post(api::save_as))
         .route_layer(axum::middleware::from_fn(api::guard_mw));

@@ -1,11 +1,18 @@
-/* View modes, diff against disk, scroll sync.
-   Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
+/* View modes, Compare via @codemirror/merge, scroll sync.
+   Classic script: top-level names are shared with the other files in static/js (load order is in index.html).
+
+   Compare used to be hand-rolled: a server diff (/api/diff), diff bars over the editor (#dl/#dlin),
+   a line map for scroll sync and a coloured copy of the original. All of that is the wrapper's
+   createCompareView() now — your editable text on the left with change bars, the file on disk
+   read-only on the right, both sides locked together by @codemirror/merge itself. Edits made while
+   comparing are mirrored into the main editor (which keeps the single undo history, autosave, stats
+   and dirty state), so every other view and the save path keep working exactly as before. */
 'use strict';
 
-/* ---------- View mode & theme ----------
+/* ---------- View mode ----------
    Markdown: Edit | Split | Compare | Preview.  Code files: Edit | Compare.
    The choice is remembered per file type. Compare needs a file on disk (a linked document) and the
-   server, because the diff is computed by the Rust `similar` crate (/api/diff). */
+   server, because the original has to be read from disk. */
 const VIEWS_MD = ['edit', 'split', 'compare', 'preview'];
 const VIEWS_CODE = ['edit', 'compare'];
 const compareBtn = document.querySelector('.seg button[data-view="compare"]');
@@ -13,7 +20,7 @@ const viewKey = () => KEYS.view + (codeLang ? '.code' : '');
 const defaultView = () => (codeLang || matchMedia('(max-width: 820px)').matches ? 'edit' : 'split');
 let wanted = '';          // the user's choice; kept while Compare is unavailable (e.g. before the link is restored)
 let baseline = null;      // the file as it is on disk (LF); null = not read yet
-let baselineMtime = null; // server tag for baseline; lets /api/diff avoid returning it every tick
+let baselineMtime = null; // server tag for baseline
 
 const compareOk = () => !!(link && serverRoot);
 function validView(v) {
@@ -24,6 +31,7 @@ function validView(v) {
 
 async function readDisk() {
   if (bigMode && link) {
+    // A large original is read with the same chunked /api/readrange reader the editor open uses.
     const meta = await api('/api/filemeta', { path: link.path }, 8000);
     if (meta.bytes > MAX_NATIVE_FILE_SIZE) {
       let offset = 0, pendingCr = '';
@@ -44,12 +52,7 @@ async function readDisk() {
   const r = await api('/api/read', { path: link.path }, 8000);
   return { text: lfText(r.content), mtime: r.mtime || null };
 }
-async function loadBigCompareFromDisk() {
-  const disk = await readDisk();
-  baselineMtime = disk.mtime;
-  showBigCompare(disk.text);
-  return disk.text;
-}
+
 async function ensureBaseline() {
   if (baseline !== null) return true;
   try {
@@ -62,23 +65,25 @@ async function ensureBaseline() {
 function setBaseline(text, mtime = null) {
   baseline = text;
   baselineMtime = mtime;
-  if (app.dataset.view === 'compare') scheduleDiff(0);
+  if (app.dataset.view === 'compare') refreshCompare();
 }
 
 function applyView(v) {
   app.dataset.view = v;
   document.querySelectorAll('.seg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === v)));
-  if (bigMode && (v === 'split' || v === 'preview')) scheduleBigPreview();
-  if (bigMode && v === 'compare') {
-    if (baseline !== null) showBigCompare(baseline);
-    else loadBigCompareFromDisk().catch((err) => setStatus(`Compare: ${err.message}`, true));
+  if (v === 'compare') {
+    if (!cmp) mountCompare();
+    refreshCompare();
+    cmp.focusModified();       // the editable side takes over from the (hidden) main editor
+  } else {
+    if (cmp && cmp.getModifiedValue() !== ed.getValue()) ed.setValue(cmp.getModifiedValue());   // safety net; the mirror keeps them in step
+    if (v === 'edit' || v === 'split') ed.focus();
   }
-  if (v === 'compare') scheduleDiff(0);
 }
 async function setView(view, persist = true) {
   if (persist) { wanted = view; store.set(viewKey(), view); }
   let v = validView(view);
-  if (v === 'compare' && !bigMode && !(await ensureBaseline())) v = codeLang ? 'edit' : 'split';
+  if (v === 'compare' && !(await ensureBaseline())) v = codeLang ? 'edit' : 'split';
   applyView(v);
 }
 // Re-evaluates the wanted view (link restored, server found, file type changed, link lost).
@@ -92,10 +97,8 @@ function refreshView() {
 }
 document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
 
-/* ---------- Compare: render the diff from /api/diff ---------- */
-let diffSeq = 0, diffTimer = 0, cmpMap = [];
-const LH = () => parseFloat(getComputedStyle(editor).lineHeight) || 23.8;   // same value --lh gives the editor and the diff rows
-const segHtml = (s) => s.map(([e, t]) => (e ? `<em>${escapeHtml(t)}</em>` : escapeHtml(t))).join('');
+/* ---------- Compare: the @codemirror/merge view ---------- */
+// `cmp` is declared in util.js (null until the Compare view is first used).
 
 cmpCopy.addEventListener('click', () => {
   if (baseline === null) return;
@@ -105,91 +108,94 @@ cmpCopy.addEventListener('click', () => {
   });
 });
 
-function scheduleDiff(ms = 150) { clearTimeout(diffTimer); diffTimer = setTimeout(runDiff, ms); }
-async function runDiff() {
-  if (bigMode) {
-    if (app.dataset.view !== 'compare') return;
-    if (!bigCompare) await loadBigCompareFromDisk();
-    cmpLabel.textContent = dirty ? 'On disk · original' : 'On disk · no changes';
-    return;
-  }
-  if (app.dataset.view !== 'compare' || baseline === null) return;
-  const seq = ++diffSeq, text = lfText(editor.value);
-  const req = link.kind === 'server'
-    ? { path: link.path, mtime: baselineMtime, new: text }
-    : { old: baseline, new: text };
-  let r;
-  try { r = await api('/api/diff', req, 10000); }
-  catch (err) { setStatus(`Compare failed: ${err.message}`, true); return; }
-  if (seq !== diffSeq || app.dataset.view !== 'compare') return;   // a newer edit already asked again
-  let old = baseline;
-  if (typeof r.old === 'string') {
-    old = lfText(r.old);
-    baseline = old;
-    dirty = lfText(editor.value) !== baseline;
-    showLink();
-  }
-  if (r.mtime) baselineMtime = r.mtime;
-  paintCompare(old, r);
+function mountCompare() {
+  cmp = CM6.createCompareView({
+    parent: cmpEl,
+    original: baseline || '',
+    modified: ed.getValue(),
+    filename: editorFilename(),        // both sides colour like the document being edited
+    // Your editable text on the left with diff bars, the file on disk read-only on the right — as before.
+    orientation: 'b-a',
+    readOnlyOriginal: true,
+    readOnlyModified: false,
+    syntaxHighlighting: true,
+    theme: 'app',
+    collapseUnchanged: false,          // the whole original stays visible, as before
+    // Same Tab / shortcut behavior as the main editor (the wrapper forwards these to the editable pane).
+    nativeTab: (view) => likelySuggestion(view),
+    keybindings: [
+      ...editorKeybindings(),
+      // Undo/redo run through the MAIN editor's history (compare edits are mirrored into it, and
+      // setModifiedValue() would leave stray full-replace entries in a local history otherwise).
+      { key: 'Mod-z', run: undoFromCompare },
+      { key: 'Mod-Z', run: redoFromCompare },
+      { key: 'Mod-y', run: redoFromCompare },
+    ],
+    onModifiedChange: onCompareEdit,
+  });
+  // Undo/redo from the macOS Edit menu, same as the main editor.
+  cmp.view.b.contentDOM.addEventListener('beforeinput', menuHistoryInput);
 }
-// The original gets the same coloring as the editor (code languages and the Markdown highlighter, both done by the
-// Rust helper), one HTML string per line. It shows plain at once and is painted again when the colours arrive.
-let cmpHl = { src: null, key: null, lines: null };
-let cmpLast = null;
-function originalLines(old) {
-  const key = (codeLang ? 'code:' + docExt : 'md');
-  if (cmpHl.src === old && cmpHl.key === key) return cmpHl.lines || old.split('\n').map(escapeHtml);
-  cmpHl = { src: old, key, lines: null };
-  colourOriginal(old, key);
-  return old.split('\n').map(escapeHtml);
+
+// macOS Edit menu undo/redo arrive as beforeinput events (CodeMirror does not handle these two).
+function menuHistoryInput(ev) {
+  if (ev.inputType === 'historyUndo') { ev.preventDefault(); undoFromCompare(); }
+  else if (ev.inputType === 'historyRedo') { ev.preventDefault(); redoFromCompare(); }
 }
-async function colourOriginal(old, key) {
+
+function undoFromCompare() {
+  if (!cmp) return false;
+  if (ed.undo() && cmp.getModifiedValue() !== ed.getValue()) cmp.setModifiedValue(ed.getValue());
+  updateCompareLabel();
+  return true;
+}
+function redoFromCompare() {
+  if (!cmp) return false;
+  if (ed.redo() && cmp.getModifiedValue() !== ed.getValue()) cmp.setModifiedValue(ed.getValue());
+  updateCompareLabel();
+  return true;
+}
+
+// A real edit in the compare view: replay the same changes into the main editor. Its onChange then
+// runs the usual pipeline (autosave, stats, dirty, preview), and undo/redo keep working through the
+// main editor's history. Our own sync pushes arrive as programmatic and are not mirrored back.
+function onCompareEdit(info) {
+  if (info.programmatic) { updateCompareLabel(); return; }
   try {
-    const r = await api('/api/hl/blocks', { items: [{ mode: codeLang ? 'code' : 'md', lang: codeLang ? docExt : null, text: old }] }, 30000);
-    const res = r.results && r.results[0];
-    if (cmpHl.src !== old || cmpHl.key !== key) return;                  // another file / type meanwhile
-    if (!res || !res.ok || res.lines.length !== old.split('\n').length) return;
-    cmpHl.lines = res.lines;
-    if (cmpLast && cmpLast.old === old && app.dataset.view === 'compare') paintCompare(cmpLast.old, cmpLast.r);
-  } catch (err) { /* stays plain */ }
-}
-// Marks changed words (<em>) inside an already colored line, closing <em> around every tag so nesting stays valid.
-function withEmphasis(html, segs) {
-  if (!segs.some((s) => s[0])) return html;
-  const mask = [];
-  segs.forEach(([e, t]) => { for (let i = 0; i < t.length; i++) mask.push(e); });
-  let out = '', pos = 0, em = false;
-  const put = (text) => {
-    const e = !!mask[pos++];
-    if (e && !em) { out += '<em>'; em = true; } else if (!e && em) { out += '</em>'; em = false; }
-    out += text;
-  };
-  const re = /<[^>]+>|&[#\w]+;|[^<&]+|&/g;
-  let m;
-  while ((m = re.exec(html))) {
-    const tok = m[0];
-    if (tok[0] === '<') { if (em) { out += '</em>'; em = false; } out += tok; }
-    else if (tok.length > 1 && tok[0] === '&') put(tok);
-    else for (let i = 0; i < tok.length; i++) put(tok[i]);
+    ed.view.dispatch({ changes: info.update.changes });
+  } catch (err) {
+    // The two documents drifted apart (must not happen): resync wholesale, the compare side wins.
+    ed.setValue(cmp.getModifiedValue());
   }
-  return em ? out + '</em>' : out;
+  updateCompareLabel();
 }
 
-function paintCompare(old, r) {
-  cmpLast = { old, r };
-  cmpMap = r.map || [];
-  // left: highlight bars behind the editor text (same font, so word marks line up)
-  dlin.innerHTML = r.new.map((l) => `<div class="dl" style="top:calc(var(--padt) + ${l.i} * var(--lh))">${segHtml(l.s)}</div>`).join('');
-  // right: the whole original file, nothing cut; changed lines marked
-  const marks = new Map(r.old.map((l) => [l.i, l.s]));
-  cmpEl.innerHTML = originalLines(old).map((h, i) => (marks.has(i)
-    ? `<div class="cl del">${withEmphasis(h, marks.get(i))}</div>`
-    : `<div class="cl">${h}</div>`)).join('');
-  cmpLabel.textContent = r.new.length || r.old.length ? `On disk · +${r.new.length} −${r.old.length}` : 'On disk · no changes';
-  cmpFromEditor();
+// Brings both panes in step with the app state (entering Compare, a new document, a new baseline).
+function refreshCompare() {
+  if (!cmp || app.dataset.view !== 'compare') return;
+  const text = ed.getValue();
+  if (cmp.getModifiedValue() !== text) cmp.setModifiedValue(text);
+  if (baseline !== null && cmp.getOriginalValue() !== baseline) cmp.setOriginalValue(baseline);
+  cmp.setLanguage(null, editorFilename());
+  updateCompareLabel();
 }
 
-/* ---------- Scroll sync (proportional, both ways) ---------- */
+// "On disk · +N −M" from the merge chunks (line counts on each side).
+function updateCompareLabel() {
+  if (!cmp) return;
+  let add = 0, del = 0;
+  try {
+    const docA = cmp.view.a.state.doc;
+    const docB = cmp.view.b.state.doc;
+    for (const ch of cmp.chunks) {
+      add += docB.lineAt(ch.toB).number - docB.lineAt(ch.fromB).number;
+      del += docA.lineAt(ch.toA).number - docA.lineAt(ch.fromA).number;
+    }
+  } catch (e) { /* the diff is being recomputed: keep the last label */ }
+  cmpLabel.textContent = add || del ? `On disk · +${add} −${del}` : 'On disk · no changes';
+}
+
+/* ---------- Scroll sync (proportional, both ways; split view) ---------- */
 let syncing = null;
 function sync(from, to) {
   if (syncing && syncing !== from) return;
@@ -200,28 +206,15 @@ function sync(from, to) {
   clearTimeout(sync.t);
   sync.t = setTimeout(() => { syncing = null; }, 90);
 }
-// Compare: both sides follow the same code, mapped line by line from the diff
-function cmpFromEditor() {
-  const lh = LH(), y = scroller.scrollTop, idx = Math.floor(y / lh);
-  const line = cmpMap.length ? (cmpMap[Math.min(idx, cmpMap.length - 1)] ?? idx) : idx;
-  cmpPane.scrollTop = line * lh + (y - idx * lh);
+
+// Attached at boot (app.js), once the editor exists. CodeMirror keeps the same scroller element
+// across loadDocument calls, so the listener survives document switches.
+function attachCompareScroll() {
+  const edScroller = editorScroller();
+  edScroller.addEventListener('scroll', () => {
+    if (app.dataset.view === 'split') sync(edScroller, previewPane);
+  });
+  previewPane.addEventListener('scroll', () => {
+    if (app.dataset.view === 'split') sync(previewPane, edScroller);
+  });
 }
-function editorFromCmp() {
-  const lh = LH(), y = cmpPane.scrollTop, line = Math.floor(y / lh);
-  let lo = 0, hi = cmpMap.length;                       // first new line whose old line is >= `line`
-  while (lo < hi) { const mid = (lo + hi) >> 1; if (cmpMap[mid] < line) lo = mid + 1; else hi = mid; }
-  scroller.scrollTop = (cmpMap.length ? lo : line) * lh + (y - line * lh);
-}
-const cmpScroll = (from, fn) => () => {
-  if (app.dataset.view !== 'compare' || (syncing && syncing !== from)) return;
-  syncing = from; fn();
-  clearTimeout(sync.t); sync.t = setTimeout(() => { syncing = null; }, 90);
-};
-const editorCmpScroll = cmpScroll(scroller, cmpFromEditor);
-// One scroll listener for the editor's scroller; the colour layer and diff bars scroll with it natively.
-scroller.addEventListener('scroll', () => {
-  editorCmpScroll();
-  if (app.dataset.view === 'split') sync(scroller, previewPane);
-});
-cmpPane.addEventListener('scroll', cmpScroll(cmpPane, editorFromCmp));
-previewPane.addEventListener('scroll', () => { if (app.dataset.view === 'split') sync(previewPane, scroller); });

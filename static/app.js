@@ -26,13 +26,13 @@ async function openLastFromLauncher() {
 }
 
 // MD Editor.app suspends background tabs (frees their web process); it calls this first so the
-// debounced draft save cannot be lost.
+// debounced draft save cannot be lost. Undo history does not survive suspension (CodeMirror keeps it
+// in memory only) — accepted trade of the migration, same keys as before for the draft itself.
 window.mdEditorFlush = () => {
   clearTimeout(saveTimer);
-  store.set(KEYS.doc, bigMode ? '' : editor.value);
+  store.set(KEYS.doc, bigMode ? '' : ed.getValue());
   store.set(KEYS.name, nameInput.value);
   store.set(KEYS.docOf, linkId());
-  histSave();
   return true;
 };
 
@@ -41,12 +41,12 @@ window.mdEditorFlush = () => {
 // (otherwise restoreLink() could overwrite the result).
 let bootDone;
 const bootReady = new Promise((resolve) => { bootDone = resolve; });
-window.mdEditorOpenFile = async (path) => { await bootReady; await openHandedOver(path); editor.focus(); return true; };
+window.mdEditorOpenFile = async (path) => { await bootReady; await openHandedOver(path); ed.focus(); return true; };
 
 // Read by MD Editor.app to avoid opening the same file in two tabs
 window.mdEditorIsBlank = () => {
   const sample = $('#sample').textContent.replace(/^\n/, '');
-  return !link && !dirty && (editor.value.trim() === '' || editor.value === sample);
+  return !link && !dirty && (ed.getValue().trim() === '' || ed.getValue() === sample);
 };
 window.mdEditorLinkPath = () => (link && link.kind === 'server' ? fullPath(link.path) : null);
 // A dirty large file is intentionally not copied to localStorage. Keep its WebPage alive when the
@@ -54,25 +54,33 @@ window.mdEditorLinkPath = () => (link && link.kind === 'server' ? fullPath(link.
 window.mdEditorCanSuspend = () => !(bigMode && dirty);
 
 /* ---------- Boot ---------- */
-setDocExt(store.get(KEYS.ext) || 'md');
-const saved = store.get(KEYS.doc);
-editor.value = saved !== null ? saved : $('#sample').textContent.replace(/^\n/, '');
-setBigMode(editor.value.length >= BIG_LIMIT);
-if (bigMode) indexBigLines(editor.value);
-histLoad();
-nameInput.value = store.get(KEYS.name) || 'untitled';
-fitName();
-updateTitle();
-wanted = store.get(viewKey()) || '';
-refreshView();
-render();
-restoreLink().then(() => {
-  if (link) setStatus(`Linked to ${link.kind === 'server' ? link.path : link.name} — Save overwrites it`);
-  return detectServer();
-}).then(async () => {
-  // a restored link has no disk copy yet: read it once so Unsaved is exact
-  if (link && baseline === null && await ensureBaseline()) { dirty = lfText(editor.value) !== baseline; showLink(); }
-  refreshView();       // Compare becomes available once the link and the server are known
-  bootDone();
-  if (serverRoot && new URLSearchParams(location.search).has('open')) return openLastFromLauncher();
-}).catch((err) => { bootDone(); console.error('Boot failed:', err); });
+function bootApp() {
+  setDocExt(store.get(KEYS.ext) || 'md');
+  const saved = store.get(KEYS.doc);
+  ed.loadDocument(saved !== null ? saved : $('#sample').textContent.replace(/^\n/, ''), editorFilename());
+  setBigMode(ed.getValue().length >= BIG_LIMIT);
+  nameInput.value = store.get(KEYS.name) || 'untitled';
+  fitName();
+  updateTitle();
+  wanted = store.get(viewKey()) || '';
+  refreshView();
+  render();
+  restoreLink().then(() => {
+    if (link) setStatus(`Linked to ${link.kind === 'server' ? link.path : link.name} — Save overwrites it`);
+    return detectServer();
+  }).then(async () => {
+    // a restored link has no disk copy yet: read it once so Unsaved is exact
+    if (link && baseline === null && await ensureBaseline()) { dirty = lfText(ed.getValue()) !== baseline; showLink(); }
+    refreshView();       // Compare becomes available once the link and the server are known
+    bootDone();
+    if (serverRoot && new URLSearchParams(location.search).has('open')) return openLastFromLauncher();
+  }).catch((err) => { bootDone(); console.error('Boot failed:', err); });
+}
+
+/* The editor (and everything that touches it) starts only after the CM6 bundle is ready: it is an
+   ES module that loads in parallel with these classic scripts and may finish after them. */
+cm6Ready.then(() => {
+  if (!createEditorNow()) return;   // the bundle is missing: createEditorNow explained it on the page
+  attachCompareScroll();
+  bootApp();
+});

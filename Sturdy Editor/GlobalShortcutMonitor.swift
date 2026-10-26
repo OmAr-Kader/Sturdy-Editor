@@ -61,9 +61,9 @@ final class GlobalShortcutMonitor {
         case "r":
             NotificationCenter.default.post(name: .reloadRequested, object: nil)
             return true
-        case "f":
+        /*case "f":
             NotificationCenter.default.post(name: .findRequested, object: nil)
-            return true
+            return true*/
         default:
             if let number = Int(chars), (1...9).contains(number) {
                 NotificationCenter.default.post(name: .jumpToTabRequested, object: number - 1)

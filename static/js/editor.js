@@ -1,4 +1,4 @@
-/* Copy buttons, stats, autosave, editing helpers, keyboard.
+/* The CodeMirror 6 editor: creation, stats, autosave, editing helpers, keyboard, line numbers.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
 'use strict';
 
@@ -43,10 +43,10 @@ function localStats(text) {
 }
 async function updateStats() {
   if (bigMode) {
-    statsEl.textContent = `${bigTextLength.toLocaleString()} chars · ${bigLineStarts.length.toLocaleString()} lines · large-file mode`;
+    statsEl.textContent = `${bigTextLength.toLocaleString()} chars · ${ed.view.state.doc.lines.toLocaleString()} lines · large-file mode`;
     return;
   }
-  const text = editor.value;
+  const text = ed.getValue();
   if (!serverRoot) {
     const s = localStats(text);
     paintStats(s.words, s.chars, s.lines);
@@ -75,22 +75,24 @@ function scheduleSave() {
   saveTimer = setTimeout(() => {
     // localStorage synchronously copies strings into WebKit's storage process. Avoid that multi-MB
     // copy after every edit; linked large files remain recoverable from disk and keep dirty state.
-    const docOk = bigMode ? store.set(KEYS.doc, '') : store.set(KEYS.doc, editor.value);
+    const docOk = bigMode ? store.set(KEYS.doc, '') : store.set(KEYS.doc, ed.getValue());
     const ok = docOk && store.set(KEYS.name, nameInput.value) && store.set(KEYS.docOf, linkId());
-    histSave();
     cacheMsg = ok ? 'cached ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'cache unavailable';
     renderStatus();
   }, 400);
 }
 
-editor.addEventListener('input', () => {
-  refreshBigIndex();
-  paintEditor(); scheduleRender(); scheduleSave();
-  if (app.dataset.view === 'compare') scheduleDiff();
+// One pipeline for every document change, wherever it was typed (the editor or the editable side of
+// Compare — the mirror in compare.js replays compare edits through the main editor's onChange).
+function documentEdited(info) {
+  if (info && typeof info.documentLength === 'number') bigTextLength = info.documentLength;
+  scheduleRender();
+  scheduleSave();
   // Unsaved = differs from the file on disk (baseline); without a known disk copy any edit counts
-  const d = bigMode ? true : (link && baseline !== null ? lfText(editor.value) !== baseline : true);
+  const d = bigMode ? true : (link && baseline !== null ? lfText(ed.getValue()) !== baseline : true);
   if (d !== dirty) { dirty = d; showLink(); }
-});
+}
+
 const fitName = () => { nameInput.style.width = Math.max(6, nameInput.value.length + 1) + 'ch'; };
 // WebKit on macOS ignores the autocapitalize attribute (iOS-only), so do sentence-case by hand.
 // Registered before the handler below so the corrected value is what gets saved/compared.
@@ -115,152 +117,199 @@ nameInput.addEventListener('input', () => {
   }
 });
 
-/* ---------- Editing helpers ---------- */
-// Uses execCommand so the browser's native undo stack keeps working.
-function replaceRange(start, end, text, selStart, selEnd) {
-  editor.focus({ preventScroll: true });
-  editor.setSelectionRange(start, end);
-  let ok = false;
-  try { ok = document.execCommand('insertText', false, text); } catch (e) { ok = false; }
-  if (!ok) {
-    editor.setRangeText(text, start, end, 'end');
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
+/* ---------- The CodeMirror 6 editor ----------
+   Created once, at boot (app.js calls createEditorNow() after the vendor bundle is ready). Syntax
+   colouring (including the custom log language), undo/redo history, native spellcheck and the macOS
+   inline writing suggestions are all provided by the wrapper — the app only adds its Markdown
+   habits below. `ed` is declared in util.js so every file can use it at call time. */
+function createEditorNow() {
+  if (ed) return true;
+  if (!window.CM6) {
+    // The bundle is an ES module: it cannot load from file:// (WebKit blocks module fetches
+    // without a server). Say so on the page instead of dying on a ReferenceError.
+    panel('The editor could not start', [
+      'vendor/codemirror6.js did not load. This page must be served by the md-editor server: ' +
+      'browsers block ES modules on file:// pages, and the server is what serves the bundle.',
+    ], [['OK', closePanel, true]]);
+    return false;
   }
-  editor.setSelectionRange(selStart, selEnd);
+  ed = CM6.createEditor({
+    parent: edHost,
+    doc: '',
+    filename: 'untitled.md',
+    theme: 'app',            // every colour is a CSS variable in style.css: light/dark switch with no JS
+    lineNumbers: false,      // off by default; the toolbar button restores the per-tab choice below
+    lineWrapping: true,      // the old textarea wrapped (Compare keeps its rows unwrapped on its own)
+    placeholder: 'Write Markdown here…',
+    onChange: (info) => {
+      if (info.programmatic) return;   // our own setValue() sync, not a user edit
+      documentEdited(info);
+    },
+    // Tab is left unconsumed when a native inline suggestion is plausible, so WebKit can accept it with
+    // Tab; if nothing is accepted, focus falls through to #tabSink and suggest.js indents instead.
+    nativeTab: (view) => likelySuggestion(view),
+    keybindings: editorKeybindings(),
+  });
+
+  // Undo/redo from the macOS Edit menu arrive as beforeinput events on the editable surface, exactly
+  // like they did on the textarea (CodeMirror itself does not handle these two input types).
+  ed.view.contentDOM.addEventListener('beforeinput', (ev) => {
+    if (ev.inputType === 'historyUndo') { ev.preventDefault(); ed.undo(); }
+    else if (ev.inputType === 'historyRedo') { ev.preventDefault(); ed.redo(); }
+  });
+  setLineNumbers(lineNumbersOn(), false);   // restore the per-tab choice at boot
+  return true;
 }
 
-function wrapSelection(before, after, placeholder) {
-  const s = editor.selectionStart, e = editor.selectionEnd;
-  const sel = editor.value.slice(s, e) || placeholder;
-  const text = before + sel + after;
-  replaceRange(s, e, text, s + before.length, s + before.length + sel.length);
+/* ---------- Line numbers toggle (cached per tab, default off) ---------- */
+const linesBtn = $('#btnLines');
+function lineNumbersOn() { return store.get(KEYS.lineno) === '1'; }
+function setLineNumbers(on, persist) {
+  ed.setLineNumbers(!!on);
+  linesBtn.setAttribute('aria-pressed', String(!!on));
+  linesBtn.title = on ? 'Hide line numbers' : 'Show line numbers';
+  if (persist) store.set(KEYS.lineno, on ? '1' : '0');
+}
+linesBtn.addEventListener('click', () => setLineNumbers(!lineNumbersOn(), true));
+
+/* ---------- Editing helpers ----------
+   Every helper takes the view it should act on, so the shortcuts work identically in the main editor
+   and in the editable side of Compare (both get the same keybindings). */
+function replaceRange(view, from, to, insert, anchor, head) {
+  view.dispatch({
+    changes: { from, to, insert },
+    ...(anchor === undefined ? {} : { selection: { anchor, head: head === undefined ? anchor : head } }),
+    scrollIntoView: true,
+  });
 }
 
-function insertLink() {
-  const s = editor.selectionStart, e = editor.selectionEnd;
-  const sel = editor.value.slice(s, e) || 'link text';
-  const text = `[${sel}](url)`;
-  const urlStart = s + sel.length + 3;
-  replaceRange(s, e, text, urlStart, urlStart + 3);
+function wrapSelection(view, before, after, placeholder) {
+  const r = view.state.selection.main;
+  const sel = view.state.sliceDoc(r.from, r.to) || placeholder;
+  replaceRange(view, r.from, r.to, before + sel + after,
+    r.from + before.length, r.from + before.length + sel.length);
 }
 
-function insertFence(lang) {
-  const value = editor.value;
-  const s = editor.selectionStart, e = editor.selectionEnd;
-  const sel = value.slice(s, e);
-  const atLineStart = s === 0 || value[s - 1] === '\n';
+function insertLink(view) {
+  const r = view.state.selection.main;
+  const sel = view.state.sliceDoc(r.from, r.to) || 'link text';
+  const urlStart = r.from + sel.length + 3;
+  replaceRange(view, r.from, r.to, `[${sel}](url)`, urlStart, urlStart + 3);
+}
+
+// The toolbar fence select and the shortcuts both aim at whatever surface is being edited.
+function activeEditorView() {
+  return (app.dataset.view === 'compare' && cmp) ? cmp.view.b : ed.view;
+}
+
+function insertFence(lang, view) {
+  view = view || activeEditorView();
+  const doc = view.state.doc;
+  const r = view.state.selection.main;
+  const sel = doc.sliceString(r.from, r.to);
+  const atLineStart = r.from === 0 || doc.sliceString(r.from - 1, r.from) === '\n';
   const lead = atLineStart ? '' : '\n';
   const tag = lang === 'plain' ? '' : lang;
   const open = `${lead}${FENCE}${tag}\n`;
   const close = `\n${FENCE}\n`;
-  const text = open + sel + close;
-  const caret = s + open.length;
-  replaceRange(s, e, text, caret, caret + sel.length);
+  const caret = r.from + open.length;
+  replaceRange(view, r.from, r.to, open + sel + close, caret, caret + sel.length);
 }
 
-function lineBounds(value, s, e) {
-  const start = value.lastIndexOf('\n', s - 1) + 1;
-  let end = value.indexOf('\n', e);
-  if (end === -1) end = value.length;
-  // If selection ends right after a newline, don't include the next line
-  if (e > s && value[e - 1] === '\n') end = e - 1;
-  return [start, end];
-}
-
-function indentSelection(outdent) {
-  const value = editor.value;
-  const s = editor.selectionStart, e = editor.selectionEnd;
-  const multi = value.slice(s, e).includes('\n');
+/* Tab / Shift+Tab: two spaces per level, whole lines for a multi-line selection — exactly what the
+   textarea build did. No explicit selection is given, so CodeMirror maps the existing selection(s)
+   through the changes and multiple cursors keep working. */
+function indentSelection(view, outdent) {
+  const state = view.state;
+  const sel = state.selection;
+  const multi = sel.ranges.some((r) => !r.empty && state.sliceDoc(r.from, r.to).includes('\n'));
 
   if (!outdent && !multi) {
-    replaceRange(s, e, '  ', s + 2, s + 2);
+    // caret or single-line selection: two spaces at the caret (typing over the selection, as before)
+    view.dispatch({
+      changes: sel.ranges.map((r) => ({ from: r.from, to: r.to, insert: '  ' })),
+      scrollIntoView: true,
+    });
     return;
   }
-  const [start, end] = lineBounds(value, s, e);
-  const lines = value.slice(start, end).split('\n');
-  let firstDelta = 0, total = 0;
-  const out = lines.map((line, i) => {
-    if (!outdent) {
-      if (i === 0) firstDelta = 2;
-      total += 2;
-      return '  ' + line;
+
+  const changes = [];
+  const seen = new Set();
+  for (const range of sel.ranges) {
+    const firstLine = state.doc.lineAt(Math.min(range.from, range.to)).number;
+    const lastLine = state.doc.lineAt(Math.max(range.from, range.to)).number;
+    for (let n = firstLine; n <= lastLine; n++) {
+      if (seen.has(n)) continue;
+      seen.add(n);
+      const line = state.doc.line(n);
+      if (!outdent) changes.push({ from: line.from, insert: '  ' });
+      else {
+        const m = /^( {1,2}|\t)/.exec(line.text);
+        if (m) changes.push({ from: line.from, to: line.from + m[0].length });
+      }
     }
-    const m = /^( {1,2}|\t)/.exec(line);
-    const remove = m ? m[0].length : 0;
-    if (i === 0) firstDelta = -remove;
-    total -= remove;
-    return line.slice(remove);
-  });
-  replaceRange(start, end, out.join('\n'),
-    Math.max(start, s + firstDelta), e + total);
+  }
+  if (changes.length) view.dispatch({ changes, scrollIntoView: true });
 }
 
-function insideFence(value, pos) {
-  const before = value.slice(0, pos);
+function insideFence(doc, pos) {
+  const before = doc.sliceString(0, pos);
   const fences = before.match(/^ {0,3}(`{3,}|~{3,})/gm);
   return !!fences && fences.length % 2 === 1;
 }
 
-function continueList(ev) {
-  if (editor.selectionStart !== editor.selectionEnd) return false;
-  const value = editor.value;
-  const pos = editor.selectionStart;
-  if (insideFence(value, pos)) return false;
+// Enter continues a Markdown list; returns false (default newline) everywhere else.
+function continueList(view) {
+  if (codeLang) return false;
+  const sel = view.state.selection;
+  if (sel.ranges.length > 1 || !sel.main.empty) return false;
+  const doc = view.state.doc;
+  const pos = sel.main.head;
+  if (insideFence(doc, pos)) return false;
+  const line = doc.lineAt(pos);
+  if (pos !== line.to) return false; // only when the caret is at the end of the line
 
-  const lineStart = value.lastIndexOf('\n', pos - 1) + 1;
-  let lineEnd = value.indexOf('\n', pos);
-  if (lineEnd === -1) lineEnd = value.length;
-  if (pos !== lineEnd) return false; // only when the caret is at the end of the line
-
-  const line = value.slice(lineStart, lineEnd);
-  const m = /^(\s*)([-*+]|\d+[.)])\s(\[[ xX]\]\s)?/.exec(line);
+  const m = /^(\s*)([-*+]|\d+[.)])\s(\[[ xX]\]\s)?/.exec(line.text);
   if (!m) return false;
 
-  ev.preventDefault();
   const [whole, indent, marker, task] = m;
   // Empty item: end the list
-  if (line.length === whole.length) {
-    replaceRange(lineStart, lineEnd, '', lineStart, lineStart);
+  if (whole.length === line.text.length) {
+    replaceRange(view, line.from, line.to, '', line.from);
     return true;
   }
   let next = marker;
   const num = /^(\d+)([.)])$/.exec(marker);
   if (num) next = (parseInt(num[1], 10) + 1) + num[2];
   const text = '\n' + indent + next + ' ' + (task ? '[ ] ' : '');
-  replaceRange(pos, pos, text, pos + text.length, pos + text.length);
+  replaceRange(view, pos, pos, text, pos + text.length);
   return true;
 }
 
-
-editor.addEventListener('keydown', (ev) => {
-  const mod = ev.ctrlKey || ev.metaKey;
-
-  if (mod && !ev.altKey) {
-    const k = ev.key.toLowerCase();
-    if (k === 'z') { ev.preventDefault(); if (ev.shiftKey) redo(); else undo(); return; }
-    if (k === 'y' && !ev.metaKey) { ev.preventDefault(); redo(); return; }
-  }
-
-  if (mod && !ev.altKey && !codeLang) {
-    const k = ev.key.toLowerCase();
-    if (k === 'b') { ev.preventDefault(); wrapSelection('**', '**', 'bold'); return; }
-    if (k === 'i') { ev.preventDefault(); wrapSelection('*', '*', 'italic'); return; }
-    if (k === 'e') { ev.preventDefault(); wrapSelection('`', '`', 'code'); return; }
-    if (k === 'k') { ev.preventDefault(); insertLink(); return; }
-  }
-  if (ev.key === 'Tab' && !mod && !ev.altKey && !ev.isComposing) {
-    // A visible inline suggestion is accepted with Tab, so the key is only cancelled when it should indent
-    if (!ev.shiftKey && likelySuggestion()) { armTabProbe(); return; }
-    ev.preventDefault();
-    indentSelection(ev.shiftKey);
-    return;
-  }
-  if (ev.key === 'Enter' && !mod && !ev.shiftKey && !ev.altKey && !ev.isComposing && !codeLang) {
-    continueList(ev);
-  }
-});
+/* The shortcuts, shared by the main editor and the editable side of Compare (compare.js appends its
+   undo/redo pair on top of these). Undo/redo themselves are the wrapper's built-in history keymap. */
+function editorKeybindings() {
+  return [
+    {
+      key: 'Tab',
+      // A visible inline suggestion is accepted with Tab, so the key is only consumed when it should indent
+      run: (view) => { if (likelySuggestion(view)) { armTabProbe(); return false; } indentSelection(view, false); return true; },
+      shift: (view) => { indentSelection(view, true); return true; },
+    },
+    { key: 'Mod-b', run: (view) => { if (codeLang) return false; wrapSelection(view, '**', '**', 'bold'); return true; } },
+    { key: 'Mod-i', run: (view) => { if (codeLang) return false; wrapSelection(view, '*', '*', 'italic'); return true; } },
+    { key: 'Mod-e', run: (view) => { if (codeLang) return false; wrapSelection(view, '`', '`', 'code'); return true; } },
+    { key: 'Mod-k', run: (view) => { if (codeLang) return false; insertLink(view); return true; } },
+    { key: 'Enter', run: continueList },
+  ];
+}
 
 fenceSelect.addEventListener('change', () => {
   if (fenceSelect.value) insertFence(fenceSelect.value);
   fenceSelect.value = '';
 });
+
+/* ---------- Small bridge for the other files ---------- */
+// The one element that scrolls the editor (CodeMirror keeps it across loadDocument calls).
+function editorScroller() { return ed.view.dom.querySelector('.cm-scroller'); }
+function resetScroll() { const s = editorScroller(); if (s) s.scrollTop = 0; }

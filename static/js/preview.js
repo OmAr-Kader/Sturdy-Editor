@@ -1,4 +1,4 @@
-/* Markdown rendering: code blocks (coloured by the Rust helper), media, block-diffed preview.
+/* Markdown rendering: code blocks (coloured by the Rust helper via /api/hl/blocks), media, block-diffed preview.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
 'use strict';
 
@@ -16,6 +16,9 @@ const ALIASES = {
   patch: 'diff',
 };
 const LABELS = { markup: 'html', plain: 'text', '': 'text' };
+
+// Kept for the colouring diagnostics/statistics of preview code blocks (was in highlight.js).
+const hlBlockStat = { asked: 0, coloured: 0, plain: 0, failed: 0, cached: 0 };
 
 function escapeHtml(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -331,11 +334,9 @@ async function renderPreview(src) {
 }
 
 function render() {
-  // the editor layer first: whatever happens to the preview below, typing must always show its colours
-  paintEditor();
-  verifyEditorPaint();
+  // the preview only (the editor colours itself with CodeMirror now)
   if (!codeLang) {
-    renderPreview(editor.value);
+    renderPreview(ed.getValue());
   }
   updateStats();
 }
