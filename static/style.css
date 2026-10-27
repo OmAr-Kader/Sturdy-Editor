@@ -195,9 +195,12 @@ button, select, input { font: inherit; color: inherit; }
 }
 #edStack .cm-line { padding: 0; }
 #edStack .cm-gutters { background: var(--panel); color: var(--muted); border-right: 1px solid var(--line); }
-#edStack .cm-activeLine { background: var(--hover); }
+#edStack .cm-activeLine { background: color-mix(in srgb, var(--hover) 40%, transparent); }
 #edStack .cm-activeLineGutter { background: var(--hover); color: var(--text); }
-#edStack .cm-selectionBackground { background: var(--sel) !important; }
+#edStack .cm-editor .cm-selectionLayer .cm-selectionBackground,
+#edStack .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground {
+  background: var(--sel) !important;
+}
 #edStack .cm-cursor, #edStack .cm-dropCursor { border-left-color: var(--accent); }
 #edStack .cm-placeholder { color: var(--muted); }
 #edStack .cm-foldPlaceholder { background: var(--inline-bg); border: none; color: var(--muted); }
@@ -252,7 +255,10 @@ button, select, input { font: inherit; color: inherit; }
 }
 #cmp .cm-line { padding: 0; }
 #cmp .cm-gutters { background: var(--panel); color: var(--muted); border-right: 1px solid var(--line); }
-#cmp .cm-selectionBackground { background: var(--sel) !important; }
+#cmp .cm-editor .cm-selectionLayer .cm-selectionBackground,
+#cmp .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground {
+  background: var(--sel) !important;
+}
 #cmp .cm-cursor, #cmp .cm-dropCursor { border-left-color: var(--accent); }
 
 .pbar {
