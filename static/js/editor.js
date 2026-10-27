@@ -166,6 +166,7 @@ const linesBtn = $('#btnLines');
 function lineNumbersOn() { return store.get(KEYS.lineno) === '1'; }
 function setLineNumbers(on, persist) {
   ed.setLineNumbers(!!on);
+  if (cmp) cmp.setLineNumbers(!!on);   // both Compare panes follow the same toolbar toggle
   linesBtn.setAttribute('aria-pressed', String(!!on));
   linesBtn.title = on ? 'Hide line numbers' : 'Show line numbers';
   if (persist) store.set(KEYS.lineno, on ? '1' : '0');

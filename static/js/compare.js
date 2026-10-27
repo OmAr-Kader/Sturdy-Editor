@@ -26,6 +26,7 @@ const compareOk = () => !!(link && serverRoot);
 function validView(v) {
   if (!(codeLang ? VIEWS_CODE : VIEWS_MD).includes(v)) v = defaultView();
   if (v === 'compare' && !compareOk()) v = codeLang ? 'edit' : 'split';
+  if (bigMode && (v === 'split' || v === 'preview')) v = 'edit';   // same rule as the disabled buttons
   return v;
 }
 
@@ -114,6 +115,8 @@ function mountCompare() {
     original: baseline || '',
     modified: ed.getValue(),
     filename: editorFilename(),        // both sides colour like the document being edited
+    // Line numbers follow the editor's own setting (default off); #btnLines toggles both panes live.
+    lineNumbers: lineNumbersOn(),
     // Your editable text on the left with diff bars, the file on disk read-only on the right — as before.
     orientation: 'b-a',
     readOnlyOriginal: true,

@@ -54,6 +54,19 @@ window.mdEditorLinkPath = () => (link && link.kind === 'server' ? fullPath(link.
 window.mdEditorCanSuspend = () => !(bigMode && dirty);
 
 /* ---------- Boot ---------- */
+// A linked large file is never cached (storing multi-MB text in localStorage is too slow in WebKit),
+// so reopening its tab finds an empty draft. Show the file as it is on disk instead — the same chunked
+// read, big mode and clean state as a fresh open. A small file's empty draft is real (unsaved) content
+// and is kept as-is.
+async function restoreBigOriginal() {
+  try {
+    const meta = await api('/api/filemeta', { path: link.path }, 8000);
+    if (meta.bytes < BIG_LIMIT) return false;
+    await openDocument(link.path);
+    return true;
+  } catch (err) { return false; }   // unreadable or offline: fall back to the usual boot behavior
+}
+
 function bootApp() {
   setDocExt(store.get(KEYS.ext) || 'md');
   const saved = store.get(KEYS.doc);
@@ -70,7 +83,15 @@ function bootApp() {
     return detectServer();
   }).then(async () => {
     // a restored link has no disk copy yet: read it once so Unsaved is exact
-    if (link && baseline === null && await ensureBaseline()) { dirty = lfText(ed.getValue()) !== baseline; showLink(); }
+    if (link && baseline === null) {
+      // empty draft + large file = "never cached": display the original from disk, not an empty editor
+      // (also removes the trap where Save on that empty restored tab would blank the file on disk)
+      if ((store.get(KEYS.doc) || '') === '' && (await restoreBigOriginal())) {
+        // restored: openDocument applied the document (big mode, clean, fresh history)
+      } else if (await ensureBaseline()) {
+        dirty = lfText(ed.getValue()) !== baseline; showLink();
+      }
+    }
     refreshView();       // Compare becomes available once the link and the server are known
     bootDone();
     if (serverRoot && new URLSearchParams(location.search).has('open')) return openLastFromLauncher();
