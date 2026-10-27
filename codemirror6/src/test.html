@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CodeMirror 6 merge test</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; background: #21252b; color: #abb2bf; font: 13px -apple-system, system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 8px 12px; background: #282c34; border-bottom: 1px solid #181a1f; }
+  header .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header .lang { color: #98c379; }
+  header .dirty { color: #e5c07b; font-weight: 600; }
+  button { background: #3a3f4b; color: #abb2bf; border: 1px solid #4b5263; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+  button:hover { background: #4b5263; }
+  button:disabled { opacity: .45; cursor: default; }
+  main { flex: 1; display: flex; min-height: 0; }
+  aside { width: 300px; display: flex; flex-direction: column; border-right: 1px solid #181a1f; background: #21252b; }
+  aside input { margin: 8px; padding: 6px 8px; background: #1b1d23; color: inherit; border: 1px solid #3a3f4b; border-radius: 4px; }
+  #count { padding: 0 10px 6px; color: #7f848e; }
+  #list { flex: 1; overflow: auto; margin: 0; padding: 0; list-style: none; }
+  #list li { padding: 4px 10px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #list li:hover { background: #2c313a; }
+  #list li.active { background: #2c313a; color: #fff; box-shadow: inset 2px 0 #61afef; }
+  #list li small { color: #7f848e; margin-left: 6px; }
+
+  #editor { flex: 1; min-width: 0; display: flex; }
+  #editor .cm-editor { flex: 1; height: 100%; min-width: 0; }
+  #editor .cm-scroller { font-family: ui-monospace, Menlo, Consolas, monospace; }
+
+  #compare { flex: 1; min-width: 0; display: none; flex-direction: column; }
+  #compare-controls { padding: 8px 12px; background: #282c34; border-bottom: 1px solid #181a1f;
+                      display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
+  #compare-controls .row { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+  #compare-controls label { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+  #compare-controls select { background: #1b1d23; color: inherit; border: 1px solid #3a3f4b; border-radius: 4px; padding: 2px 6px; }
+  #compare-controls .sides { color: #7f848e; }
+  #compare-controls .sides b { color: #abb2bf; font-weight: 600; }
+  #compare-controls .sides .left { color: #98c379; }
+  #compare-controls .sides .right { color: #e06c75; }
+  #merge-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #merge { flex: 1; min-height: 0; overflow: hidden; }
+  #merge .cm-mergeView, #merge .cm-mergeViewEditors, #merge .cm-mergeView .cm-editor { height: 100%; }
+  #merge .cm-scroller { font-family: ui-monospace, Menlo, Consolas, monospace; }
+  #stats { padding: 4px 12px; color: #7f848e; font-size: 12px; border-top: 1px solid #181a1f; background: #232730; }
+  #msg { padding: 12px; color: #e5c07b; }
+</style>
+</head>
+<body>
+<header>
+  <span class="title" id="title">Pick a file</span>
+  <span class="lang" id="lang"></span>
+  <span class="dirty" id="dirty" title="Buffer differs from disk"></span>
+  <button id="toggleMode">Compare with disk</button>
+  <button id="toggleNumbers">Hide line numbers</button>
+</header>
+<main>
+  <aside>
+    <input id="filter" placeholder="Filter files…">
+    <div id="count"></div>
+    <ul id="list"></ul>
+  </aside>
+
+  <div id="editor"></div>
+
+  <div id="compare">
+    <div id="compare-controls">
+      <div class="row">
+        <span class="sides">
+          <b id="compareFile">—</b> —
+          <span class="left">left: editor buffer (editable)</span>
+          ·
+          <span class="right">right: disk (read-only)</span>
+        </span>
+        <button id="resetToDisk" disabled>Reset to disk</button>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="optHighlight" checked> Diff highlight</label>
+        <label><input type="checkbox" id="optGutter" checked> Diff gutter</label>
+        <label><input type="checkbox" id="optSyntax" checked> Syntax</label>
+        <label><input type="checkbox" id="optNumbers" checked> Line numbers</label>
+        <label><input type="checkbox" id="optCollapse"> Collapse unchanged</label>
+        <label><input type="checkbox" id="optEditable" checked> Editable</label>
+        <label>Theme:
+          <select id="optTheme">
+            <option value="oneDark">Dark (oneDark)</option>
+            <option value="none">Light</option>
+          </select>
+        </label>
+      </div>
+    </div>
+    <div id="merge-wrap">
+      <div id="merge"></div>
+      <div id="stats"></div>
+    </div>
+    <div id="msg"></div>
+  </div>
+</main>
+
+<script src="../vendor/codemirror6.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const { createEditor, createCompareView } = CodeMirror6;
+
+let files = [];
+let active = null;
+let showNumbers = true;
+let comparisonMode = false;
+let mergeView = null;
+let diskContent = "";
+let statsTimer = 0;
+
+/* ---------- single editor ---------- */
+
+const editor = createEditor({
+  parent: $("editor"),
+  doc: "Pick a file from the list.",
+  lineNumbers: showNumbers,
+});
+
+$("toggleNumbers").onclick = () => {
+  showNumbers = !showNumbers;
+  editor.setLineNumbers(showNumbers);
+  $("toggleNumbers").textContent = showNumbers ? "Hide line numbers" : "Show line numbers";
+};
+
+function fmt(n) { return n < 1024 ? n + " B" : (n / 1024).toFixed(1) + " KB"; }
+
+function renderList() {
+  const q = $("filter").value.toLowerCase();
+  const shown = files.filter((f) => f.path.toLowerCase().includes(q));
+  $("count").textContent = `${shown.length} / ${files.length} files`;
+  $("list").innerHTML = "";
+  for (const f of shown) {
+    const li = document.createElement("li");
+    li.title = f.path;
+    li.className = f.path === active ? "active" : "";
+    li.append(f.path);
+    const s = document.createElement("small");
+    s.textContent = fmt(f.size);
+    li.append(s);
+    li.onclick = () => openFile(f.path);
+    $("list").append(li);
+  }
+}
+
+async function openFile(path) {
+  if (comparisonMode) exitCompareMode();
+
+  active = path;
+  renderList();
+  $("title").textContent = path;
+  const res = await fetch("/api/file?path=" + encodeURIComponent(path));
+  const text = await res.text();
+  if (!res.ok) {
+    editor.setValue(text, "");
+    $("lang").textContent = "";
+    $("dirty").textContent = "";
+    return;
+  }
+  editor.setValue(text, path);
+  $("lang").textContent = editor.language || "plain text";
+  $("dirty").textContent = "";
+}
+
+$("filter").oninput = renderList;
+
+/* ---------- compare: buffer (left) vs disk (right) ---------- */
+
+async function enterCompareMode() {
+  if (!active) { alert("Pick a file from the list first."); return; }
+
+  const buffer = editor.getValue();
+  const res = await fetch("/api/file?path=" + encodeURIComponent(active));
+  const text = await res.text();
+  if (!res.ok) { alert("Could not load " + active + ": " + text); return; }
+  diskContent = text;
+
+  comparisonMode = true;
+  $("editor").style.display = "none";
+  $("compare").style.display = "flex";
+  $("toggleNumbers").style.display = "none";
+  $("toggleMode").textContent = "Back to editor";
+  $("compareFile").textContent = active;
+  $("resetToDisk").disabled = false;
+  $("msg").textContent = "";
+
+  rebuildMerge(buffer, diskContent);
+}
+
+function exitCompareMode() {
+  if (!comparisonMode) return;
+
+  if (mergeView) {
+    try {
+      const buffer = mergeView.getOriginalValue(); // A side = buffer
+      editor.setValue(buffer, active);
+      updateDirty(buffer, diskContent);
+    } catch (_) {}
+    mergeView.destroy();
+    mergeView = null;
+  }
+
+  comparisonMode = false;
+  $("merge").innerHTML = "";
+  $("stats").textContent = "";
+  $("msg").textContent = "";
+  $("compare").style.display = "none";
+  $("editor").style.display = "flex";
+  $("toggleNumbers").style.display = "";
+  $("toggleMode").textContent = "Compare with disk";
+  $("resetToDisk").disabled = true;
+}
+
+function buildOptions() {
+  const editable = $("optEditable").checked;
+  return {
+    lineNumbers: $("optNumbers").checked,
+    syntaxHighlighting: $("optSyntax").checked,
+    theme: $("optTheme").value,
+    highlightChanges: $("optHighlight").checked,
+    gutter: $("optGutter").checked,
+    collapseUnchanged: $("optCollapse").checked ? { margin: 3, minSize: 4 } : false,
+    readOnlyOriginal: !editable, // LEFT = buffer
+    readOnlyModified: true,      // RIGHT = disk, always read-only
+    diffOverlay: true,
+    diffColors: {
+      // A = buffer (what you're writing) → green for your changes
+      removedLine: "rgba(46, 160, 67, 0.18)",
+      removedText: "rgba(46, 160, 67, 0.42)",
+      // B = disk (original) → red for lines that were removed/replaced
+      addedLine:   "rgba(248, 81, 73, 0.18)",
+      addedText:   "rgba(248, 81, 73, 0.42)",
+    },
+  };
+}
+
+function rebuildMerge(buffer, disk) {
+  if (mergeView) { mergeView.destroy(); mergeView = null; }
+  $("merge").innerHTML = "";
+
+  mergeView = createCompareView({
+    parent: $("merge"),
+    original: buffer,   // A = LEFT = buffer (editable)
+    modified: disk,     // B = RIGHT = disk (read-only)
+    filename: active,
+    diffConfig: { scanLimit: 500, timeout: 3000 },
+    onOriginalChange: scheduleStats, // fires when left (buffer) changes
+    ...buildOptions(),
+  });
+
+  scheduleStats();
+}
+
+function scheduleStats() {
+  clearTimeout(statsTimer);
+  statsTimer = setTimeout(updateStats, 120);
+}
+
+function updateStats() {
+  if (!mergeView) { $("stats").textContent = ""; return; }
+  try {
+    const chunks = mergeView.chunks;
+    let adds = 0, dels = 0, reps = 0;
+    for (const c of chunks) {
+      const lenA = c.toA - c.fromA; // buffer side
+      const lenB = c.toB - c.fromB; // disk side
+      if (lenB === 0 && lenA > 0) adds++;       // in buffer, not on disk
+      else if (lenA === 0 && lenB > 0) dels++;  // on disk, not in buffer
+      else if (lenA > 0 && lenB > 0) reps++;
+    }
+    const total = adds + dels + reps;
+    $("stats").textContent = total === 0
+      ? "No changes — buffer matches disk."
+      : `${total} change${total === 1 ? "" : "s"} — ` +
+        `${adds} added, ${dels} deleted, ${reps} modified`;
+    updateDirty(mergeView.getOriginalValue(), diskContent);
+  } catch (_) { $("stats").textContent = ""; }
+}
+
+function updateDirty(buffer, disk) {
+  $("dirty").textContent = buffer === disk ? "" : "● unsaved";
+}
+
+$("toggleMode").onclick = () => {
+  if (comparisonMode) exitCompareMode();
+  else enterCompareMode();
+};
+
+$("resetToDisk").onclick = () => {
+  if (!mergeView) return;
+  if (mergeView.getOriginalValue() === diskContent) return;
+  if (!confirm("Discard your edits and reload from disk?")) return;
+  mergeView.setOriginalValue(diskContent);
+  scheduleStats();
+};
+
+$("optHighlight").onchange = () => mergeView?.setDiffHighlighting($("optHighlight").checked);
+$("optGutter").onchange    = () => mergeView?.setDiffGutter($("optGutter").checked);
+$("optCollapse").onchange  = () =>
+  mergeView?.setCollapseUnchanged($("optCollapse").checked ? { margin: 3, minSize: 4 } : false);
+$("optSyntax").onchange    = () => mergeView?.setSyntaxHighlighting($("optSyntax").checked);
+$("optNumbers").onchange   = () => mergeView?.setLineNumbers($("optNumbers").checked);
+$("optTheme").onchange     = () => mergeView?.setTheme($("optTheme").value);
+$("optEditable").onchange  = () => {
+  const editable = $("optEditable").checked;
+  mergeView?.setReadOnly("original", !editable); // left pane only; right stays read-only
+};
+
+/* ---------- bootstrap ---------- */
+
+fetch("/api/files")
+  .then((r) => r.json())
+  .then((d) => {
+    files = d.files;
+    $("title").textContent = d.dir;
+    renderList();
+  })
+  .catch((e) => {
+    $("count").textContent = "Start with: npm start (" + e + ")";
+  });
+</script>
+</body>
+</html>

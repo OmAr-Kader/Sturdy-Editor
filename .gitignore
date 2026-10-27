@@ -94,5 +94,6 @@ build/
 xcuserdata/
 *.xcuserstate
 .DS_Store
-
+node_modules
+codemirror6/vendor/codemirror6.js
 examples
