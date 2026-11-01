@@ -269,6 +269,8 @@ button, select, input { font: inherit; color: inherit; }
   font: 11px/1 var(--ui); padding: 4px 8px; border-radius: 999px; color: var(--muted);
   background: color-mix(in srgb, var(--panel) 88%, transparent); border: 1px solid var(--line);
 }
+.plabel { pointer-events: auto; cursor: pointer; }
+.plabel:hover { background: var(--hover); color: var(--text); }
 .pcopy { pointer-events: auto; cursor: pointer; background: var(--panel); }
 .pcopy:hover { background: var(--hover); color: var(--text); }
 

@@ -109,6 +109,33 @@ cmpCopy.addEventListener('click', () => {
   });
 });
 
+// The label doubles as a quiet "reload from disk" control: the file may have changed on disk after
+// Compare was opened (another app, another tab). One click re-reads it and brings the right pane,
+// the +N −M counts and the Unsaved chip back in step with the disk as it is now.
+let reloadingDisk = false;
+async function reloadBaseline() {
+  if (reloadingDisk || !compareOk()) return;
+  reloadingDisk = true;
+  const prev = cmpLabel.textContent;
+  cmpLabel.textContent = 'Reading disk…';
+  try {
+    const disk = await readDisk();
+    setBaseline(disk.text, disk.mtime);   // refreshes the panes and recomputes the label
+    // Unsaved means "differs from the disk copy", and the disk copy just changed. Same formula as
+    // documentEdited(), minus its big-mode shortcut: this runs once per click, like the save path.
+    const d = link && baseline !== null ? lfText(ed.getValue()) !== baseline : true;
+    if (d !== dirty) { dirty = d; showLink(); }
+    setStatus(`Reloaded from disk at ${clock()}`);
+  } catch (err) {
+    cmpLabel.textContent = prev;
+    setStatus(`Compare: could not read the file on disk: ${err.message}`, true);
+  } finally {
+    reloadingDisk = false;
+  }
+}
+cmpLabel.addEventListener('click', reloadBaseline);
+cmpLabel.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); reloadBaseline(); } });
+
 function mountCompare() {
   cmp = CM6.createCompareView({
     parent: cmpEl,
