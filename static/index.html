@@ -204,14 +204,13 @@ struct GreetingView: View {
 > Unknown fence tags still render as a plain code block with a copy button.
 </script>
 
-  <!-- The CodeMirror 6 bundle is an ES module: this module script loads it and exposes window.CM6
-       for the classic scripts below. It loads in PARALLEL with them (a pending module graph does not
-       reliably hold back deferred classic scripts in every browser), so the app's boot in app.js
-       waits on the cm6Ready promise from js/util.js instead of relying on script ordering.
-       Note: ES modules do not load from file:// — open the page through the md-editor server. -->
-  <script type="module">
-    import { createEditor, createCompareView, detectLanguage, languageNames } from '/vendor/codemirror6.js';
-    window.CM6 = window.CodeMirror6 = { createEditor, createCompareView, detectLanguage, languageNames };
+  <!-- The CodeMirror 6 bundle is a classic IIFE. It sets window.CodeMirror6
+       (createEditor, createCompareView, detectLanguage, languageNames, countSearchMatches, …).
+       The search panel shows a live match count; countSearchMatches is the same counter for callers.
+       Not deferred: this must run before the deferred app scripts, which wait on window.CM6. -->
+  <script src="/vendor/codemirror6.js"></script>
+  <script>
+    window.CM6 = window.CodeMirror6;
   </script>
 
   <!-- App code, in this order. They are classic scripts that share one global scope. -->

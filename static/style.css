@@ -235,7 +235,7 @@ button, select, input { font: inherit; color: inherit; }
 .cm-panel.cm-search button:hover { background: var(--hover); }
 .cm-panel.cm-search label { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
 .cm-panel.cm-search input[type="checkbox"] { accent-color: var(--accent); }
-.cm-panel.cm-search .cm-search-label { color: var(--muted); }
+.cm-panel.cm-search .cm-search-count { color: var(--muted) !important; }
 
 /* ---------- Compare: your edits left, the file on disk right (@codemirror/merge) ---------- */
 .pane-compare { display: none; overflow: hidden; background: var(--panel); }

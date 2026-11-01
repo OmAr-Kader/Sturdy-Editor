@@ -37,6 +37,16 @@ import {
   search,
   highlightSelectionMatches,
   searchKeymap,
+  findNext,
+  findPrevious,
+  selectMatches,
+  replaceNext,
+  replaceAll,
+  closeSearchPanel,
+  openSearchPanel,
+  getSearchQuery,
+  setSearchQuery,
+  SearchQuery,
 } from "@codemirror/search";
 import { MergeView } from "@codemirror/merge";
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
@@ -432,6 +442,258 @@ function createDiffOverlayTheme(colors = {}) {
 }
 
 /**
+ * Count how many matches the current search query has in the document.
+ *
+ * Accepts an EditorView, an EditorState, or a wrapper editor object that
+ * exposes `.view`. Returns 0 when there is no valid query.
+ */
+function countSearchMatches(viewOrState) {
+  const view =
+    viewOrState && viewOrState.view ? viewOrState.view : viewOrState;
+  const state = view && view.state ? view.state : viewOrState;
+  if (!state) return 0;
+
+  let query;
+  try {
+    query = getSearchQuery(state);
+  } catch (e) {
+    return 0;
+  }
+  if (!query || !query.valid) return 0;
+
+  let count = 0;
+  try {
+    const cursor = query.getCursor(state);
+    // eslint-disable-next-line no-unused-vars
+    for (const _ of cursor) count++;
+  } catch (e) {
+    return 0;
+  }
+  return count;
+}
+
+/**
+ * A small DOM helper (mirrors CodeMirror's internal `elt`).
+ */
+function cmElt(tag, props, children) {
+  const el = document.createElement(tag);
+  if (props) {
+    for (const key in props) {
+      const value = props[key];
+      if (key === "class") el.className = value;
+      else if (key === "style") el.style.cssText = value;
+      else if (key.startsWith("on") && typeof value === "function") {
+        el.addEventListener(key.slice(2).toLowerCase(), value);
+      } else if (value === true) {
+        el.setAttribute(key, "");
+      } else if (value != null && value !== false) {
+        el.setAttribute(key, String(value));
+      }
+    }
+  }
+  if (children != null) {
+    const list = Array.isArray(children) ? children : [children];
+    for (const child of list) {
+      if (child == null) continue;
+      el.appendChild(
+        typeof child === "string" ? document.createTextNode(child) : child,
+      );
+    }
+  }
+  return el;
+}
+
+/**
+ * Default search panel, extended with a live match counter.
+ */
+class CountingSearchPanel {
+  constructor(view, config = {}) {
+    this.view = view;
+    this.config = config || {};
+    this.top = Boolean(this.config.top);
+
+    let query;
+    try {
+      query = getSearchQuery(view.state);
+    } catch (e) {
+      query = new SearchQuery({ search: "" });
+    }
+    if (!query) query = new SearchQuery({ search: "" });
+    this.query = query;
+
+    this.commit = this.commit.bind(this);
+
+    this.searchField = cmElt("input", {
+      value: this.query.search,
+      placeholder: this.phrase("Find"),
+      "aria-label": this.phrase("Find"),
+      class: "cm-textfield",
+      name: "search",
+      form: "",
+      "main-field": "true",
+      onchange: this.commit,
+      onkeyup: this.commit,
+    });
+
+    this.replaceField = cmElt("input", {
+      value: this.query.replace,
+      placeholder: this.phrase("Replace"),
+      "aria-label": this.phrase("Replace"),
+      class: "cm-textfield",
+      name: "replace",
+      form: "",
+      onchange: this.commit,
+      onkeyup: this.commit,
+    });
+
+    this.caseField = cmElt("input", {
+      type: "checkbox",
+      name: "case",
+      form: "",
+      checked: this.query.caseSensitive,
+      onchange: this.commit,
+    });
+
+    this.reField = cmElt("input", {
+      type: "checkbox",
+      name: "re",
+      form: "",
+      checked: this.query.regexp,
+      onchange: this.commit,
+    });
+
+    this.wordField = cmElt("input", {
+      type: "checkbox",
+      name: "word",
+      form: "",
+      checked: this.query.wholeWord,
+      onchange: this.commit,
+    });
+
+    this.countField = cmElt("span", {
+      class: "cm-search-count",
+      style: "margin:0 .6em; font-size:90%; color:inherit; opacity:.8;",
+    }, "0 matches");
+
+    const button = (name, onclick, content) =>
+      cmElt("button", { class: "cm-button", name, onclick, type: "button" }, content);
+
+    this.dom = cmElt("div", { onkeydown: (e) => this.keydown(e), class: "cm-search" }, [
+      this.searchField,
+      button("next", () => findNext(view), [this.phrase("next")]),
+      button("prev", () => findPrevious(view), [this.phrase("previous")]),
+      button("select", () => selectMatches(view), [this.phrase("all")]),
+      this.countField,
+      cmElt("label", null, [this.caseField, this.phrase("match case")]),
+      cmElt("label", null, [this.reField, this.phrase("regexp")]),
+      cmElt("label", null, [this.wordField, this.phrase("by word")]),
+      ...(view.state.readOnly
+        ? []
+        : [
+            cmElt("br"),
+            this.replaceField,
+            button("replace", () => replaceNext(view), [this.phrase("replace")]),
+            button("replaceAll", () => replaceAll(view), [this.phrase("replace all")]),
+          ]),
+      cmElt("button", {
+        name: "close",
+        onclick: () => closeSearchPanel(view),
+        "aria-label": this.phrase("close"),
+        type: "button",
+      }, ["×"]),
+    ]);
+
+    this.updateCount();
+  }
+
+  phrase(text) {
+    return this.view.state.phrase(text);
+  }
+
+  commit() {
+    let query;
+    try {
+      query = new SearchQuery({
+        search: this.searchField.value,
+        caseSensitive: this.caseField.checked,
+        regexp: this.reField.checked,
+        wholeWord: this.wordField.checked,
+        replace: this.replaceField.value,
+      });
+    } catch (e) {
+      return;
+    }
+    if (!query.eq(this.query)) {
+      this.query = query;
+      this.view.dispatch({ effects: setSearchQuery.of(query) });
+    }
+    this.updateCount();
+  }
+
+  keydown(e) {
+    // Minimal: let Enter trigger findNext/findPrevious.
+    if (e.keyCode === 13 && e.target === this.searchField) {
+      e.preventDefault();
+      (e.shiftKey ? findPrevious : findNext)(this.view);
+    } else if (e.keyCode === 13 && e.target === this.replaceField) {
+      e.preventDefault();
+      replaceNext(this.view);
+    }
+  }
+
+  update(update) {
+    let queryChanged = false;
+    for (const tr of update.transactions) {
+      for (const effect of tr.effects) {
+        if (effect.is && effect.is(setSearchQuery)) {
+          if (!effect.value.eq(this.query)) {
+            this.setQuery(effect.value);
+            queryChanged = true;
+          }
+        }
+      }
+    }
+    // Sync if query changed without effect (defensive).
+    try {
+      const current = getSearchQuery(update.state);
+      if (current && !current.eq(this.query)) {
+        this.setQuery(current);
+        queryChanged = true;
+      }
+    } catch (e) {}
+    if (update.docChanged || queryChanged) this.updateCount();
+  }
+
+  setQuery(query) {
+    this.query = query;
+    this.searchField.value = query.search;
+    this.replaceField.value = query.replace;
+    this.caseField.checked = query.caseSensitive;
+    this.reField.checked = query.regexp;
+    this.wordField.checked = query.wholeWord;
+  }
+
+  mount() {
+    this.searchField.select();
+  }
+
+  get pos() {
+    return 80;
+  }
+
+  updateCount() {
+    const count = countSearchMatches(this.view);
+    const text =
+      count === 0
+        ? "0 matches"
+        : count === 1
+        ? "1 match"
+        : `${count} matches`;
+    this.countField.textContent = text;
+  }
+}
+
+/**
  * Builds the common CodeMirror extension set.
  *
  * Feature options are customizable independently:
@@ -453,7 +715,8 @@ function buildEditorExtensions(options = {}, compartments = null) {
     bracketMatching: enableBracketMatching = true,
     closeBrackets: enableCloseBrackets = true,
     autocompletion: enableAutocompletion = false,
-    search: enableSearch = true,
+    search: searchOption = true,
+    onSearchCountChange,
     history: enableHistory = true,
 
     activeLine = true,
@@ -479,13 +742,25 @@ function buildEditorExtensions(options = {}, compartments = null) {
     diffColors = {},
   } = options;
 
+  const searchEnabled = searchOption !== false;
+  const searchConfig =
+    typeof searchOption === "object" && searchOption !== null
+      ? { ...searchOption }
+      : {};
+  const searchExtensionFactory = () =>
+    search({
+      ...searchConfig,
+      createPanel: (view) =>
+        new CountingSearchPanel(view, searchConfig),
+    });
+
   const slot = (name, extension) =>
     compartments ? compartments[name].of(extension) : extension;
 
   const keyBindings = [
     ...(enableCloseBrackets ? closeBracketsKeymap : []),
     ...defaultKeymap,
-    ...(enableSearch ? searchKeymap : []),
+    ...(searchEnabled ? searchKeymap : []),
     ...(enableHistory ? historyKeymap : []),
     ...(folding ? foldKeymap : []),
     ...(enableAutocompletion ? completionKeymap : []),
@@ -541,7 +816,7 @@ function buildEditorExtensions(options = {}, compartments = null) {
 
     activeLine ? highlightActiveLine() : [],
     selectionMatches ? highlightSelectionMatches() : [],
-    enableSearch ? search() : [],
+    searchEnabled ? searchExtensionFactory() : [],
 
     Prec.high(keymap.of(keybindings)),
     keymap.of(keyBindings),
@@ -585,6 +860,23 @@ function buildEditorExtensions(options = {}, compartments = null) {
             programmatic: update.transactions.some((tr) => tr.annotation(programmaticChange) === true),
             update,
           });
+        })
+      : [],
+
+    typeof onSearchCountChange === "function" && searchEnabled
+      ? EditorView.updateListener.of((update) => {
+          let changed = update.docChanged;
+          try {
+            const prev = getSearchQuery(update.startState);
+            const next = getSearchQuery(update.state);
+            if (!prev.eq(next)) changed = true;
+          } catch (e) {
+            // search state may not be initialized yet
+          }
+          if (!changed) return;
+          try {
+            onSearchCountChange(countSearchMatches(update.view));
+          } catch (e) {}
         })
       : [],
 
@@ -752,6 +1044,19 @@ export function createEditor({
 
     getValue() {
       return view.state.doc.toString();
+    },
+
+    // Search helpers.
+    getSearchQuery() {
+      try {
+        return getSearchQuery(view.state);
+      } catch (e) {
+        return null;
+      }
+    },
+
+    countSearchMatches() {
+      return countSearchMatches(view);
     },
 
     // Replaces the text but keeps the undo history. onChange still fires, with programmatic: true.
@@ -1144,6 +1449,14 @@ export function createCompareView({
       return view.b.state.doc.toString();
     },
 
+    countSearchMatchesOriginal() {
+      return countSearchMatches(view.a);
+    },
+
+    countSearchMatchesModified() {
+      return countSearchMatches(view.b);
+    },
+
     setOriginalValue(text) {
       view.a.dispatch({
         changes: {
@@ -1221,6 +1534,7 @@ export {
   detectLanguage,
   languageExtension,
   logLanguage,
+  countSearchMatches,
 };
 
 export const languageNames = () => Object.keys(LANGUAGES);
