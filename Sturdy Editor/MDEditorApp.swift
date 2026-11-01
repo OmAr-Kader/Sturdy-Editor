@@ -39,6 +39,10 @@ struct MDEditorApp: App {
         IconFont.register()
         shortcutMonitor.start()
         self._viewModel = State(initialValue: AppModel.shared.viewModel)
+        UserDefaults.standard.set(
+            false,
+            forKey: "NSAutomaticQuoteSubstitutionEnabled"
+        )
     }
 
     /// Spell checking, autocorrect and writing suggestions (inline completion) are switched on for
