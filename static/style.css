@@ -346,8 +346,8 @@ button, select, input { font: inherit; color: inherit; }
 }
 .prose blockquote > :last-child { margin-bottom: 0; }
 .prose table { border-collapse: collapse; display: block; overflow-x: auto; font: 15px/1.5 var(--ui); }
-.prose th, .prose td { border: 1px solid var(--line); padding: 7px 12px; text-align: left; }
-.prose th { background: var(--inline-bg); }
+.prose th, .prose td { border: 1px solid var(--line); padding: 7px 12px; text-align: left; overflow-wrap: break-word; }
+.prose th { background: var(--inline-bg); white-space: nowrap; }
 .prose :not(pre) > code {
   font: 0.86em var(--mono);
   background: var(--inline-bg);

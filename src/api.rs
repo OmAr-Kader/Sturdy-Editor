@@ -707,7 +707,7 @@ body{margin:0;background:#fff;color:#1b2230}
 .prose a{color:#1f5fd6}.prose img{max-width:100%}
 .prose blockquote{padding:.1em 1.1em;color:#667085;border-left:3px solid #1f5fd6}
 .prose table{border-collapse:collapse;display:block;overflow-x:auto;font:15px/1.5 system-ui,sans-serif}
-.prose th,.prose td{border:1px solid #dde1e8;padding:7px 12px;text-align:left}.prose th{background:#eceff5}
+.prose th,.prose td{border:1px solid #dde1e8;padding:7px 12px;text-align:left;overflow-wrap:break-word}.prose th{background:#eceff5;white-space:nowrap}
 .prose :not(pre)>code{font:.86em ui-monospace,"SF Mono",Menlo,Consolas,monospace;background:#eceff5;padding:.14em .4em;border-radius:5px}
 .codeblock{border:1px solid #dde1e8;border-radius:10px;overflow:hidden;background:#f3f5f9;font-family:system-ui,sans-serif}
 .codehead{padding:5px 12px;background:#e9edf4;border-bottom:1px solid #dde1e8;font:12px ui-monospace,Menlo,Consolas,monospace;color:#667085}
