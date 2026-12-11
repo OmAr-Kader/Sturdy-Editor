@@ -69,7 +69,7 @@ function setBaseline(text, mtime = null) {
   if (app.dataset.view === 'compare') refreshCompare();
 }
 
-function applyView(v) {
+function applyView(v, syncCompare = true) {
   app.dataset.view = v;
   document.querySelectorAll('.seg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === v)));
   if (v === 'compare') {
@@ -77,7 +77,10 @@ function applyView(v) {
     refreshCompare();
     cmp.focusModified();       // the editable side takes over from the (hidden) main editor
   } else {
-    if (cmp && cmp.getModifiedValue() !== ed.getValue()) ed.setValue(cmp.getModifiedValue());   // safety net; the mirror keeps them in step
+    // Safety net when leaving Compare: keep the main editor in step with edits made there.
+    // Skipped while a large file is loading (setBigMode): the editor already holds the new
+    // document, while the compare panes still hold the previous one.
+    if (syncCompare && cmp && cmp.getModifiedValue() !== ed.getValue()) ed.setValue(cmp.getModifiedValue());
     if (v === 'edit' || v === 'split') ed.focus();
   }
 }

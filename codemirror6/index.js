@@ -694,6 +694,46 @@ class CountingSearchPanel {
 }
 
 /**
+ * WebKit (Safari 26 / the app's WKWebView) scrolls the content to the caret
+ * asynchronously when the editor regains focus. CodeMirror's focusPreventScroll
+ * restores the scroll position synchronously, so a click far away from the old
+ * caret still makes the viewport snap back to that old position afterwards.
+ *
+ * Capture the scroll position before CodeMirror focuses the editor, then put it
+ * back over the next few frames when the browser moved it. A small move is left
+ * alone: that is CodeMirror's own (legitimate) adjustment for the click.
+ */
+const keepScrollOnFocus = EditorView.domEventObservers({
+  mousedown(event, view) {
+    if (view.hasFocus || event.button !== 0) return;
+    const scroller = view.scrollDOM;
+    const before = scroller.scrollTop;
+    let frames = 0;
+    let cancelled = false;
+
+    // A real user scroll during the check wins over the restore.
+    const cleanup = () => {
+      scroller.removeEventListener("wheel", cancel);
+      scroller.removeEventListener("touchmove", cancel);
+    };
+    const cancel = () => { cancelled = true; cleanup(); };
+    scroller.addEventListener("wheel", cancel, { passive: true });
+    scroller.addEventListener("touchmove", cancel, { passive: true });
+
+    const check = () => {
+      if (cancelled) return;
+      if (Math.abs(scroller.scrollTop - before) > scroller.clientHeight / 2) {
+        scroller.scrollTop = before;
+      }
+      // WebKit's scroll-to-caret can land a frame or two after the focus.
+      if (++frames < 4) requestAnimationFrame(check);
+      else cleanup();
+    };
+    requestAnimationFrame(check);
+  },
+});
+
+/**
  * Builds the common CodeMirror extension set.
  *
  * Feature options are customizable independently:
@@ -785,6 +825,10 @@ function buildEditorExtensions(options = {}, compartments = null) {
 
     drawSelection(),
     dropCursor(),
+
+    // Keep the viewport where the user scrolled it when a click focuses the editor
+    // (WebKit scrolls to the old caret asynchronously; see keepScrollOnFocus).
+    keepScrollOnFocus,
 
     EditorState.allowMultipleSelections.of(true),
 

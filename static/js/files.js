@@ -217,7 +217,7 @@ function setDocExt(ext) {
 }
 
 // One place that puts a document into the editor and links it to its file (when known).
-function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded = false, openedCrlf = false) {
+async function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded = false, openedCrlf = false) {
   link = newLink;
   baseline = newLink && !alreadyLoaded && original.length < BIG_LIMIT ? lfText(original) : null;
   baselineMtime = mtime;
@@ -238,8 +238,13 @@ function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded 
     closePanel();
     setStatus(`Linked to ${newLink.kind === 'server' ? fullPath(newLink.path) : newLink.name} — Save overwrites it`);
   }
-  // Already in Compare: refreshView() sees no view change, so repaint against the new baseline here
-  if (app.dataset.view === 'compare') refreshCompare();
+  // Already in Compare: refreshView() sees no view change, so repaint against the new baseline here.
+  // A large document has no baseline yet; read it now so the original side is the new file, not the
+  // previous one.
+  if (app.dataset.view === 'compare') {
+    if (baseline === null) await ensureBaseline();
+    refreshCompare();
+  }
 }
 
 async function openDocument(path) {
@@ -251,10 +256,10 @@ async function openDocument(path) {
     link = newLink;
     setDocExt(extOf(meta.name));
     const loaded = await readDocumentIncrementally(path, meta);   // chunked /api/readrange
-    applyDocument(loaded.text, meta.name, newLink, meta.mtime || null, true, loaded.crlf);
+    await applyDocument(loaded.text, meta.name, newLink, meta.mtime || null, true, loaded.crlf);
   } else {
     const original = (await api('/api/read', { path }, 8000)).content;
-    applyDocument(original, meta.name, newLink, meta.mtime || null);
+    await applyDocument(original, meta.name, newLink, meta.mtime || null);
   }
 }
 

@@ -24,7 +24,9 @@ function setBigMode(on) {
   document.querySelectorAll('.seg button[data-view="split"], .seg button[data-view="preview"]').forEach((b) => { b.disabled = on; });
   if (on) {
     bigTextLength = ed.getValue().length;
-    applyView('edit');
+    // Force the editor-only view without copying the (previous) Compare text back into the
+    // editor: this runs while a new large document is being loaded.
+    applyView('edit', false);
     preview.replaceChildren();
     setStatus('Large-file mode — editing stays live, the Markdown preview is off');
   } else {

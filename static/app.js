@@ -17,7 +17,7 @@ async function openHandedOver(file) {
   catch (err) { setStatus(`Could not open the file from MD Editor: ${err.message}`, true); return; }
   if (!r.path) { setStatus('MD Editor did not hand over a file', true); return; }
   if (dirty && link && !(await askYesNo('Unsaved changes', `You have unsaved changes in ${link.name}.\nOpen ${r.name} anyway?`, 'Open anyway'))) return;
-  applyDocument(r.content, r.name, { kind: 'server', path: r.path, name: r.name }, r.mtime || null);
+  await applyDocument(r.content, r.name, { kind: 'server', path: r.path, name: r.name }, r.mtime || null);
 }
 async function openLastFromLauncher() {
   const file = new URLSearchParams(location.search).get('file');   // set per tab by MD Editor.app
@@ -56,8 +56,9 @@ window.mdEditorCanSuspend = () => !(bigMode && dirty);
 /* ---------- Boot ---------- */
 // A linked large file is never cached (storing multi-MB text in localStorage is too slow in WebKit),
 // so reopening its tab finds an empty draft. Show the file as it is on disk instead — the same chunked
-// read, big mode and clean state as a fresh open. A small file's empty draft is real (unsaved) content
-// and is kept as-is.
+// read, big mode and clean state as a fresh open. This also ignores a draft left by an older build:
+// a large file always opens as the original, never as a stale cached copy. A small file's draft is
+// real (unsaved) content and is kept as-is.
 async function restoreBigOriginal() {
   try {
     const meta = await api('/api/filemeta', { path: link.path }, 8000);
@@ -78,17 +79,17 @@ function bootApp() {
   wanted = store.get(viewKey()) || '';
   refreshView();
   render();
-  restoreLink().then(() => {
+  let restoredLarge = false;
+  restoreLink().then(async () => {
     if (link) setStatus(`Linked to ${link.kind === 'server' ? link.path : link.name} — Save overwrites it`);
+    // Large files are never cached, so load the original before detectServer() can make Compare
+    // available. Otherwise Compare is built from the empty draft and its editable side stays empty.
+    if (link && baseline === null) restoredLarge = await restoreBigOriginal();
     return detectServer();
   }).then(async () => {
     // a restored link has no disk copy yet: read it once so Unsaved is exact
-    if (link && baseline === null) {
-      // empty draft + large file = "never cached": display the original from disk, not an empty editor
-      // (also removes the trap where Save on that empty restored tab would blank the file on disk)
-      if ((store.get(KEYS.doc) || '') === '' && (await restoreBigOriginal())) {
-        // restored: openDocument applied the document (big mode, clean, fresh history)
-      } else if (await ensureBaseline()) {
+    if (link && baseline === null && !restoredLarge) {
+      if (await ensureBaseline()) {
         dirty = lfText(ed.getValue()) !== baseline; showLink();
       }
     }
