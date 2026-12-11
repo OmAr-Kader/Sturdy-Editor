@@ -48,7 +48,7 @@ import {
   setSearchQuery,
   SearchQuery,
 } from "@codemirror/search";
-import { MergeView } from "@codemirror/merge";
+import { MergeView, Change, diff as mergeDiff } from "@codemirror/merge";
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
 import { oneDark, oneDarkTheme } from "@codemirror/theme-one-dark";
 
@@ -1110,6 +1110,131 @@ export function createEditor({
   };
 }
 
+// Base URL of this bundle. The test build is an ES module, but the production
+// bundle is a classic IIFE, where `import.meta` is empty -- fall back to the
+// script element that is currently executing so the worker resolves next to
+// the bundle in both builds.
+const bundleUrl = (() => {
+  try {
+    if (import.meta.url) return import.meta.url;
+  } catch (error) {
+    // `import.meta` is not available in classic scripts.
+  }
+  if (typeof document !== "undefined" && document.currentScript) {
+    return document.currentScript.src;
+  }
+  if (typeof location !== "undefined") return location.href;
+  return "";
+})();
+
+let pendingDiff = null;
+
+function cancelPendingDiff() {
+  const pending = pendingDiff;
+  if (!pending) return;
+  pendingDiff = null;
+  pending.cancel();
+}
+
+/**
+ * Cancel the in-flight `computeDiff()` call, if there is one. Its promise is
+ * rejected with a `DOMException` named `"AbortError"`.
+ */
+export function cancelDiff() {
+  cancelPendingDiff();
+}
+
+/**
+ * Compute a diff between two documents in a Web Worker.
+ *
+ * Only the most recent call is kept. Starting a new call, or calling
+ * `cancelDiff()`, terminates the previous worker and rejects its promise
+ * with a `DOMException` named `"AbortError"`.
+ *
+ * @param {string} original
+ * @param {string} modified
+ * @param {{ scanLimit?: number, timeoutMs?: number }} [options]
+ * @returns {Promise<Change[]>}
+ */
+export function computeDiff(
+  original,
+  modified,
+  { scanLimit = 500, timeoutMs = 60000 } = {},
+) {
+  cancelPendingDiff();
+
+  const a = String(original);
+  const b = String(modified);
+
+  return new Promise((resolve, reject) => {
+    let worker;
+    try {
+      worker = new Worker(new URL("cm-diff-worker.js", bundleUrl));
+    } catch (error) {
+      reject(error);
+      return;
+    }
+
+    let settled = false;
+    let timer = 0;
+
+    const pending = {
+      cancel() {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        worker.terminate();
+        reject(new DOMException("Diff cancelled", "AbortError"));
+      },
+    };
+
+    const finish = (settle, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (pendingDiff === pending) pendingDiff = null;
+      worker.terminate();
+      settle(value);
+    };
+
+    pendingDiff = pending;
+
+    timer = setTimeout(() => {
+      finish(reject, new Error("DIFF_TIMEOUT"));
+    }, timeoutMs);
+
+    worker.onmessage = (event) => {
+      const data = event.data;
+      if (!data || typeof data !== "object") {
+        finish(reject, new Error("Invalid diff worker response"));
+        return;
+      }
+      if (data.error != null) {
+        finish(reject, new Error(String(data.error)));
+        return;
+      }
+      try {
+        const changes = (data.changes || []).map(
+          ([fromA, toA, fromB, toB]) => new Change(fromA, toA, fromB, toB),
+        );
+        finish(resolve, changes);
+      } catch (error) {
+        finish(reject, error);
+      }
+    };
+
+    worker.onerror = (event) => {
+      finish(reject, new Error(event.message || "Diff worker error"));
+    };
+
+    try {
+      worker.postMessage({ a, b, scanLimit });
+    } catch (error) {
+      finish(reject, error);
+    }
+  });
+}
+
 /**
  * Creates a real side-by-side diff view.
  *
@@ -1118,6 +1243,12 @@ export function createEditor({
  *
  * Syntax highlighting and editing features are disabled by default
  * to keep comparison mode focused on the diff.
+ *
+ * Pass `changes` (from `computeDiff(original, modified)`) to reuse a diff
+ * computed in a worker instead of running the initial diff synchronously.
+ * If `diffConfig.override` is also supplied, the precomputed `changes` still
+ * win for the initial build; keeping them consistent with that override is
+ * the caller's responsibility.
  */
 export function createCompareView({
   parent,
@@ -1149,6 +1280,7 @@ export function createCompareView({
   gutter = true,
   collapseUnchanged = { margin: 3, minSize: 4 },
   diffConfig = { scanLimit: 500 },
+  changes,
 
   diffOverlay = true,
   diffColors = {},
@@ -1196,6 +1328,56 @@ export function createCompareView({
   let currentDiffOverlay = Boolean(diffOverlay);
   let currentDiffColors = diffColors;
 
+  const primedOriginal = String(original);
+  const primedModified = String(modified);
+
+  // Optional precomputed diff. Only this path adds the one-shot override and
+  // the 50 ms fallback timeout; without `changes`, diff behavior is unchanged.
+  let compareDiffConfig = {
+    scanLimit: 500,
+    ...(diffConfig || {}),
+  };
+
+  if (changes != null) {
+    const mergedDiffConfig = {
+      scanLimit: 500,
+      timeout: 50,
+      ...(diffConfig || {}),
+    };
+    const userOverride = mergedDiffConfig.override;
+    let primed = true;
+
+    const override = (a, b) => {
+      if (
+        primed &&
+        a.length === primedOriginal.length &&
+        b.length === primedModified.length &&
+        a === primedOriginal &&
+        b === primedModified
+      ) {
+        primed = false;
+        // MergeView's presentable-diff pass mutates the array it receives,
+        // so hand it a copy to keep the caller's precomputed diff intact.
+        return changes.slice();
+      }
+
+      if (a.length + b.length > 200000) {
+        console.warn(
+          `[compare] synchronous diff on ${a.length + b.length} chars`,
+        );
+      }
+
+      if (typeof userOverride === "function") return userOverride(a, b);
+
+      return mergeDiff(a, b, {
+        scanLimit: mergedDiffConfig.scanLimit,
+        timeout: mergedDiffConfig.timeout,
+      });
+    };
+
+    compareDiffConfig = { ...mergedDiffConfig, override };
+  }
+
   // FIX 2: track the full merge configuration so reconfigure() always
   // forwards every option. `diffConfig` is intentionally omitted here,
   // so toggle changes never rebuild the underlying diff.
@@ -1235,7 +1417,7 @@ export function createCompareView({
 
   const view = new MergeView({
     a: {
-      doc: String(original),
+      doc: primedOriginal,
       extensions: buildEditorExtensions(
         {
           ...paneOptions,
@@ -1250,7 +1432,7 @@ export function createCompareView({
     },
 
     b: {
-      doc: String(modified),
+      doc: primedModified,
       extensions: buildEditorExtensions(
         {
           ...paneOptions,
@@ -1272,10 +1454,7 @@ export function createCompareView({
     highlightChanges: currentMergeConfig.highlightChanges,
     gutter: currentMergeConfig.gutter,
     collapseUnchanged: currentMergeConfig.collapseUnchanged,
-    diffConfig: {
-      scanLimit: 500,
-      ...(diffConfig || {}),
-    },
+    diffConfig: compareDiffConfig,
   });
 
   view.dom.classList.add("cm-custom-compare-view");
@@ -1457,6 +1636,13 @@ export function createCompareView({
       return countSearchMatches(view.b);
     },
 
+    /**
+     * Replace the original document.
+     *
+     * Note: replacing a large document triggers a synchronous full diff.
+     * For large reloads, rebuild the view via `computeDiff()` and
+     * `createCompareView({ changes })` instead.
+     */
     setOriginalValue(text) {
       view.a.dispatch({
         changes: {
@@ -1468,6 +1654,13 @@ export function createCompareView({
       });
     },
 
+    /**
+     * Replace the modified document.
+     *
+     * Note: replacing a large document triggers a synchronous full diff.
+     * For large reloads, rebuild the view via `computeDiff()` and
+     * `createCompareView({ changes })` instead.
+     */
     setModifiedValue(text) {
       view.b.dispatch({
         changes: {
