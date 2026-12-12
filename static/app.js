@@ -21,18 +21,20 @@ async function openHandedOver(file) {
 }
 async function openLastFromLauncher() {
   const file = new URLSearchParams(location.search).get('file');   // set per tab by MD Editor.app
-  history.replaceState(null, '', location.pathname + (TAB ? `?tab=${TAB}` : ''));   // a reload must not re-open it
+  const keep = [TAB && `tab=${TAB}`, SESSION && `session=${SESSION}`].filter(Boolean).join('&');
+  history.replaceState(null, '', location.pathname + (keep ? `?${keep}` : ''));   // a reload must not re-open it
   return openHandedOver(file);
 }
 
 // MD Editor.app suspends background tabs (frees their web process); it calls this first so the
-// debounced draft save cannot be lost. Undo history does not survive suspension (CodeMirror keeps it
-// in memory only) — accepted trade of the migration, same keys as before for the draft itself.
+// debounced draft save cannot be lost. The draft and this launch's undo history are cached.
 window.mdEditorFlush = () => {
   clearTimeout(saveTimer);
   store.set(KEYS.doc, bigMode ? '' : ed.getValue());
   store.set(KEYS.name, nameInput.value);
   store.set(KEYS.docOf, linkId());
+  saveHistoryState();
+  saveCursorNow();
   return true;
 };
 
@@ -53,6 +55,36 @@ window.mdEditorLinkPath = () => (link && link.kind === 'server' ? fullPath(link.
 // user changes tabs rather than risking data loss; clean large files may be reloaded from disk.
 window.mdEditorCanSuspend = () => !(bigMode && dirty);
 
+/* ---------- Undo history across tab unloading ----------
+   When MD Editor.app unloads a tab because of the Max loaded tabs limit, mdEditorFlush stores the
+   editor state (document + undo/redo) beside the draft. Boot restores it for the same app launch;
+   the entry is consumed on read, so a manual reload always starts from the current draft. History
+   written by an earlier launch has a different SESSION and is dropped. Explicitly closing a tab
+   removes its keys (clearStoredState), as does opening a different document. */
+function saveHistoryState() {
+  try {
+    const state = ed ? ed.getStateJSON() : null;
+    store.set(KEYS.state, state ? JSON.stringify({ session: SESSION, state }) : '');
+  } catch (err) {
+    console.error('Could not cache the editor history:', err);
+  }
+}
+
+function restoreHistoryState() {
+  try {
+    const raw = store.get(KEYS.state);
+    if (!raw) return false;
+    store.set(KEYS.state, '');              // one-shot: the live editor is authoritative after this
+    const saved = JSON.parse(raw);
+    if (!saved || saved.session !== SESSION || !saved.state) return false;
+    ed.setStateJSON(saved.state);
+    return true;
+  } catch (err) {
+    console.error('Could not restore the editor history:', err);
+    return false;
+  }
+}
+
 /* ---------- Boot ---------- */
 // A linked large file is never cached (storing multi-MB text in localStorage is too slow in WebKit),
 // so reopening its tab finds an empty draft. Show the file as it is on disk instead — the same chunked
@@ -72,6 +104,7 @@ function bootApp() {
   setDocExt(store.get(KEYS.ext) || 'md');
   const saved = store.get(KEYS.doc);
   ed.loadDocument(saved !== null ? saved : $('#sample').textContent.replace(/^\n/, ''), editorFilename());
+  restoreHistoryState();
   setBigMode(ed.getValue().length >= BIG_LIMIT);
   nameInput.value = store.get(KEYS.name) || 'untitled';
   fitName();
@@ -94,9 +127,20 @@ function bootApp() {
       }
     }
     refreshView();       // Compare becomes available once the link and the server are known
+    if (serverRoot && new URLSearchParams(location.search).has('open')) {
+      bootDone();
+      await openLastFromLauncher();
+      // The handed-over file may have been cancelled or replaced by the restored link: make sure
+      // tracking starts even when no document load ran.
+      if (!cursorWatcherReady) await restoreCursorPosition();
+      return;
+    }
+    await restoreCursorPosition();
     bootDone();
-    if (serverRoot && new URLSearchParams(location.search).has('open')) return openLastFromLauncher();
-  }).catch((err) => { bootDone(); console.error('Boot failed:', err); });
+  }).catch((err) => {
+    console.error('Boot failed:', err);
+    restoreCursorPosition().finally(bootDone);
+  });
 }
 
 /* The editor (and everything that touches it) starts only after the CM6 bundle is ready: it is an

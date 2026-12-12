@@ -32,7 +32,7 @@ import { protobuf } from "@codemirror/legacy-modes/mode/protobuf";
 import { cmake } from "@codemirror/legacy-modes/mode/cmake";
 import { EditorState, Compartment, Annotation, Prec } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, highlightActiveLineGutter, highlightSpecialChars, drawSelection, dropCursor, rectangularSelection, crosshairCursor, highlightActiveLine, placeholder } from "@codemirror/view";
-import { defaultKeymap, history, historyKeymap, insertTab, indentLess, undo, redo } from "@codemirror/commands";
+import { defaultKeymap, history, historyField, historyKeymap, insertTab, indentLess, undo, redo, undoDepth, redoDepth } from "@codemirror/commands";
 import {
   search,
   highlightSelectionMatches,
@@ -1118,6 +1118,26 @@ export function createEditor({
       if (newFilename !== undefined) {
         setLanguage(null, newFilename);
       }
+    },
+
+    // Serializes document + selection + undo/redo history. Returns null when there is nothing to
+    // undo or redo. MD Editor.app caches this with the tab's draft so unloading a tab (Max loaded
+    // tabs) can restore its history later.
+    getStateJSON() {
+      if (undoDepth(view.state) === 0 && redoDepth(view.state) === 0) return null;
+      return JSON.stringify(view.state.toJSON({ history: historyField }));
+    },
+
+    // Restores a state produced by getStateJSON(). Extension configuration (theme, language,
+    // compartments) stays local, so the current settings still apply.
+    setStateJSON(json) {
+      view.setState(
+        EditorState.fromJSON(
+          JSON.parse(json),
+          { extensions: buildEditorExtensions(getConfig(), compartments) },
+          { history: historyField },
+        ),
+      );
     },
 
     // Opens a different document: fresh state, fresh undo history, language re-detected from the

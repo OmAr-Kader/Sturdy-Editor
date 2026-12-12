@@ -88,6 +88,7 @@ function documentEdited(info) {
   if (info && typeof info.documentLength === 'number') bigTextLength = info.documentLength;
   scheduleRender();
   scheduleSave();
+  scheduleCursorSave();
   // Unsaved = differs from the file on disk (baseline); without a known disk copy any edit counts
   const d = bigMode ? true : (link && baseline !== null ? lfText(ed.getValue()) !== baseline : true);
   if (d !== dirty) { dirty = d; showLink(); }
@@ -304,6 +305,29 @@ function editorKeybindings() {
     { key: 'Enter', run: continueList },
   ];
 }
+
+/* ---------- Undo/Redo requested by MD Editor.app ----------
+   WebKit's own undo stack stays empty because CodeMirror applies every edit itself. macOS still
+   swallows ⌘Z for the (disabled) Edit > Undo item before the page ever sees it, so the editor's
+   keymap never runs until the page has been clicked. The app therefore routes ⌘Z / ⌘⇧Z (and the
+   Edit menu) here, where the editor's own history is the one that counts. */
+window.mdEditorUndo = () => {
+  const ae = document.activeElement;
+  // The file-name field keeps its own (native) undo history.
+  if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) {
+    try { return document.execCommand('undo'); } catch (e) { return false; }
+  }
+  if (app.dataset.view === 'compare' && cmp) return undoFromCompare();
+  return !!(ed && ed.undo());
+};
+window.mdEditorRedo = () => {
+  const ae = document.activeElement;
+  if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) {
+    try { return document.execCommand('redo'); } catch (e) { return false; }
+  }
+  if (app.dataset.view === 'compare' && cmp) return redoFromCompare();
+  return !!(ed && ed.redo());
+};
 
 fenceSelect.addEventListener('change', () => {
   if (fenceSelect.value) insertFence(fenceSelect.value);

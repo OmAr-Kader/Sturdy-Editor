@@ -4,6 +4,7 @@ import WebKit
 struct ContentView: View {
 
     @Binding var viewModel: BrowserViewModel
+    let settings: SettingsManager
 
     @State private var windowWidth: CGFloat = 900          // matches minWidth, avoids a 0-width first frame
     private let otherToolbarItemsWidth: CGFloat = 200   // was 260: now also covers the spacer + button
@@ -56,6 +57,12 @@ struct ContentView: View {
             }.background(WindowToolbarInstaller(viewModel: $viewModel))
         }
         .frame(minWidth: 900, minHeight: 600)
+        .onAppear {
+            viewModel.maxLoadedTabs = settings.maxLoadedTabs
+        }
+        .onChange(of: settings.maxLoadedTabs) { _, newValue in
+            viewModel.maxLoadedTabs = newValue
+        }
         .task {
             // A file from Finder/Terminal may be about to create the first tab; wait a moment
             // before falling back to a blank one.
@@ -83,6 +90,12 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .reloadRequested)) { _ in
             viewModel.selectedTab?.reload()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .undoRequested)) { _ in
+            if !viewModel.undoInEditor() { NSApp.sendAction(Selector(("undo:")), to: nil, from: nil) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .redoRequested)) { _ in
+            if !viewModel.redoInEditor() { NSApp.sendAction(Selector(("redo:")), to: nil, from: nil) }
         }
         /*.onReceive(NotificationCenter.default.publisher(for: .findRequested)) { _ in
             viewModel.selectedTab?.showFindBar()

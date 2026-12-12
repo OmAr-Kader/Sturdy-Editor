@@ -9,10 +9,10 @@ private let browserLog = Logger(subsystem: "com.mdeditor.app", category: "Browse
 
 /// One editor tab.
 ///
-/// A tab is a lightweight record (id, last known title, last known state). Only the SELECTED tab
-/// owns a live `WebPage`; every other tab has `page == nil` and costs no web-content process at
-/// all. That is what keeps memory flat however many files are open: N tabs used to mean N WebKit
-/// processes, now there is one.
+/// A tab is a lightweight record (id, last known title, last known state). The selected tab and a
+/// few recently used tabs own a live `WebPage`; every other tab has `page == nil` and costs no
+/// web-content process at all. The Max loaded tabs setting bounds how many pages stay alive, which
+/// is what keeps memory flat however many files are open.
 ///
 /// Each tab loads `/?tab=<uuid>`. The editor namespaces its cached draft / name / view / link by
 /// that id, so a tab that is re-created (after being in the background, or after a relaunch) finds
@@ -241,8 +241,12 @@ final class BrowserTab: NSObject, Identifiable {
         }
     }
 
+    /// Identifies this app launch to the editor page. Cached undo/redo history is scoped to this id,
+    /// so a new launch starts with fresh history instead of restoring the previous run's.
+    private static let editorSessionID = UUID().uuidString
+
     private func makeURL() -> URL? {
-        var s = "\(ServerManager.scheme)://\(ServerManager.host)/?tab=\(uuid)"
+        var s = "\(ServerManager.scheme)://\(ServerManager.host)/?tab=\(uuid)&session=\(Self.editorSessionID)"
         if let file = pendingOpenFile {
             pendingOpenFile = nil                    // only the first load opens it
             let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
@@ -336,6 +340,18 @@ final class BrowserTab: NSObject, Identifiable {
     /// Last known title / linked file, for restoring the tab strip after a relaunch.
     var rememberedTitle: String { title }
     var rememberedLinkPath: String? { snapshot.linkPath }
+
+    // MARK: - Undo / Redo
+
+    /// Runs the page's own undo/redo. CodeMirror keeps the history (WebKit's own stack is empty
+    /// because the editor applies every edit itself), so the app routes ⌘Z / ⌘⇧Z here.
+    func performUndo() {
+        Task { _ = try? await page?.callJavaScript("return window.mdEditorUndo ? window.mdEditorUndo() : false") }
+    }
+
+    func performRedo() {
+        Task { _ = try? await page?.callJavaScript("return window.mdEditorRedo ? window.mdEditorRedo() : false") }
+    }
 
 // MARK: - Find in page
 

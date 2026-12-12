@@ -218,6 +218,7 @@ function setDocExt(ext) {
 
 // One place that puts a document into the editor and links it to its file (when known).
 async function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded = false, openedCrlf = false) {
+  pauseCursorTracking();
   link = newLink;
   baseline = newLink && !alreadyLoaded && original.length < BIG_LIMIT ? lfText(original) : null;
   baselineMtime = mtime;
@@ -225,8 +226,10 @@ async function applyDocument(original, fileName, newLink, mtime = null, alreadyL
   crlf = alreadyLoaded ? openedCrlf : /\r\n/.test(original);
   dirty = false;
   // Fresh document: fresh undo history (the wrapper's loadDocument), language re-detected from the name.
-  // For the big path, `original` is the text the chunked reader assembled.
+  // For the big path, `original` is the text the chunked reader assembled. Drop any cached history
+  // from the previous document so a reload cannot bring it back.
   ed.loadDocument(original.replace(/^\uFEFF/, ''), fileName);
+  store.set(KEYS.state, '');
   setBigMode(ed.getValue().length >= BIG_LIMIT);
   nameInput.value = stripExt(fileName);
   fitName();
@@ -245,6 +248,7 @@ async function applyDocument(original, fileName, newLink, mtime = null, alreadyL
     if (baseline === null) await ensureBaseline();
     refreshCompare();
   }
+  await restoreCursorPosition();
 }
 
 async function openDocument(path) {

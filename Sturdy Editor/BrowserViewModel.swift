@@ -30,27 +30,31 @@ final class BrowserViewModel {
         tabs = ids.map { BrowserTab(uuid: $0, title: titles[$0], linkPath: files[$0]) }
         let selected = defaults.string(forKey: Self.selectedKey)
         selectedTabID = tabs.contains(where: { $0.uuid == selected }) ? selected : tabs.first?.uuid
+
         reconcileLivePages()      // property observers do not run inside init
     }
 
-    /// How many recently used tabs keep their live page besides the selected one. Switching
-    /// between them is instant (no process start, no reload). 0 = old behaviour (one live page).
-    /// Each live page is one web-content process, so keep this small: memory is bounded by
-    /// `1 + warmTabLimit` processes, however many tabs are open.
-    private static let warmTabLimit = 1
+    /// Mirror of the Max loaded tabs setting (the selected tab counts). `ContentView` keeps it in
+    /// sync with `SettingsManager`; changing it unloads or reloads pages immediately.
+    var maxLoadedTabs = AppSettings.defaultMaxLoadedTabs {
+        didSet {
+            guard maxLoadedTabs != oldValue else { return }
+            reconcileLivePages()
+        }
+    }
 
     /// Tab ids, most recently selected first.
     @ObservationIgnored private var recentIDs: [String] = []
 
-    /// The selected tab always has a live WebPage. The `warmTabLimit` most recently used tabs
-    /// keep theirs; every other tab is suspended: the editor's draft is already in web storage
-    /// and the tab is rebuilt from it when selected again.
+    /// The selected tab always has a live WebPage. Up to `maxLoadedTabs - 1` other recently used
+    /// tabs keep theirs; every other tab is suspended: the editor's draft and undo history are
+    /// captured and the tab is rebuilt from them when selected again.
     private func reconcileLivePages() {
         if let id = selectedTabID {
             recentIDs.removeAll { $0 == id }
             recentIDs.insert(id, at: 0)
         }
-        let keep = Set(recentIDs.prefix(1 + Self.warmTabLimit))
+        let keep = Set(recentIDs.prefix(max(1, maxLoadedTabs)))
         for tab in tabs {
             if tab.uuid == selectedTabID {
                 tab.activate()
@@ -138,6 +142,27 @@ final class BrowserViewModel {
     }
 
     func selectTab(_ tab: BrowserTab) { selectedTabID = tab.uuid }
+
+    // MARK: - Undo / Redo
+
+    /// Routes Undo/Redo to the selected tab's editor when the page has the keys. Returns false when
+    /// the key window is not the editor (Find bar, Settings), so the caller can use the standard
+    /// responder action instead.
+    @MainActor
+    @discardableResult
+    func undoInEditor() -> Bool {
+        guard editorPageHasKeys(), let tab = selectedTab, tab.page != nil else { return false }
+        tab.performUndo()
+        return true
+    }
+
+    @MainActor
+    @discardableResult
+    func redoInEditor() -> Bool {
+        guard editorPageHasKeys(), let tab = selectedTab, tab.page != nil else { return false }
+        tab.performRedo()
+        return true
+    }
 
     /// 0-based index, used for ⌘1...⌘9.
     func selectTab(at index: Int) {

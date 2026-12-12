@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import SwiftData
 
 /// Shared so file-open events that arrive before any view exists (cold launch from Finder or
 /// `open -a "MD Editor" file.md`) still reach the tab list.
@@ -33,12 +34,14 @@ struct MDEditorApp: App {
 
     private let shortcutMonitor = GlobalShortcutMonitor()
     @State private var viewModel: BrowserViewModel
+    @State private var manager: SettingsManager
 
     init() {
         Self.enableTextServices()
         IconFont.register()
         shortcutMonitor.start()
         self._viewModel = State(initialValue: AppModel.shared.viewModel)
+        self._manager = State(initialValue: SettingsManager())
         UserDefaults.standard.set(
             false,
             forKey: "NSAutomaticQuoteSubstitutionEnabled"
@@ -62,10 +65,27 @@ struct MDEditorApp: App {
     var body: some Scene {
         // A single window: files handed over by Finder/Terminal become tabs, never new windows.
         Window("MD Editor", id: "main") {
-            ContentView(viewModel: $viewModel)
+            ContentView(viewModel: $viewModel, settings: manager)
         }
         .windowResizability(.contentMinSize)
+        .modelContainer(manager.container)
         .commands {
+            CommandGroup(replacing: .undoRedo) {
+                Button("Undo") {
+                    if !AppModel.shared.viewModel.undoInEditor() {
+                        NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+                    }
+                }
+                .keyboardShortcut("z", modifiers: .command)
+
+                Button("Redo") {
+                    if !AppModel.shared.viewModel.redoInEditor() {
+                        NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
+                    }
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button("New Tab") {
                     NotificationCenter.default.post(name: .newTabRequested, object: nil)
@@ -116,6 +136,11 @@ struct MDEditorApp: App {
                 }
             }
         }
+
+        Settings {
+            SettingsView(manager: manager)
+        }
+        .modelContainer(manager.container)
     }
 }
 
@@ -128,4 +153,6 @@ extension Notification.Name {
     static let jumpToTabRequested = Notification.Name("jumpToTabRequested")
     static let reloadRequested = Notification.Name("reloadRequested")
     static let findRequested = Notification.Name("findRequested")
+    static let undoRequested = Notification.Name("undoRequested")
+    static let redoRequested = Notification.Name("redoRequested")
 }

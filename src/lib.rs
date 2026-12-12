@@ -22,7 +22,7 @@ use axum::extract::{Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -34,6 +34,8 @@ pub struct AppState {
     pub extra_roots: Vec<PathBuf>,
     /// Last file handed over by MD Editor.app (Finder: Open With / drop on the icon). Persisted.
     pub last_open: Mutex<Option<PathBuf>>,
+    /// Last caret/selection per linked file (absolute path). Persisted, so a tab resumes where it was.
+    pub cursors: Mutex<HashMap<String, api::CursorPos>>,
     /// Secret the app presents when it reports the result of a native file dialog. Never sent to
     /// the web page. Empty = dialogs disabled.
     pub native_token: String,
@@ -59,6 +61,8 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/api/allow", post(api::allow))
         .route("/api/open", post(api::open_file))
         .route("/api/last", post(api::last_open))
+        .route("/api/getcursor", post(api::get_cursor))
+        .route("/api/setcursor", post(api::set_cursor))
         .route("/api/fileicon", post(api::file_icon))
         .route("/api/read", post(api::read))
         .route("/api/filemeta", post(api::file_meta))
@@ -84,6 +88,7 @@ pub(crate) fn make_state(root: PathBuf, extra_roots: Vec<PathBuf>, native_token:
         approved: Mutex::new(api::load_allowed()),
         extra_roots,
         last_open: Mutex::new(api::load_last()),
+        cursors: Mutex::new(api::load_cursors()),
         native_token,
     })
 }

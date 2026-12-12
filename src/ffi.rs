@@ -332,6 +332,30 @@ mod tests {
     }
 
     #[test]
+    fn cursor_cache_roundtrip() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("cursor.md");
+        std::fs::write(&f, "# hi\n").unwrap();
+        // no cached position yet
+        let body = serde_json::json!({ "path": f }).to_string();
+        let (s, _, b) = call("POST", "/api/getcursor", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(!b.contains("\"pos\""), "{b}");
+        // store one, then read it back
+        let body = serde_json::json!({ "path": f, "pos": 7, "anchor": 3 }).to_string();
+        let (s, _, b) = call("POST", "/api/setcursor", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let body = serde_json::json!({ "path": f }).to_string();
+        let (s, _, b) = call("POST", "/api/getcursor", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"pos\":7") && b.contains("\"anchor\":3"), "{b}");
+        // files the editor cannot open are not cached either
+        let body = serde_json::json!({ "path": "/etc/hosts", "pos": 1 }).to_string();
+        assert_eq!(call("POST", "/api/setcursor", &JSON, &body).0, 400);
+    }
+
+    #[test]
     fn range_requests_and_bad_input() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();

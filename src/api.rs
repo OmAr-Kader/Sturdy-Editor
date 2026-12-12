@@ -9,8 +9,9 @@ use axum::response::{IntoResponse, Response};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use pulldown_cmark::{html, Options, Parser};
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -503,6 +504,77 @@ pub async fn last_open(State(st): St, req: Request) -> Res {
         "content": String::from_utf8_lossy(&bytes),
         "mtime": mtime_tag(&meta),
     }))
+}
+
+/* ---------- last cursor position per file ----------
+   The editor restores this when a tab is created or resumed (the app rebuilds suspended tabs from
+   their cached draft). Only linked files are cached: an untitled document has no identity that can
+   survive a relaunch, so the page never asks for it. The cache is a small JSON map on the helper's
+   side, keyed by the absolute path, so it is shared by every tab and survives app restarts. */
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorPos {
+    pub pos: usize,
+    #[serde(default)]
+    pub anchor: Option<usize>,
+}
+
+fn cursors_file() -> PathBuf {
+    paths::home_dir().join(".md-editor-cursors.json")
+}
+
+pub fn load_cursors() -> HashMap<String, CursorPos> {
+    std::fs::read_to_string(cursors_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_cursors(map: &HashMap<String, CursorPos>) {
+    let _ = std::fs::write(cursors_file(), serde_json::to_string(map).unwrap_or_default());
+}
+
+#[derive(Deserialize, Default)]
+struct CursorReq {
+    path: Option<String>,
+    pos: Option<usize>,
+    anchor: Option<usize>,
+}
+
+/// Key of the cache entry: the absolute path, exactly like the link identity in the page, so two
+/// tabs showing the same file restore the same cursor.
+fn cursor_key(st: &AppState, path: Option<String>) -> Result<String, ApiError> {
+    let p = path.filter(|s| !s.trim().is_empty() && !s.contains('\0')).ok_or_else(|| ApiError::new(400, "Invalid path"))?;
+    let abs = paths::resolve(&st.root, &p);
+    if !has_allowed_ext(&abs) {
+        return Err(ApiError::new(400, "That file type is not supported"));
+    }
+    Ok(abs.to_string_lossy().into_owned())
+}
+
+/// Returns `{ pos, anchor }`, or `{}` when the file has no cached position yet.
+pub async fn get_cursor(State(st): St, req: Request) -> Res {
+    let CursorReq { path, .. } = body(req).await?;
+    let key = cursor_key(&st, path)?;
+    let found = st.cursors.lock().unwrap().get(&key).copied();
+    match found {
+        Some(c) => ok(json!({ "pos": c.pos, "anchor": c.anchor })),
+        None => ok(json!({})),
+    }
+}
+
+/// Stores the caret offset and selection anchor for one linked file. Writes the small cache file only
+/// when the position really changed, so typing does not rewrite it on every debounce tick.
+pub async fn set_cursor(State(st): St, req: Request) -> Res {
+    let CursorReq { path, pos, anchor } = body(req).await?;
+    let key = cursor_key(&st, path)?;
+    let pos = pos.ok_or_else(|| ApiError::new(400, "Missing cursor position"))?;
+    let entry = CursorPos { pos, anchor };
+    let mut map = st.cursors.lock().unwrap();
+    if map.get(&key) != Some(&entry) {
+        map.insert(key, entry);
+        save_cursors(&map);
+    }
+    ok(json!({ "ok": true }))
 }
 
 /// The user clicked "Allow" in the page for one file outside the root folder.
