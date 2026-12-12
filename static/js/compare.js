@@ -1,3 +1,5 @@
+// static/js/compare.js
+
 /* View modes, Compare via @codemirror/merge, scroll sync.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html).
 

@@ -1,3 +1,5 @@
+// codemirror6/index.js
+
 import { StreamLanguage, LanguageSupport, syntaxHighlighting, HighlightStyle, foldGutter, foldKeymap, indentOnInput, bracketMatching, defaultHighlightStyle } from "@codemirror/language";
 import { Tag, tags as t } from "@lezer/highlight";
 import { javascript } from "@codemirror/lang-javascript";

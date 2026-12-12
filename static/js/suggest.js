@@ -1,3 +1,5 @@
+// static/js/suggest.js
+
 /* Tab and the native inline writing suggestions (macOS predictive text).
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html).
 

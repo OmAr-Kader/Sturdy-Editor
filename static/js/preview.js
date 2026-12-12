@@ -1,3 +1,5 @@
+// static/js/preview.js
+
 /* Markdown rendering: code blocks (coloured by the Rust helper via /api/hl/blocks), media, block-diffed preview.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
 'use strict';

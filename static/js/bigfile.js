@@ -1,3 +1,4 @@
+// static/js/bigfile.js
 /* Large-file mode: progressive disk reads for WebKit.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html).
 

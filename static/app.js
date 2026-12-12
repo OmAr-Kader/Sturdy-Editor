@@ -1,3 +1,5 @@
+// static/app.js
+
 /* Hand-over from MD Editor.app and boot.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
 'use strict';

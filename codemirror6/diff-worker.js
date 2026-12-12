@@ -1,3 +1,4 @@
+// codemirror6/diff-worker.js
 import { diff } from "@codemirror/merge";
 
 self.onmessage = (event) => {

@@ -1,3 +1,5 @@
+// static/js/editor.js
+
 /* The CodeMirror 6 editor: creation, stats, autosave, editing helpers, keyboard, line numbers.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
 'use strict';

@@ -1,3 +1,5 @@
+// static/js/link.js
+
 /* Linking to a file, the Rust helper API, status panel.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
 'use strict';

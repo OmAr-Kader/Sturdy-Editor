@@ -1,3 +1,5 @@
+// static/js/theme.js
+
 /* Theme switching: system → light → dark, remembered as mdEditor.theme.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html).
 

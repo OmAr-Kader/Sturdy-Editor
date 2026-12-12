@@ -1,3 +1,5 @@
+// static/js/cursor.js
+
 /* Last cursor position per linked file.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html).
 

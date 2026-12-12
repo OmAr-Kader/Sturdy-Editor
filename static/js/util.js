@@ -1,3 +1,5 @@
+// static/js/util.js
+
 /* Shared elements, storage and file types.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
 'use strict';
