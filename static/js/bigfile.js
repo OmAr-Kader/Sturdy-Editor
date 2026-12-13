@@ -10,7 +10,7 @@
 'use strict';
 
 const BIG_LIMIT = 512 * 1024;
-const BIG_CHUNK = 128 * 1024;
+const BIG_CHUNK = 1024 * 1024;
 const MAX_NATIVE_FILE_SIZE = 10 * 1024 * 1024;   // /api/read refuses files above this (MAX_FILE in src/resolve.rs): read larger ones in chunks
 let bigMode = false;
 let bigTextLength = 0;   // kept in step by documentEdited() without an O(n) toString() per keystroke
@@ -24,11 +24,12 @@ function setBigMode(on) {
   // No preview for a large document (the rendered DOM would be huge); the editor spans the pane.
   document.querySelectorAll('.seg button[data-view="split"], .seg button[data-view="preview"]').forEach((b) => { b.disabled = on; });
   if (on) {
-    bigTextLength = ed.getValue().length;
+    bigTextLength = ed.view.state.doc.length;
     // Force the editor-only view without copying the (previous) Compare text back into the
     // editor: this runs while a new large document is being loaded.
     applyView('edit', false);
     preview.replaceChildren();
+    previewBlocks = [];   // those nodes no longer exist; a later block diff must start over
     setStatus('Large-file mode — editing stays live, the Markdown preview is off');
   } else {
     refreshView();
@@ -40,12 +41,14 @@ function setBigMode(on) {
    again; the assembled text is loaded into the editor by the caller (applyDocument). */
 async function readDocumentIncrementally(path, meta) {
   let offset = 0, sawCrlf = false, pendingCr = '';
+  let readonly = false, reason = '';
   const parts = [];
   setStatus(`Opening ${meta.name} — 0%`);
   try {
     while (offset < meta.bytes) {
       const r = await api('/api/readrange', { path, offset, length: BIG_CHUNK }, 15000);
       if (r.offset !== offset || r.next <= offset) throw new Error('The helper returned an invalid file chunk');
+      if (r.readonly) { readonly = true; reason ||= r.reason || ''; }
       let chunk = r.content || '';
       if (offset === 0) chunk = chunk.replace(/^\uFEFF/, '');
       chunk = pendingCr + chunk;
@@ -58,7 +61,7 @@ async function readDocumentIncrementally(path, meta) {
       if (r.done) break;
       await new Promise((resolve) => requestAnimationFrame(resolve));
     }
-    return { text: parts.join(''), crlf: sawCrlf };
+    return { text: parts.join(''), crlf: sawCrlf, readonly, reason };
   } catch (err) {
     setStatus(`Opening ${meta.name} failed: ${err.message}`, true);
     throw err;

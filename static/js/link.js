@@ -22,7 +22,7 @@ function download(filename, text, type) {
 }
 
 /* ---------- Linking to a real file on disk ----------
-   The page never touches the disk itself. MD Editor.app hands over a path, and every read / write /
+   The page never touches the disk itself. Sturdy Editor.app hands over a path, and every read / write /
    diff goes through the Rust helper (/api/*). Without the helper, Save downloads a copy. */
 const chipEl = $('#link');
 
@@ -71,7 +71,7 @@ function showLink() {
     chipEl.className = 'link off';
     chipEl.textContent = 'Not linked';
     chipEl.title = serverRoot
-      ? 'Open a file from MD Editor.app to overwrite it. Save as… picks a path.'
+      ? 'Open a file from Sturdy Editor.app to overwrite it. Save as… picks a path.'
       : 'The Rust helper is not reachable, so Save downloads a copy.';
   }
 }
@@ -138,7 +138,10 @@ async function detectServer() {
   updateStats();   // switch from the boot-time local count to the helper once it is known
   // a restored server link must still point at a readable file (server restart / moved file)
   if (link && link.kind === 'server' && serverRoot) {
-    try { await api('/api/read', { path: link.path }, 8000); }
+    try {
+      const meta = await api('/api/filemeta', { path: link.path }, 8000);
+      if (meta.readonly) setDocReadonly(true, meta.reason);
+    }
     catch (e) {
       if (e.data && e.data.outside) { const lp = link.path; showLink(); askAllow(lp, async () => {}); return; }
       if (e.status) { link = null; dirty = false; setStatus(`Previous link was dropped: ${e.message}`, true); }
@@ -158,10 +161,10 @@ function diagReport() {
   ];
   let verdict;
   if (link) verdict = `All good: Save overwrites ${link.name}.`;
-  else if (serverRoot) verdict = 'Ready. Open a file from MD Editor.app to link it.';
-  else if (location.protocol === 'file:') verdict = 'This page was opened straight from disk, so the Rust helper cannot be reached. Open it from MD Editor.app.';
+  else if (serverRoot) verdict = 'Ready. Open a file from Sturdy Editor.app to link it.';
+  else if (location.protocol === 'file:') verdict = 'This page was opened straight from disk, so the Rust helper cannot be reached. Open it from Sturdy Editor.app.';
   else if (diag.err) verdict = `The page could not use the Rust helper: ${diag.err}`;
-  else verdict = 'The Rust helper did not answer. Restart MD Editor.app.';
+  else verdict = 'The Rust helper did not answer. Restart Sturdy Editor.app.';
   return { rows, verdict };
 }
 

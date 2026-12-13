@@ -356,6 +356,161 @@ mod tests {
     }
 
     #[test]
+    fn render_blocks_are_stable_and_stale_renders_are_skipped() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let md = "# Title\n\n```rust\nfn main() {}\n```\n\nA paragraph.\n";
+        let body = serde_json::json!({ "text": md, "client": "tab-render", "seq": 10 }).to_string();
+        let (s, _, b) = call("POST", "/api/render", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let first: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let html = first["html"].as_str().unwrap();
+        // the code block keeps the classes style.css and the copy button rely on
+        assert!(html.contains("class=\"codeblock\""), "{html}");
+        assert!(html.contains("class=\"codehead\"") && html.contains("class=\"copy\""), "{html}");
+        assert!(html.contains("language-"), "{html}");
+        assert!(!html.contains("<script"), "{html}");
+        let blocks = first["blocks"].as_array().unwrap();
+        assert!(blocks.len() >= 3, "{b}");
+        let hashes: Vec<&str> = blocks.iter().map(|x| x["h"].as_str().unwrap()).collect();
+
+        // the same document hashes the same for a different tab and seq
+        let body = serde_json::json!({ "text": md, "client": "tab-render-other", "seq": 1 }).to_string();
+        let (s, _, b) = call("POST", "/api/render", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let second: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let again: Vec<&str> = second["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["h"].as_str().unwrap())
+            .collect();
+        assert_eq!(hashes, again);
+
+        // an older seq for the same tab is skipped, a newer one is rendered
+        let body = serde_json::json!({ "text": "# older", "client": "tab-render", "seq": 9 }).to_string();
+        let (s, _, b) = call("POST", "/api/render", &JSON, &body);
+        assert_eq!((s, b.contains("\"stale\":true")), (200, true), "{b}");
+        let body = serde_json::json!({ "text": "# newer", "client": "tab-render", "seq": 11 }).to_string();
+        let (s, _, b) = call("POST", "/api/render", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(!b.contains("\"stale\":true"), "{b}");
+        assert!(b.contains("newer"), "{b}");
+    }
+
+    #[test]
+    fn flagged_files_open_read_only_and_refuse_saves() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("utf16.md", vec![0xFF, 0xFE, b'h', 0, b'i', 0]),
+            ("nul.md", b"ab\0cd".to_vec()),
+            ("bad.md", vec![0x80, 0x81, 0x82]),
+        ];
+        for (name, bytes) in cases {
+            let f = dir().join(name);
+            std::fs::write(&f, &bytes).unwrap();
+            let body = serde_json::json!({ "path": f }).to_string();
+            let (s, _, b) = call("POST", "/api/filemeta", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            assert!(b.contains("\"readonly\":true") && b.contains("\"reason\":\""), "{b}");
+            let (s, _, b) = call("POST", "/api/read", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            assert!(b.contains("\"readonly\":true"), "{b}");
+            // a save would replace non-text bytes with text: refused, file untouched
+            let body = serde_json::json!({ "path": f, "content": "hello\n" }).to_string();
+            let (s, _, b) = call("POST", "/api/save", &JSON, &body);
+            assert_eq!(s, 409, "{b}");
+            assert_eq!(std::fs::read(&f).unwrap(), bytes, "{name} changed on disk");
+            // Save As to a new path is still allowed
+            let fresh = dir().join(format!("fresh-{name}"));
+            let body = serde_json::json!({ "path": fresh, "content": "hello\n" }).to_string();
+            let (s, _, b) = call("POST", "/api/saveas", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "hello\n");
+        }
+        // a UTF-8 file with a UTF-8 BOM (not UTF-16) stays editable
+        let bom = dir().join("bom.md");
+        std::fs::write(&bom, b"\xEF\xBB\xBF# hi\n").unwrap();
+        let body = serde_json::json!({ "path": bom }).to_string();
+        let (s, _, b) = call("POST", "/api/filemeta", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"readonly\":false"), "{b}");
+    }
+
+    #[test]
+    fn read_then_save_keeps_lf_and_crlf_bytes_identical() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        for (name, bytes) in [
+            ("lf.md", b"one\ntwo\n".to_vec()),
+            ("crlf.md", b"one\r\ntwo\r\n".to_vec()),
+        ] {
+            let f = dir().join(name);
+            std::fs::write(&f, &bytes).unwrap();
+            let body = serde_json::json!({ "path": f }).to_string();
+            let (s, _, b) = call("POST", "/api/read", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+            let content = v["content"].as_str().unwrap();
+            let body = serde_json::json!({ "path": f, "content": content }).to_string();
+            let (s, _, _) = call("POST", "/api/save", &JSON, &body);
+            assert_eq!(s, 200);
+            assert_eq!(std::fs::read(&f).unwrap(), bytes, "{name} bytes changed");
+        }
+    }
+
+    #[test]
+    fn concurrent_saves_serialize_and_backups_are_created_and_pruned() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("race.md");
+        std::fs::write(&f, "# old\n").unwrap();
+        let a = serde_json::json!({ "path": f, "content": "# a\n" }).to_string();
+        let b = serde_json::json!({ "path": f, "content": "# b\n" }).to_string();
+        let fa = f.clone();
+        std::thread::scope(|scope| {
+            let ha = scope.spawn(|| call("POST", "/api/save", &JSON, &a));
+            let hb = scope.spawn(|| call("POST", "/api/save", &JSON, &b));
+            let sa = ha.join().unwrap();
+            let sb = hb.join().unwrap();
+            assert_eq!((sa.0, sb.0), (200, 200), "{sa:?} {sb:?}");
+            let _ = fa;
+        });
+        let final_text = std::fs::read_to_string(&f).unwrap();
+        assert!(final_text == "# a\n" || final_text == "# b\n", "{final_text:?}");
+
+        // one more save: the previous bytes are copied aside first
+        let body = serde_json::json!({ "path": f, "content": "# final\n" }).to_string();
+        let (s, _, out) = call("POST", "/api/save", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let backups = dir().join(".sturdy-editor-backups");
+        let mut found_previous = false;
+        for e in std::fs::read_dir(&backups).unwrap() {
+            let p = e.unwrap().path();
+            if std::fs::read_to_string(&p).unwrap_or_default() == final_text {
+                found_previous = true;
+            }
+        }
+        assert!(found_previous, "no backup holds the previous bytes");
+
+        // the newest ~50 backups are kept
+        for n in 0..55 {
+            let p = dir().join(format!("prune-{n}.md"));
+            std::fs::write(&p, b"before\n").unwrap();
+            let body = serde_json::json!({ "path": p, "content": "after\n" }).to_string();
+            let (s, _, body_out) = call("POST", "/api/save", &JSON, &body);
+            assert_eq!(s, 200, "{body_out}");
+        }
+        let count = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().extension().and_then(|x| x.to_str()) == Some("bak"))
+            .count();
+        assert!(count <= 50, "{count} backups kept");
+        assert!(count >= 1);
+    }
+
+    #[test]
     fn range_requests_and_bad_input() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();

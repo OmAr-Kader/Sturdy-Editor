@@ -7,7 +7,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
-use pulldown_cmark::{html, Options, Parser};
+use pulldown_cmark::{html, CodeBlockKind, Event, Options, Parser, Tag};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 pub type St = State<Arc<AppState>>;
 const MAX_BODY: usize = 20 * 1024 * 1024;
@@ -37,6 +37,61 @@ fn mtime_tag(meta: &std::fs::Metadata) -> String {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| format!("{}.{:09}", d.as_secs(), d.subsec_nanos()))
         .unwrap_or_default()
+}
+
+/// Longest line in bytes (newline-delimited). Used to switch off wrapping and language parsing for
+/// minified/single-line files before they are loaded into CodeMirror.
+fn max_line_len(bytes: &[u8]) -> usize {
+    bytes.split(|b| *b == b'\n').map(|line| line.len()).max().unwrap_or(0)
+}
+
+/// `Some(reason)` when these bytes are not text the editor may write back: UTF-16 (a BOM), a NUL
+/// byte, or malformed UTF-8. Saving re-checks the file on disk with the same test.
+fn text_problem(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return Some("This file is UTF-16; it opens read-only");
+    }
+    if bytes.contains(&0) {
+        return Some("This file contains a NUL byte; it looks binary and opens read-only");
+    }
+    if std::str::from_utf8(bytes).is_err() {
+        return Some("This file is not valid UTF-8; it opens read-only");
+    }
+    None
+}
+
+/// Previous contents of overwritten files: `~/.sturdy-editor-backups/<name>-<hash8>.bak`, newest ~50.
+fn backups_dir() -> PathBuf {
+    paths::home_dir().join(".sturdy-editor-backups")
+}
+
+fn write_backup(abs: &std::path::Path, bytes: &[u8]) {
+    let dir = backups_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let name = abs.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tag = fnv1a_hex(&abs.to_string_lossy());
+    let path = dir.join(format!("{name}-{}.bak", &tag[..8]));
+    if std::fs::write(&path, bytes).is_err() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let mut older: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("bak") {
+                return None;
+            }
+            Some((e.metadata().ok()?.modified().ok()?, p))
+        })
+        .collect();
+    if older.len() <= 50 {
+        return;
+    }
+    older.sort_by_key(|(t, _)| *t);
+    for (_, p) in older.iter().take(older.len() - 50) {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 /* ---------- errors & responses ---------- */
@@ -80,7 +135,7 @@ fn io_err(e: std::io::Error) -> ApiError {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
         return ApiError::new(
             403,
-            "The operating system blocked access. On macOS: System Settings > Privacy & Security > Files and Folders (or Full Disk Access), then allow MD Editor",
+            "The operating system blocked access. On macOS: System Settings > Privacy & Security > Files and Folders (or Full Disk Access), then allow Sturdy Editor",
         );
     }
     let status = if e.kind() == std::io::ErrorKind::NotFound { 404 } else { 500 };
@@ -98,7 +153,7 @@ async fn body<T: DeserializeOwned>(req: Request) -> Result<T, ApiError> {
 }
 
 /* ---------- request guard (blocks other pages / forged origins) ---------- */
-/// The only Host the app's page ever uses (`mdeditor://app/`). MD Editor.app sets it on every
+/// The only Host the app's page ever uses (`mdeditor://app/`). Sturdy Editor.app sets it on every
 /// request it hands to the helper; there is no network listener any more.
 pub const HOST: &str = "app";
 
@@ -171,7 +226,7 @@ pub async fn guard_mw(req: Request, next: Next) -> Response {
 
 /* ---------- remembered permissions for files outside the root ---------- */
 fn allowed_file() -> PathBuf {
-    paths::home_dir().join(".md-editor-allowed.json")
+    paths::home_dir().join(".sturdy-editor-allowed.json")
 }
 
 /// Files the user allowed in an earlier session (external drives etc.).
@@ -236,6 +291,165 @@ struct StatsReq {
 #[derive(Deserialize, Default)]
 struct RenderReq {
     text: Option<String>,
+    client: Option<String>,
+    seq: Option<u64>,
+}
+
+/// 64-bit FNV-1a, hex. The preview compares these hashes to replace only the blocks that changed.
+fn fnv1a_hex(s: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// The label the preview's code header shows, matching the old JavaScript ALIASES/LABELS tables.
+fn display_lang(raw: &str) -> String {
+    let t = raw.trim().to_ascii_lowercase();
+    let name = match t.as_str() {
+        "rs" => "rust",
+        "py" | "pyw" => "python",
+        "golang" => "go",
+        "kt" | "kts" => "kotlin",
+        "sh" | "shell" | "zsh" | "console" => "bash",
+        "js" | "mjs" | "cjs" => "javascript",
+        "ts" => "typescript",
+        "yml" => "yaml",
+        "psql" | "pgsql" | "plpgsql" | "mysql" | "sqlite" | "tsql" => "sql",
+        "html" | "xml" | "svg" => "markup",
+        "patch" => "diff",
+        other => other,
+    };
+    match name {
+        "markup" => "html".to_string(),
+        "" | "plain" => "text".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// A fenced/indented code block in the exact `.codeblock` / `.codehead` markup the stylesheet and
+/// the copy button expect. The text is coloured by highlight.rs; unknown languages stay plain.
+fn code_block_html(kind: &CodeBlockKind<'_>, text: &str) -> String {
+    let raw = match kind {
+        CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_string(),
+        CodeBlockKind::Indented => String::new(),
+    };
+    let source = text.strip_suffix('\n').unwrap_or(text);
+    let label = display_lang(&raw);
+    let colored = !raw.is_empty() && crate::highlight::resolve_lang(&raw).is_some();
+    let data_lang = if colored { label.as_str() } else { "text" };
+
+    let mut body = String::new();
+    if colored {
+        let mut answers = crate::highlight::blocks(vec![crate::highlight::BlockReq {
+            mode: "code".into(),
+            lang: Some(raw.clone()),
+            text: source.to_string(),
+        }]);
+        if answers.first().map(|a| a.ok).unwrap_or(false) {
+            body = answers.remove(0).lines.join("\n");
+        } else {
+            crate::highlight::esc(source, &mut body);
+        }
+    } else {
+        crate::highlight::esc(source, &mut body);
+    }
+
+    let mut out = String::with_capacity(body.len() + 220);
+    out.push_str("<div class=\"codeblock\" data-lang=\"");
+    out.push_str(&html_escape(data_lang));
+    out.push_str("\"><div class=\"codehead\"><span class=\"lang\"><span class=\"dot\"></span>");
+    out.push_str(&html_escape(&label));
+    out.push_str("</span><button type=\"button\" class=\"copy\" aria-label=\"Copy code\">Copy</button></div>");
+    out.push_str("<pre");
+    if colored {
+        out.push_str(" class=\"language-");
+        out.push_str(&html_escape(data_lang));
+        out.push('"');
+    }
+    out.push_str("><code");
+    if colored {
+        out.push_str(" class=\"language-");
+        out.push_str(&html_escape(data_lang));
+        out.push('"');
+    }
+    out.push('>');
+    out.push_str(&body);
+    out.push_str("</code></pre></div>");
+    out
+}
+
+fn flush_block<'a>(cur: &mut Vec<Event<'a>>, out: &mut Vec<(String, String)>) {
+    if cur.is_empty() {
+        return;
+    }
+    let rendered = if let Some(Event::Start(Tag::CodeBlock(kind))) = cur.first() {
+        let text: String = cur
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text(t) => Some(t.as_ref()),
+                _ => None,
+            })
+            .collect();
+        code_block_html(kind, &text)
+    } else {
+        let mut s = String::new();
+        html::push_html(&mut s, cur.drain(..));
+        s
+    };
+    cur.clear();
+    if rendered.is_empty() {
+        return;
+    }
+    let h = fnv1a_hex(&rendered);
+    out.push((h, rendered));
+}
+
+/// Splits the document into top-level blocks (paragraph, heading, list, code block, ...) and renders
+/// each one separately. Stable hashes let the page replace only the blocks that changed.
+fn render_blocks(text: &str) -> Vec<(String, String)> {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    let parser = Parser::new_ext(text, options).filter(|event| {
+        !matches!(event, pulldown_cmark::Event::Html(_) | pulldown_cmark::Event::InlineHtml(_))
+    });
+
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut cur: Vec<Event<'_>> = Vec::new();
+    let mut depth = 0usize;
+    for event in parser {
+        match &event {
+            Event::Start(_) => {
+                if depth == 0 && !cur.is_empty() {
+                    flush_block(&mut cur, &mut out);
+                }
+                depth += 1;
+                cur.push(event);
+            }
+            Event::End(_) => {
+                cur.push(event);
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    flush_block(&mut cur, &mut out);
+                }
+            }
+            Event::Rule if depth == 0 => {
+                if !cur.is_empty() {
+                    flush_block(&mut cur, &mut out);
+                }
+                cur.push(event);
+                flush_block(&mut cur, &mut out);
+            }
+            _ => cur.push(event),
+        }
+    }
+    flush_block(&mut cur, &mut out);
+    out
 }
 
 /// Counts exactly like the JavaScript status line did, but without allocating line/word arrays in
@@ -257,25 +471,31 @@ pub async fn stats(req: Request) -> Res {
 
 /// Markdown rendering lives in Rust so Preview has no multi-megabyte JavaScript parser dependency.
 /// Raw HTML is disabled; this makes the returned fragment safe to insert directly in the app page.
-pub async fn render_markdown(req: Request) -> Res {
-    let RenderReq { text } = body(req).await?;
+/// Each answer carries per-block hashes so the page can patch only what changed. A stale `seq` for
+/// the same `client` (a tab) is skipped, so an older render can never overwrite a newer one.
+pub async fn render_markdown(State(st): St, req: Request) -> Res {
+    let RenderReq { text, client, seq } = body(req).await?;
+    if let (Some(seq), Some(client)) = (seq, client.filter(|c| !c.is_empty())) {
+        let mut seqs = st.render_seq.lock().unwrap();
+        if seqs.len() >= 64 && !seqs.contains_key(&client) {
+            seqs.clear();   // bounded memory: a page that keeps creating ids cannot grow this forever
+        }
+        let last = seqs.get(&client).copied().unwrap_or(0);
+        if seq <= last {
+            return ok(json!({ "stale": true }));
+        }
+        seqs.insert(client, seq);
+    }
     let text = text.unwrap_or_default();
-    let rendered = tokio::task::spawn_blocking(move || {
-        let mut options = Options::empty();
-        options.insert(Options::ENABLE_TABLES);
-        options.insert(Options::ENABLE_FOOTNOTES);
-        options.insert(Options::ENABLE_STRIKETHROUGH);
-        options.insert(Options::ENABLE_TASKLISTS);
-        let parser = Parser::new_ext(&text, options).filter(|event| {
-            !matches!(event, pulldown_cmark::Event::Html(_) | pulldown_cmark::Event::InlineHtml(_))
-        });
-        let mut out = String::new();
-        html::push_html(&mut out, parser);
-        out
-    })
-    .await
-    .map_err(|_| ApiError::new(500, "Preview rendering failed"))?;
-    ok(json!({ "html": rendered }))
+    let blocks = tokio::task::spawn_blocking(move || render_blocks(&text))
+        .await
+        .map_err(|_| ApiError::new(500, "Preview rendering failed"))?;
+    let html: String = blocks.iter().map(|(_, block)| block.as_str()).collect();
+    let blocks: Vec<Value> = blocks
+        .into_iter()
+        .map(|(h, html)| json!({ "h": h, "html": html }))
+        .collect();
+    ok(json!({ "html": html, "blocks": blocks }))
 }
 
 #[derive(Deserialize, Default)]
@@ -345,7 +565,7 @@ fn ok_json_resolved(st: &AppState, r: String, mtime: String, t0: Instant) -> Res
     }))
 }
 
-/// The OS file dialogs belong to MD Editor.app (an XPC service cannot show windows). The app shows
+/// The OS file dialogs belong to Sturdy Editor.app (an XPC service cannot show windows). The app shows
 /// the panel and then calls this route with the chosen path and its private `X-MD-Native` token,
 /// which the web page never sees: the app strips that header from every request the page makes,
 /// so the page cannot approve a path without the user choosing it in a real dialog.
@@ -447,7 +667,7 @@ pub async fn file_icon(State(_st): St, req: Request) -> Res {
 }
 
 fn last_file() -> PathBuf {
-    paths::home_dir().join(".md-editor-last.json")
+    paths::home_dir().join(".sturdy-editor-last.json")
 }
 
 pub fn load_last() -> Option<PathBuf> {
@@ -457,7 +677,7 @@ pub fn load_last() -> Option<PathBuf> {
         .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
 }
 
-/// Called by MD Editor.app with the exact path Finder gave it. The path is stored (and saved to
+/// Called by Sturdy Editor.app with the exact path Finder gave it. The path is stored (and saved to
 /// disk) BEFORE this answers, so the launcher can open the browser link right after.
 pub async fn open_file(State(st): St, req: Request) -> Res {
     let PathReq { path } = body(req).await?;
@@ -487,7 +707,7 @@ pub async fn last_open(State(st): St, req: Request) -> Res {
         Some(p) => {
             let abs = paths::resolve(&st.root, &p);
             if !has_allowed_ext(&abs) || !st.approved.lock().unwrap().contains(&abs) {
-                return Err(ApiError::new(403, "That file was not handed over by MD Editor"));
+                return Err(ApiError::new(403, "That file was not handed over by Sturdy Editor"));
             }
             abs
         }
@@ -503,6 +723,10 @@ pub async fn last_open(State(st): St, req: Request) -> Res {
         "name": file_name(&abs),
         "content": String::from_utf8_lossy(&bytes),
         "mtime": mtime_tag(&meta),
+        "bytes": meta.len(),
+        "max_line": max_line_len(&bytes),
+        "readonly": text_problem(&bytes).is_some(),
+        "reason": text_problem(&bytes).unwrap_or(""),
     }))
 }
 
@@ -519,7 +743,7 @@ pub struct CursorPos {
 }
 
 fn cursors_file() -> PathBuf {
-    paths::home_dir().join(".md-editor-cursors.json")
+    paths::home_dir().join(".sturdy-editor-cursors.json")
 }
 
 pub fn load_cursors() -> HashMap<String, CursorPos> {
@@ -607,6 +831,9 @@ pub async fn read(State(st): St, req: Request) -> Res {
         "name": file_name(&abs),
         "content": String::from_utf8_lossy(&bytes),
         "mtime": meta.map(|m| mtime_tag(&m)).unwrap_or_default(),
+        "max_line": max_line_len(&bytes),
+        "readonly": text_problem(&bytes).is_some(),
+        "reason": text_problem(&bytes).unwrap_or(""),
     }))
 }
 
@@ -619,11 +846,15 @@ pub async fn file_meta(State(st): St, req: Request) -> Res {
     if !meta.is_file() || meta.len() > MAX_FILE {
         return Err(ApiError::new(404, "File not found or too large"));
     }
+    let bytes = tokio::fs::read(&abs).await.map_err(io_err)?;
     ok(json!({
         "path": rel(&st.root, &abs),
         "name": file_name(&abs),
         "bytes": meta.len(),
         "mtime": mtime_tag(&meta),
+        "max_line": max_line_len(&bytes),
+        "readonly": text_problem(&bytes).is_some(),
+        "reason": text_problem(&bytes).unwrap_or(""),
     }))
 }
 
@@ -653,11 +884,15 @@ pub async fn read_range(State(st): St, req: Request) -> Res {
     }
     let content = String::from_utf8_lossy(&buf[..take]);
     let next = offset + take as u64;
+    let problem = text_problem(&buf[..take]);
     ok(json!({
         "content": content,
         "offset": offset,
         "next": next,
         "done": next >= meta.len(),
+        "max_line": max_line_len(&buf[..take]),
+        "readonly": problem.is_some(),
+        "reason": problem.unwrap_or(""),
     }))
 }
 
@@ -723,11 +958,45 @@ async fn save_impl(st: Arc<AppState>, req: Request, save_as: bool) -> Res {
     if meta.map(|m| m.is_dir()).unwrap_or(false) {
         return Err(ApiError::new(400, "That path is a folder"));
     }
+    // Two Saves for the same file must never interleave. The map drops entries that nobody holds.
+    let path_lock = {
+        let mut locks = st.save_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if locks.len() > 64 {
+            locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        locks
+            .entry(abs.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _save_guard = path_lock.lock().await;
     if let Some(parent) = abs.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(io_err)?;
     }
+    match tokio::fs::read(&abs).await {
+        Ok(previous) => {
+            // Only ever replace a text file with text: a Save must not turn an image or a binary
+            // into a half-written text file. Re-checked inside the lock, right before the write.
+            if let Some(reason) = text_problem(&previous) {
+                return Err(ApiError::new(409, format!("Not saved: {reason}. Save as… writes a new file instead.")));
+            }
+            let backup_path = abs.clone();
+            let _ = tokio::task::spawn_blocking(move || write_backup(&backup_path, &previous)).await;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err(e)),
+    }
     // Written in place (not via rename) so symlinks, permissions and cloud-synced files keep working.
-    tokio::fs::write(&abs, content.as_bytes()).await.map_err(io_err)?;
+    let mut out = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&abs)
+        .await
+        .map_err(io_err)?;
+    out.write_all(content.as_bytes()).await.map_err(io_err)?;
+    out.sync_all().await.map_err(io_err)?;
+    drop(out);
     // read it back: only report success when the file on disk really holds the text
     let back = tokio::fs::read(&abs).await.map_err(io_err)?;
     if back != content.as_bytes() {

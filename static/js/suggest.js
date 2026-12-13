@@ -17,6 +17,7 @@ let tabProbe = false, tabProbeTimer = 0;
 // A suggestion is only plausible with one caret at the end of a non-empty text line, outside a fence
 // (checked against the CodeMirror state; called by the editor's Tab binding and the wrapper's nativeTab).
 function likelySuggestion(view) {
+  if (codeLang) return false;   // no Markdown fences in a code file
   const sel = view.state.selection;
   if (sel.ranges.length > 1 || !sel.main.empty) return false;
   const pos = sel.main.head;
@@ -25,7 +26,7 @@ function likelySuggestion(view) {
   const line = doc.lineAt(pos);
   if (line.to !== pos) return false;                                  // text follows the caret on this line
   if (line.text.slice(0, pos - line.from).trim() === '') return false; // empty / whitespace-only line
-  return !insideFence(doc, pos);
+  return !insideFence(view.state, pos);
 }
 
 function armTabProbe() {

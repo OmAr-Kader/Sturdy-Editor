@@ -32,40 +32,40 @@ preview.addEventListener('click', (e) => {
 });
 
 /* ---------- Stats & autosave ---------- */
-let statsSeq = 0, statsCtl = null;
+let statsSeq = 0, statsCtl = null, statsTimer = 0;
 function paintStats(words, chars, lines) {
   statsEl.textContent = `${words.toLocaleString()} words · ${chars.toLocaleString()} chars · ${lines.toLocaleString()} lines`;
 }
-function localStats(text) {
-  return {
-    words: text.trim() ? text.trim().split(/\s+/).length : 0,
-    chars: text.length,
-    lines: text ? text.split('\n').length : 0,
-  };
+function localWords() {
+  const text = ed.view.state.doc.toString();
+  return text.trim() ? text.trim().split(/\s+/).length : 0;
+}
+function scheduleStats() {
+  clearTimeout(statsTimer);
+  statsTimer = setTimeout(updateStats, 1000);
 }
 async function updateStats() {
+  if (!ed) return;
+  const doc = ed.view.state.doc;
+  const chars = doc.length;
+  const lines = doc.lines;
   if (bigMode) {
-    statsEl.textContent = `${bigTextLength.toLocaleString()} chars · ${ed.view.state.doc.lines.toLocaleString()} lines · large-file mode`;
+    statsEl.textContent = `${chars.toLocaleString()} chars · ${lines.toLocaleString()} lines · large-file mode`;
     return;
   }
-  const text = ed.getValue();
   if (!serverRoot) {
-    const s = localStats(text);
-    paintStats(s.words, s.chars, s.lines);
+    paintStats(localWords(), chars, lines);
     return;
   }
   const seq = ++statsSeq;
   if (statsCtl) statsCtl.abort();
   const ctl = statsCtl = new AbortController();
   try {
-    const r = await api('/api/stats', { text }, 5000, ctl);
-    if (seq === statsSeq) paintStats(r.words, r.chars, r.lines);
+    const r = await api('/api/stats', { text: doc.toString() }, 5000, ctl);
+    if (seq === statsSeq) paintStats(r.words, chars, lines);
   } catch (err) {
     // A transient helper failure must never blank the status line; count locally for this tick.
-    if (seq === statsSeq) {
-      const s = localStats(text);
-      paintStats(s.words, s.chars, s.lines);
-    }
+    if (seq === statsSeq) paintStats(localWords(), chars, lines);
   } finally {
     if (statsCtl === ctl) statsCtl = null;
   }
@@ -81,19 +81,31 @@ function scheduleSave() {
     const ok = docOk && store.set(KEYS.name, nameInput.value) && store.set(KEYS.docOf, linkId());
     cacheMsg = ok ? 'cached ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'cache unavailable';
     renderStatus();
-  }, 400);
+  }, 1500);
+}
+
+let dirtyCheckTimer = 0;
+function scheduleDirtyCheck() {
+  clearTimeout(dirtyCheckTimer);
+  dirtyCheckTimer = setTimeout(() => {
+    // Unsaved = differs from the file on disk (baseline); without a known disk copy any edit counts.
+    const d = bigMode ? true : (link && baseline !== null ? lfText(ed.getValue()) !== baseline : true);
+    if (d !== dirty) { dirty = d; showLink(); }
+  }, 1000);
 }
 
 // One pipeline for every document change, wherever it was typed (the editor or the editable side of
 // Compare — the mirror in compare.js replays compare edits through the main editor's onChange).
 function documentEdited(info) {
   if (info && typeof info.documentLength === 'number') bigTextLength = info.documentLength;
+  // Typing must not wait on a full-document comparison: mark Unsaved now and do the exact
+  // "back to clean" check once the user pauses.
+  if (!dirty) { dirty = true; showLink(); }
   scheduleRender();
   scheduleSave();
+  scheduleStats();
   scheduleCursorSave();
-  // Unsaved = differs from the file on disk (baseline); without a known disk copy any edit counts
-  const d = bigMode ? true : (link && baseline !== null ? lfText(ed.getValue()) !== baseline : true);
-  if (d !== dirty) { dirty = d; showLink(); }
+  scheduleDirtyCheck();
 }
 
 const fitName = () => { nameInput.style.width = Math.max(6, nameInput.value.length + 1) + 'ch'; };
@@ -256,10 +268,10 @@ function indentSelection(view, outdent) {
   if (changes.length) view.dispatch({ changes, scrollIntoView: true });
 }
 
-function insideFence(doc, pos) {
-  const before = doc.sliceString(0, pos);
-  const fences = before.match(/^ {0,3}(`{3,}|~{3,})/gm);
-  return !!fences && fences.length % 2 === 1;
+function insideFence(stateOrView, pos) {
+  if (codeLang) return false;   // code files have no Markdown fences to find
+  if (!window.CM6 || typeof CM6.isInFencedCode !== 'function') return false;
+  return CM6.isInFencedCode(stateOrView, pos);
 }
 
 // Enter continues a Markdown list; returns false (default newline) everywhere else.
@@ -269,7 +281,7 @@ function continueList(view) {
   if (sel.ranges.length > 1 || !sel.main.empty) return false;
   const doc = view.state.doc;
   const pos = sel.main.head;
-  if (insideFence(doc, pos)) return false;
+  if (insideFence(view.state, pos)) return false;
   const line = doc.lineAt(pos);
   if (pos !== line.to) return false; // only when the caret is at the end of the line
 
@@ -308,7 +320,7 @@ function editorKeybindings() {
   ];
 }
 
-/* ---------- Undo/Redo requested by MD Editor.app ----------
+/* ---------- Undo/Redo requested by Sturdy Editor.app ----------
    WebKit's own undo stack stays empty because CodeMirror applies every edit itself. macOS still
    swallows ⌘Z for the (disabled) Edit > Undo item before the page ever sees it, so the editor's
    keymap never runs until the page has been clicked. The app therefore routes ⌘Z / ⌘⇧Z (and the

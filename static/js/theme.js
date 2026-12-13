@@ -1,12 +1,12 @@
 // static/js/theme.js
 
-/* Theme switching: system → light → dark, remembered as mdEditor.theme.
+/* Theme switching: system → light → dark, remembered as sturdyEditor.theme.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html).
 
    The inline script in index.html resolves the theme before first paint; this file only reacts to the
    toolbar button and to the system appearance changing while "system" is active. Every colour in the
    app — including the CodeMirror editor — is a CSS variable, so switching is just the data-theme
-   attribute. __mdSchemeHint is the ?scheme= hint from MD Editor.app, trusted until the web view
+   attribute. __mdSchemeHint is the ?scheme= hint from Sturdy Editor.app, trusted until the web view
    reports its own appearance via prefers-color-scheme. */
 'use strict';
 

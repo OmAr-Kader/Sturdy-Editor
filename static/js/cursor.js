@@ -47,7 +47,7 @@ function saveCursorNow() {
   const c = cursorCapture();
   if (!c) return;
   // Best effort: a failed cache write must never disturb editing. `keepalive` lets the request from
-  // mdEditorFlush/pagehide finish even if MD Editor.app tears this page down right after.
+  // mdEditorFlush/pagehide finish even if Sturdy Editor.app tears this page down right after.
   try {
     fetch('/api/setcursor', {
       method: 'POST',

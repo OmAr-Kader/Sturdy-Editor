@@ -1,6 +1,6 @@
 // codemirror6/index.js
 
-import { StreamLanguage, LanguageSupport, syntaxHighlighting, HighlightStyle, foldGutter, foldKeymap, indentOnInput, bracketMatching, defaultHighlightStyle } from "@codemirror/language";
+import { StreamLanguage, LanguageSupport, syntaxHighlighting, HighlightStyle, foldGutter, foldKeymap, indentOnInput, bracketMatching, defaultHighlightStyle, syntaxTree } from "@codemirror/language";
 import { Tag, tags as t } from "@lezer/highlight";
 import { javascript } from "@codemirror/lang-javascript";
 import { html } from "@codemirror/lang-html";
@@ -467,11 +467,36 @@ function countSearchMatches(viewOrState) {
   try {
     const cursor = query.getCursor(state);
     // eslint-disable-next-line no-unused-vars
-    for (const _ of cursor) count++;
+    for (const _ of cursor) {
+      // A huge document with a common query must not freeze the UI. 1001 is the "1000+" sentinel.
+      if (++count > 1000) return 1001;
+    }
   } catch (e) {
     return 0;
   }
   return count;
+}
+
+/**
+ * True when `pos` (or the main selection head) sits inside a Markdown fenced/indented code block.
+ * Accepts an EditorView, an EditorState, or the wrapper editor object. The answer comes from the
+ * syntax tree, so no text is scanned in the web-content process.
+ */
+function isInFencedCode(viewOrState, pos = null) {
+  const view = viewOrState && viewOrState.view ? viewOrState.view : viewOrState;
+  const state = view && view.state ? view.state : viewOrState;
+  if (!state || !state.doc) return false;
+  const at = pos == null ? state.selection.main.head : pos;
+  try {
+    let node = syntaxTree(state).resolveInner(at, -1);
+    while (node) {
+      if (node.name === "FencedCode" || node.name === "CodeBlock") return true;
+      node = node.parent;
+    }
+  } catch (e) {
+    // A tree that has not been parsed this far cannot answer; treat it as plain text.
+  }
+  return false;
 }
 
 /**
@@ -576,6 +601,7 @@ class CountingSearchPanel {
       class: "cm-search-count",
       style: "margin:0 .6em; font-size:90%; color:inherit; opacity:.8;",
     }, "0 matches");
+    this.countTimer = 0;
 
     const button = (name, onclick, content) =>
       cmElt("button", { class: "cm-button", name, onclick, type: "button" }, content);
@@ -605,7 +631,7 @@ class CountingSearchPanel {
       }, ["×"]),
     ]);
 
-    this.updateCount();
+    this.scheduleCount();
   }
 
   phrase(text) {
@@ -629,7 +655,7 @@ class CountingSearchPanel {
       this.query = query;
       this.view.dispatch({ effects: setSearchQuery.of(query) });
     }
-    this.updateCount();
+    this.scheduleCount();
   }
 
   keydown(e) {
@@ -663,7 +689,7 @@ class CountingSearchPanel {
         queryChanged = true;
       }
     } catch (e) {}
-    if (update.docChanged || queryChanged) this.updateCount();
+    if (update.docChanged || queryChanged) this.scheduleCount();
   }
 
   setQuery(query) {
@@ -690,8 +716,15 @@ class CountingSearchPanel {
         ? "0 matches"
         : count === 1
         ? "1 match"
+        : count > 1000
+        ? "1000+ matches"
         : `${count} matches`;
     this.countField.textContent = text;
+  }
+
+  scheduleCount() {
+    clearTimeout(this.countTimer);
+    this.countTimer = setTimeout(() => this.updateCount(), 150);
   }
 }
 
@@ -752,6 +785,7 @@ function buildEditorExtensions(options = {}, compartments = null) {
     syntaxHighlighting: colorize = true,
     theme = "oneDark",
     lineWrapping = false,
+    lean = false,
 
     folding = true,
     bracketMatching: enableBracketMatching = true,
@@ -784,6 +818,14 @@ function buildEditorExtensions(options = {}, compartments = null) {
     diffColors = {},
   } = options;
 
+  const leanMode = Boolean(lean);
+  const enableFolding = Boolean(folding) && !leanMode;
+  const showActiveLine = Boolean(activeLine) && !leanMode;
+  const showSelectionMatches = Boolean(selectionMatches) && !leanMode;
+  const showRectangularSelection = Boolean(enableRectangularSelection) && !leanMode;
+  const showCrosshairCursor = Boolean(enableCrosshairCursor) && !leanMode;
+  const wrapLines = Boolean(lineWrapping) && !leanMode;
+
   const searchEnabled = searchOption !== false;
   const searchConfig =
     typeof searchOption === "object" && searchOption !== null
@@ -804,7 +846,7 @@ function buildEditorExtensions(options = {}, compartments = null) {
     ...defaultKeymap,
     ...(searchEnabled ? searchKeymap : []),
     ...(enableHistory ? historyKeymap : []),
-    ...(folding ? foldKeymap : []),
+    ...(enableFolding ? foldKeymap : []),
     ...(enableAutocompletion ? completionKeymap : []),
     {
       key: "Tab",
@@ -816,10 +858,10 @@ function buildEditorExtensions(options = {}, compartments = null) {
     return [
     slot(
       "gutter",
-      showLineNumbers ? gutterExt(activeLineGutter) : [],
+      showLineNumbers ? gutterExt(activeLineGutter && !leanMode) : [],
     ),
 
-    folding ? foldGutter() : [],
+    enableFolding ? foldGutter() : [],
 
     highlightSpecialChars(),
 
@@ -839,11 +881,11 @@ function buildEditorExtensions(options = {}, compartments = null) {
     // macOS / browser native spell check + autocorrect.
     // Shared by the single editor and both comparison panes.
     EditorView.contentAttributes.of({
-      spellcheck: "true",
-      autocorrect: "on",
+      spellcheck: leanMode ? "false" : "true",
+      autocorrect: leanMode ? "off" : "on",
       autocapitalize: "off",
       autocomplete: "on",
-      writingsuggestions: "true", // macOS inline predictive text (same attribute the old textarea had)
+      writingsuggestions: leanMode ? "false" : "true", // macOS inline predictive text (same attribute the old textarea had)
     }),
 
     slot(
@@ -853,15 +895,15 @@ function buildEditorExtensions(options = {}, compartments = null) {
         : [],
     ),
 
-    enableBracketMatching ? bracketMatching() : [],
-    enableCloseBrackets ? closeBrackets() : [],
+    enableBracketMatching && !leanMode ? bracketMatching() : [],
+    enableCloseBrackets && !leanMode ? closeBrackets() : [],
     enableAutocompletion ? autocompletion() : [],
 
-    enableRectangularSelection ? rectangularSelection() : [],
-    enableCrosshairCursor ? crosshairCursor() : [],
+    showRectangularSelection ? rectangularSelection() : [],
+    showCrosshairCursor ? crosshairCursor() : [],
 
-    activeLine ? highlightActiveLine() : [],
-    selectionMatches ? highlightSelectionMatches() : [],
+    showActiveLine ? highlightActiveLine() : [],
+    showSelectionMatches ? highlightSelectionMatches() : [],
     searchEnabled ? searchExtensionFactory() : [],
 
     Prec.high(keymap.of(keybindings)),
@@ -878,7 +920,7 @@ function buildEditorExtensions(options = {}, compartments = null) {
 
     slot(
       "wrapping",
-      lineWrapping ? EditorView.lineWrapping : [],
+      wrapLines ? EditorView.lineWrapping : [],
     ),
 
     slot(
@@ -949,6 +991,7 @@ export function createEditor({
   syntaxHighlighting: initialSyntaxHighlighting = true,
   theme = "oneDark",
   lineWrapping: initialLineWrapping = false,
+  lean: initialLean = false,
   placeholder: initialPlaceholder = "",   // MD Editor addition
 
   extensions = [],
@@ -964,6 +1007,7 @@ export function createEditor({
   let currentSyntaxHighlighting = Boolean(initialSyntaxHighlighting);
   let currentTheme = theme;
   let currentLineWrapping = Boolean(initialLineWrapping);
+  let currentLean = Boolean(initialLean);
   let currentPlaceholder = initialPlaceholder;   // MD Editor addition
 
   const compartments = createCompartments();
@@ -976,6 +1020,7 @@ export function createEditor({
     syntaxHighlighting: currentSyntaxHighlighting,
     theme: currentTheme,
     lineWrapping: currentLineWrapping,
+    lean: currentLean,
     placeholder: currentPlaceholder,   // MD Editor addition
     extensions,
   });
@@ -1054,14 +1099,14 @@ export function createEditor({
     view.dispatch({
       effects: compartments.gutter.reconfigure(
         currentLineNumbers
-          ? gutterExt(featureOptions.activeLineGutter ?? true)
+          ? gutterExt(!currentLean && (featureOptions.activeLineGutter ?? true))
           : [],
       ),
     });
   }
 
   function setLineWrapping(enabled) {
-    currentLineWrapping = Boolean(enabled);
+    currentLineWrapping = Boolean(enabled) && !currentLean;
 
     view.dispatch({
       effects: compartments.wrapping.reconfigure(
@@ -1144,8 +1189,15 @@ export function createEditor({
 
     // Opens a different document: fresh state, fresh undo history, language re-detected from the
     // filename, and NO onChange call (use this for tab switches / opening files / boot restore).
-    loadDocument(text, newFilename = "") {
-      currentLanguage = language || detectLanguage(newFilename);
+    // `options` may override lean mode, language, syntax highlighting and wrapping for this document.
+    loadDocument(text, newFilename = "", options = {}) {
+      if (options.lean !== undefined) currentLean = Boolean(options.lean);
+      if (options.syntaxHighlighting !== undefined) currentSyntaxHighlighting = Boolean(options.syntaxHighlighting);
+      if (options.lineWrapping !== undefined) currentLineWrapping = Boolean(options.lineWrapping);
+      const explicitLanguage = Object.prototype.hasOwnProperty.call(options, "language");
+      currentLanguage = explicitLanguage
+        ? (options.language || "text")
+        : (language || detectLanguage(newFilename));
       view.setState(
         EditorState.create({
           doc: String(text),
@@ -1233,23 +1285,29 @@ export function computeDiff(
   const b = String(modified);
 
   return new Promise((resolve, reject) => {
-    let worker;
-    try {
-      worker = new Worker(new URL("cm-diff-worker.js", bundleUrl));
-    } catch (error) {
-      reject(error);
-      return;
-    }
-
+    let worker = null;
+    let blobUrl = "";
+    let blobTried = false;
     let settled = false;
     let timer = 0;
+
+    const cleanupWorker = () => {
+      if (worker) {
+        try { worker.terminate(); } catch (e) { /* already gone */ }
+        worker = null;
+      }
+      if (blobUrl) {
+        URL.revokeObjectURL(blobUrl);
+        blobUrl = "";
+      }
+    };
 
     const pending = {
       cancel() {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        worker.terminate();
+        cleanupWorker();
         reject(new DOMException("Diff cancelled", "AbortError"));
       },
     };
@@ -1258,18 +1316,12 @@ export function computeDiff(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      cleanupWorker();
       if (pendingDiff === pending) pendingDiff = null;
-      worker.terminate();
       settle(value);
     };
 
-    pendingDiff = pending;
-
-    timer = setTimeout(() => {
-      finish(reject, new Error("DIFF_TIMEOUT"));
-    }, timeoutMs);
-
-    worker.onmessage = (event) => {
+    const onMessage = (event) => {
       const data = event.data;
       if (!data || typeof data !== "object") {
         finish(reject, new Error("Invalid diff worker response"));
@@ -1289,14 +1341,58 @@ export function computeDiff(
       }
     };
 
-    worker.onerror = (event) => {
-      finish(reject, new Error(event.message || "Diff worker error"));
+    const attach = (next) => {
+      if (settled) {
+        try { next.terminate(); } catch (e) { /* ignore */ }
+        return;
+      }
+      worker = next;
+      worker.onmessage = onMessage;
+      worker.onerror = () => {
+        if (settled) return;
+        // A Worker URL on the app's custom scheme can be refused by WebKit. Retry once from a
+        // Blob URL built from the same worker source; if that fails too, report the error.
+        if (!blobTried) {
+          blobTried = true;
+          startBlob();
+          return;
+        }
+        finish(reject, new Error("Diff worker error"));
+      };
+      try {
+        worker.postMessage({ a, b, scanLimit });
+      } catch (error) {
+        finish(reject, error);
+      }
     };
 
+    const startBlob = () => {
+      cleanupWorker();
+      const url = new URL("cm-diff-worker.js", bundleUrl);
+      fetch(url)
+        .then((r) => {
+          if (!r.ok) throw new Error(`Diff worker ${r.status}`);
+          return r.text();
+        })
+        .then((source) => {
+          if (settled) return;
+          blobUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+          attach(new Worker(blobUrl));
+        })
+        .catch((error) => finish(reject, error));
+    };
+
+    pendingDiff = pending;
+
+    timer = setTimeout(() => {
+      finish(reject, new Error("DIFF_TIMEOUT"));
+    }, timeoutMs);
+
     try {
-      worker.postMessage({ a, b, scanLimit });
+      attach(new Worker(new URL("cm-diff-worker.js", bundleUrl)));
     } catch (error) {
-      finish(reject, error);
+      blobTried = true;
+      startBlob();
     }
   });
 }
@@ -1794,6 +1890,7 @@ export {
   languageExtension,
   logLanguage,
   countSearchMatches,
+  isInFencedCode,
 };
 
 export const languageNames = () => Object.keys(LANGUAGES);

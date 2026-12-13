@@ -1,6 +1,6 @@
-//! Markdown Editor - in-process server core.
+//! Sturdy Editor - in-process server core.
 //!
-//! MD Editor.app talks to this code through an XPC service (`MDEditorHelper.xpc`). There is no
+//! Sturdy Editor.app talks to this code through an XPC service (`MDEditorHelper.xpc`). There is no
 //! TCP port, no Unix socket and no child process: the axum `Router` is built once and each
 //! request the app forwards is run through it directly (`tower::ServiceExt::oneshot`). The XPC
 //! service links this crate as a static library and calls the C functions in [`ffi`].
@@ -32,10 +32,14 @@ pub struct AppState {
     pub approved: Mutex<HashSet<PathBuf>>,
     /// More folders (e.g. /Volumes for external drives).
     pub extra_roots: Vec<PathBuf>,
-    /// Last file handed over by MD Editor.app (Finder: Open With / drop on the icon). Persisted.
+    /// Last file handed over by Sturdy Editor.app (Finder: Open With / drop on the icon). Persisted.
     pub last_open: Mutex<Option<PathBuf>>,
     /// Last caret/selection per linked file (absolute path). Persisted, so a tab resumes where it was.
     pub cursors: Mutex<HashMap<String, api::CursorPos>>,
+    /// Newest render sequence seen per page. An older render that arrives late is skipped.
+    pub render_seq: Mutex<HashMap<String, u64>>,
+    /// One asynchronous write lock per file path, so two Saves can never interleave.
+    pub save_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     /// Secret the app presents when it reports the result of a native file dialog. Never sent to
     /// the web page. Empty = dialogs disabled.
     pub native_token: String,
@@ -89,6 +93,8 @@ pub(crate) fn make_state(root: PathBuf, extra_roots: Vec<PathBuf>, native_token:
         extra_roots,
         last_open: Mutex::new(api::load_last()),
         cursors: Mutex::new(api::load_cursors()),
+        render_seq: Mutex::new(HashMap::new()),
+        save_locks: Mutex::new(HashMap::new()),
         native_token,
     })
 }

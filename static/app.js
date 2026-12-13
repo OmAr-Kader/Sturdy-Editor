@@ -1,10 +1,10 @@
 // static/app.js
 
-/* Hand-over from MD Editor.app and boot.
+/* Hand-over from Sturdy Editor.app and boot.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
 'use strict';
 
-/* ---------- File handed over by MD Editor.app (opened with ?open) ---------- */
+/* ---------- File handed over by Sturdy Editor.app (opened with ?open) ---------- */
 async function openHandedOver(file) {
   let r;
   try {
@@ -16,19 +16,19 @@ async function openHandedOver(file) {
     }
     r = await api('/api/last', {}, 8000);
   }
-  catch (err) { setStatus(`Could not open the file from MD Editor: ${err.message}`, true); return; }
-  if (!r.path) { setStatus('MD Editor did not hand over a file', true); return; }
+  catch (err) { setStatus(`Could not open the file from Sturdy Editor: ${err.message}`, true); return; }
+  if (!r.path) { setStatus('Sturdy Editor did not hand over a file', true); return; }
   if (dirty && link && !(await askYesNo('Unsaved changes', `You have unsaved changes in ${link.name}.\nOpen ${r.name} anyway?`, 'Open anyway'))) return;
-  await applyDocument(r.content, r.name, { kind: 'server', path: r.path, name: r.name }, r.mtime || null);
+  await applyDocument(r.content, r.name, { kind: 'server', path: r.path, name: r.name }, r.mtime || null, false, false, r, r);
 }
 async function openLastFromLauncher() {
-  const file = new URLSearchParams(location.search).get('file');   // set per tab by MD Editor.app
+  const file = new URLSearchParams(location.search).get('file');   // set per tab by Sturdy Editor.app
   const keep = [TAB && `tab=${TAB}`, SESSION && `session=${SESSION}`].filter(Boolean).join('&');
   history.replaceState(null, '', location.pathname + (keep ? `?${keep}` : ''));   // a reload must not re-open it
   return openHandedOver(file);
 }
 
-// MD Editor.app suspends background tabs (frees their web process); it calls this first so the
+// Sturdy Editor.app suspends background tabs (frees their web process); it calls this first so the
 // debounced draft save cannot be lost. The draft and this launch's undo history are cached.
 window.mdEditorFlush = () => {
   clearTimeout(saveTimer);
@@ -47,7 +47,7 @@ let bootDone;
 const bootReady = new Promise((resolve) => { bootDone = resolve; });
 window.mdEditorOpenFile = async (path) => { await bootReady; await openHandedOver(path); ed.focus(); return true; };
 
-// Read by MD Editor.app to avoid opening the same file in two tabs
+// Read by Sturdy Editor.app to avoid opening the same file in two tabs
 window.mdEditorIsBlank = () => {
   const sample = $('#sample').textContent.replace(/^\n/, '');
   return !link && !dirty && (ed.getValue().trim() === '' || ed.getValue() === sample);
@@ -58,12 +58,13 @@ window.mdEditorLinkPath = () => (link && link.kind === 'server' ? fullPath(link.
 window.mdEditorCanSuspend = () => !(bigMode && dirty);
 
 /* ---------- Undo history across tab unloading ----------
-   When MD Editor.app unloads a tab because of the Max loaded tabs limit, mdEditorFlush stores the
+   When Sturdy Editor.app unloads a tab because of the Max loaded tabs limit, mdEditorFlush stores the
    editor state (document + undo/redo) beside the draft. Boot restores it for the same app launch;
    the entry is consumed on read, so a manual reload always starts from the current draft. History
    written by an earlier launch has a different SESSION and is dropped. Explicitly closing a tab
    removes its keys (clearStoredState), as does opening a different document. */
 function saveHistoryState() {
+  if (bigMode) return;   // getStateJSON() would serialize the whole large document
   try {
     const state = ed ? ed.getStateJSON() : null;
     store.set(KEYS.state, state ? JSON.stringify({ session: SESSION, state }) : '');
@@ -107,13 +108,14 @@ function bootApp() {
   const saved = store.get(KEYS.doc);
   ed.loadDocument(saved !== null ? saved : $('#sample').textContent.replace(/^\n/, ''), editorFilename());
   restoreHistoryState();
-  setBigMode(ed.getValue().length >= BIG_LIMIT);
+  setBigMode(ed.view.state.doc.length >= BIG_LIMIT);
   nameInput.value = store.get(KEYS.name) || 'untitled';
   fitName();
   updateTitle();
   wanted = store.get(viewKey()) || '';
   refreshView();
   render();
+  updateStats();
   let restoredLarge = false;
   restoreLink().then(async () => {
     if (link) setStatus(`Linked to ${link.kind === 'server' ? link.path : link.name} — Save overwrites it`);

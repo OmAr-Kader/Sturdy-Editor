@@ -20,8 +20,15 @@ async function writeLinked(text) {
     if (err.data && err.data.outside) { askAllow(link.path, () => writeLinked(text)); return; }
     throw err;
   }
-  if (bigMode) { baseline = null; baselineMtime = data.mtime || null; }
-  else setBaseline(lfText(text), data.mtime || null);
+  if (bigMode) {
+    // The file on disk now holds exactly this text; keep the (large) baseline in memory so Compare
+    // refreshes without re-reading it. A big-file Save in Compare recomputes through the worker.
+    baseline = lfText(text);
+    baselineMtime = data.mtime || null;
+    if (app.dataset.view === 'compare') refreshCompare();
+  } else {
+    setBaseline(lfText(text), data.mtime || null);
+  }
   markSaved();
 }
 
@@ -53,27 +60,56 @@ async function saveAsServer(text) {
   nameInput.value = stripExt(link.name);
   fitName();
   store.set(KEYS.name, nameInput.value);
-  if (bigMode) { baseline = null; baselineMtime = data.mtime || null; }
-  else setBaseline(lfText(text), data.mtime || null);
+  if (bigMode) {
+    baseline = lfText(text);
+    baselineMtime = data.mtime || null;
+    if (app.dataset.view === 'compare') refreshCompare();
+  } else {
+    setBaseline(lfText(text), data.mtime || null);
+  }
+  setDocReadonly(false);   // the new file holds this text, so it is editable
   markSaved();
 }
 
+// Files the helper flagged (binary, UTF-16, malformed UTF-8) open read-only: typing and Save are
+// off, Save as… still writes a new file. `docReadonly` also survives the busy read-only state an
+// open sets while it works.
+let docReadonly = false;
+function setDocReadonly(on, reason = '') {
+  docReadonly = !!on;
+  if (ed) ed.setReadOnly(docReadonly);
+  const btn = $('#btnSave');
+  if (btn) btn.disabled = docReadonly;
+  if (docReadonly) setStatus(reason || 'This file opens read-only.', true);
+}
+
+let saving = false;
 async function saveMd(saveAs = false) {
-  const text = withEol(ed.getValue());
-  try {
-    if (link && !saveAs) return await writeLinked(text);
-    if (serverRoot) return await saveAsServer(text);
-  } catch (err) {
-    console.error('Save failed:', err);
-    setStatus(`Could not save: ${err.message || err}`, true);
-    return; // never fall back to a silent download after a real error
+  if (saving) return;   // one save at a time; a second request would overwrite the first one's state
+  if (docReadonly && !saveAs) {
+    setStatus('This file opens read-only — Save as… writes a new file instead.', true);
+    return;
   }
-  download(safeName() + '.' + docExt, text, codeLang ? 'text/plain;charset=utf-8' : 'text/markdown;charset=utf-8');
-  setStatus(
-    'Not linked to a file, so a copy was downloaded. Click the "Not linked" chip to see how to enable Save in place.',
-    true
-  );
-  openDiag(false);
+  saving = true;
+  try {
+    const text = withEol(ed.getValue());
+    try {
+      if (link && !saveAs) return await writeLinked(text);
+      if (serverRoot) return await saveAsServer(text);
+    } catch (err) {
+      console.error('Save failed:', err);
+      setStatus(`Could not save: ${err.message || err}`, true);
+      return; // never fall back to a silent download after a real error
+    }
+    download(safeName() + '.' + docExt, text, codeLang ? 'text/plain;charset=utf-8' : 'text/markdown;charset=utf-8');
+    setStatus(
+      'Not linked to a file, so a copy was downloaded. Click the "Not linked" chip to see how to enable Save in place.',
+      true
+    );
+    openDiag(false);
+  } finally {
+    saving = false;
+  }
 }
 
 const EXPORT_CSS = `
@@ -219,7 +255,37 @@ function setDocExt(ext) {
 }
 
 // One place that puts a document into the editor and links it to its file (when known).
-async function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded = false, openedCrlf = false) {
+const LONG_LINE = 16 * 1024;
+
+// Lean mode is decided before the document reaches CodeMirror: byte size and the longest line.
+function longestLine(text) {
+  let max = 0, start = 0;
+  for (let i = 0; i <= text.length; i++) {
+    if (i === text.length || text.charCodeAt(i) === 10) {
+      if (i - start > max) max = i - start;
+      start = i + 1;
+    }
+  }
+  return max;
+}
+
+function loadOptionsFor(meta, text) {
+  const bytes = meta && typeof meta.bytes === 'number' ? meta.bytes : text.length;
+  const maxLine = meta && typeof meta.max_line === 'number' ? meta.max_line : longestLine(text);
+  const longLine = maxLine > LONG_LINE;
+  const options = {
+    lean: bytes >= BIG_LIMIT,
+    syntaxHighlighting: true,   // colour at every size; CM6 only highlights the viewport
+  };
+  // Only override these when the file needs it; otherwise keep the user's current wrapping/language.
+  if (longLine) {
+    options.language = 'text';   // one enormous line: parsing it is the stall, not the size
+    options.lineWrapping = false;
+  }
+  return options;
+}
+
+async function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded = false, openedCrlf = false, meta = null, flags = null) {
   pauseCursorTracking();
   link = newLink;
   baseline = newLink && !alreadyLoaded && original.length < BIG_LIMIT ? lfText(original) : null;
@@ -230,16 +296,18 @@ async function applyDocument(original, fileName, newLink, mtime = null, alreadyL
   // Fresh document: fresh undo history (the wrapper's loadDocument), language re-detected from the name.
   // For the big path, `original` is the text the chunked reader assembled. Drop any cached history
   // from the previous document so a reload cannot bring it back.
-  ed.loadDocument(original.replace(/^\uFEFF/, ''), fileName);
+  ed.loadDocument(original.replace(/^\uFEFF/, ''), fileName, loadOptionsFor(meta, original));
   store.set(KEYS.state, '');
-  setBigMode(ed.getValue().length >= BIG_LIMIT);
+  setBigMode(ed.view.state.doc.length >= BIG_LIMIT);
+  setDocReadonly(!!(flags && flags.readonly), (flags && flags.reason) || '');
   nameInput.value = stripExt(fileName);
   fitName();
   resetScroll();
   render();
+  updateStats();
   scheduleSave();
   showLink();
-  if (newLink) {
+  if (newLink && !docReadonly) {
     closePanel();
     setStatus(`Linked to ${newLink.kind === 'server' ? fullPath(newLink.path) : newLink.name} — Save overwrites it`);
   }
@@ -253,19 +321,41 @@ async function applyDocument(original, fileName, newLink, mtime = null, alreadyL
   await restoreCursorPosition();
 }
 
+let openToken = 0;
+
 async function openDocument(path) {
+  const token = ++openToken;
+  app.dataset.busy = 'false';
   const meta = await api('/api/filemeta', { path }, 8000);
+  if (token !== openToken) return;
   const newLink = { kind: 'server', path: meta.path, name: meta.name };
   if (meta.bytes >= BIG_LIMIT) {
     // Establish the real file mode before any source is shown: .log opens as log, never as the
     // previous tab's Markdown mode while progressive loading is under way.
     link = newLink;
     setDocExt(extOf(meta.name));
-    const loaded = await readDocumentIncrementally(path, meta);   // chunked /api/readrange
-    await applyDocument(loaded.text, meta.name, newLink, meta.mtime || null, true, loaded.crlf);
+    app.dataset.busy = 'true';
+    ed.setReadOnly(true);
+    applyView('edit', false);   // the old document (read-only) stays visible; Compare cannot be typed into meanwhile
+    setStatus(`Preparing ${meta.name}…`);
+    try {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      const loaded = await readDocumentIncrementally(path, meta);   // chunked /api/readrange
+      if (token !== openToken) return;
+      // One frame with the finished text ready, then a single loadDocument swap.
+      setStatus(`Preparing ${meta.name}…`);
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      await applyDocument(loaded.text, meta.name, newLink, meta.mtime || null, true, loaded.crlf, meta, loaded);
+    } finally {
+      if (token === openToken) {
+        app.dataset.busy = 'false';
+        ed.setReadOnly(docReadonly);
+      }
+    }
   } else {
-    const original = (await api('/api/read', { path }, 8000)).content;
-    await applyDocument(original, meta.name, newLink, meta.mtime || null);
+    const rd = await api('/api/read', { path }, 8000);
+    if (token !== openToken) return;
+    await applyDocument(rd.content, meta.name, newLink, meta.mtime || null, false, false, meta, rd);
   }
 }
 
@@ -273,7 +363,7 @@ async function openDocument(path) {
 // The server remembers the answer, so this is asked once per file.
 function askAllow(p, then) {
   panel('Allow access to this file?',
-    [`${fullPath(p)}\nis outside ${serverRoot || 'your home folder'}. Allow Markdown Editor to read it and save changes to it? You will not be asked again for this file.`],
+    [`${fullPath(p)}\nis outside ${serverRoot || 'your home folder'}. Allow Sturdy Editor to read it and save changes to it? You will not be asked again for this file.`],
     [
       ['Allow', async () => {
         try { await api('/api/allow', { path: p }, 8000); closePanel(); await then(); }
@@ -297,7 +387,7 @@ window.addEventListener('beforeunload', (ev) => {
   if (dirty && link) { ev.preventDefault(); ev.returnValue = ''; }
 });
 
-// Files are opened by MD Editor.app (toolbar, ⌘O, drop). If one still reaches the page, WebKit would navigate to it
+// Files are opened by Sturdy Editor.app (toolbar, ⌘O, drop). If one still reaches the page, WebKit would navigate to it
 // (or paste its path into the text), replacing the editor. Swallow it.
 const hasFiles = (ev) => ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files');
 window.addEventListener('dragover', (ev) => { if (hasFiles(ev)) ev.preventDefault(); });

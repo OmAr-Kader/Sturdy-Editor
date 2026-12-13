@@ -4,10 +4,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Markdown Editor</title>
+  <title>Sturdy Editor</title>
   <meta name="color-scheme" content="light dark">
   <!-- First paint: a correct background before style.css arrives, and the theme resolved before anything draws.
-       Rules: stored choice (light/dark) > ?scheme= hint from MD Editor.app > the system appearance. -->
+       Rules: stored choice (light/dark) > ?scheme= hint from Sturdy Editor.app > the system appearance. -->
   <style>
     html { background: #f5f6f8; }
     html[data-theme="dark"] { background: #0f1218; }
@@ -18,7 +18,7 @@
       var hint = new URLSearchParams(location.search).get('scheme');
       if (hint !== 'dark' && hint !== 'light') hint = 'dark';
       var pref = null;
-      try { pref = localStorage.getItem('mdEditor.theme'); } catch (e) {}
+      try { pref = localStorage.getItem('sturdyEditor.theme'); } catch (e) {}
       if (pref !== 'light' && pref !== 'dark') pref = 'system';
       var dark = pref === 'system' ? (hint ? hint === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches) : pref === 'dark';
       var root = document.documentElement;

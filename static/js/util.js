@@ -40,14 +40,14 @@ var cm6Ready = new Promise(function (resolve) {
   }, 25);
 });
 
-// MD Editor.app opens every tab as /?tab=<id>. Draft, name, view and link are then kept per tab, so
+// Sturdy Editor.app opens every tab as /?tab=<id>. Draft, name, view and link are then kept per tab, so
 // two tabs never overwrite each other's cache. Without ?tab (plain browser) the keys are unchanged.
 const TAB = (new URLSearchParams(location.search).get('tab') || '').replace(/[^\w-]/g, '');
-// MD Editor.app passes one id per launch. Cached undo history is tagged with it, so the next launch
+// Sturdy Editor.app passes one id per launch. Cached undo history is tagged with it, so the next launch
 // ignores (and drops) history left by the previous run.
 const SESSION = (new URLSearchParams(location.search).get('session') || '').replace(/[^\w-]/g, '');
 const tk = (k) => (TAB ? `${k}.${TAB}` : k);
-const KEYS = { doc: tk('mdEditor.doc'), name: tk('mdEditor.name'), theme: 'mdEditor.theme', view: tk('mdEditor.view'), link: tk('mdEditor.link'), dirty: tk('mdEditor.dirty'), docOf: tk('mdEditor.docOf'), ext: tk('mdEditor.ext'), lineno: tk('mdEditor.lineno'), state: tk('mdEditor.state') };
+const KEYS = { doc: tk('sturdyEditor.doc'), name: tk('sturdyEditor.name'), theme: 'sturdyEditor.theme', view: tk('sturdyEditor.view'), link: tk('sturdyEditor.link'), dirty: tk('sturdyEditor.dirty'), docOf: tk('sturdyEditor.docOf'), ext: tk('sturdyEditor.ext'), lineno: tk('sturdyEditor.lineno'), state: tk('sturdyEditor.state') };
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); return true; } catch (e) { return false; } },
