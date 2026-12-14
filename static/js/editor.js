@@ -86,10 +86,10 @@ function scheduleSave() {
     // only the tiny keys are cached here. localStorage synchronously copies strings into
     // WebKit's storage process, so a multi-MB document must never go through it.
     let docOk = true;
-    if (serverRoot) {
+    if (serverMode()) {
       store.set(KEYS.doc, '');
       store.set(KEYS.docOf, '');
-    } else {
+    } else if (docReady) {
       docOk = hugeMode ? store.set(KEYS.doc, '') : store.set(KEYS.doc, ed.getValue());
       docOk = docOk && store.set(KEYS.docOf, linkId());
     }
@@ -127,13 +127,16 @@ function scheduleDirtyCheck() {
 // One pipeline for every document change, wherever it was typed (the editor or the editable side of
 // Compare — the mirror in compare.js replays compare edits through the main editor's onChange).
 function documentEdited(info) {
+  // Never feed edits from a placeholder/old document into a session that is still loading the
+  // real one (the load replaces the editor content anyway).
+  if (!docReady) return;
   // Typing must not wait on a full-document comparison: mark Unsaved now and do the exact
   // "back to clean" check once the user pauses.
   if (!dirty) { dirty = true; showLink(); }
   // Durability is immediate: the delta goes out now (composed with anything still waiting),
   // and the helper fsyncs it to the journal before acking. No timer sits between a keystroke
   // and durable storage.
-  if (serverRoot && info && info.update && info.update.changes) {
+  if (serverMode() && info && info.update && info.update.changes) {
     sendDelta(info.update.changes, info.documentLength);
   }
   scheduleRender();
@@ -213,6 +216,15 @@ function createEditorNow() {
   ed.view.contentDOM.addEventListener('beforeinput', (ev) => {
     if (ev.inputType === 'historyUndo') { ev.preventDefault(); ed.undo(); }
     else if (ev.inputType === 'historyRedo') { ev.preventDefault(); ed.redo(); }
+  });
+  // Clicking the Edit pane outside the CodeMirror content (padding/empty area) should still put
+  // the caret in the editor so the user can type right away.
+  const editPane = document.querySelector('.pane-edit');
+  if (editPane) editPane.addEventListener('mousedown', (ev) => {
+    if (app.dataset.view === 'compare' || app.dataset.view === 'preview') return;
+    if (ev.target instanceof Element && ev.target.closest('.cm-editor')) return;
+    ev.preventDefault();
+    ed.focus();
   });
   setLineNumbers(lineNumbersOn(), false);   // restore the per-tab choice at boot
   return true;

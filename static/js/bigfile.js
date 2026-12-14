@@ -27,6 +27,7 @@ async function readSessionText(meta, totalBytes) {
   const name = meta && meta.name ? meta.name : 'document';
   const total = totalBytes || (meta && meta.bytes) || 0;
   const quiet = !meta;   // a background reconcile read must not touch the status line
+  const sess = docSession;
   const parts = [];
   let offset = 0;
   if (total && !quiet) setStatus(`Opening ${name} — 0%`);
@@ -43,12 +44,26 @@ async function readSessionText(meta, totalBytes) {
       await new Promise((resolve) => requestAnimationFrame(resolve));
     }
     const text = parts.join('');
-    if (docSession) docSession.mirrorLen = text.length;
+    if (sess && docSession === sess) sess.mirrorLen = text.length;
     return text;
   } catch (err) {
     if (!quiet) setStatus(`Opening ${name} failed: ${err.message}`, true);
     throw err;
   }
+}
+
+// Chunked reads can hit a transient helper restart or timeout mid-document. Retry the read
+// instead of leaving the editor blank while the link is still valid.
+async function readSessionTextWithRetry(meta, totalBytes, attempts = 3) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try { return await readSessionText(meta, totalBytes); }
+    catch (err) {
+      lastErr = err;
+      if (i < attempts - 1) await sleep(300 * (i + 1));
+    }
+  }
+  throw lastErr;
 }
 
 // The Swift app's Find used to reveal the match in the virtualized textarea. CodeMirror keeps

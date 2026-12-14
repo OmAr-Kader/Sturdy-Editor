@@ -168,10 +168,17 @@ final class BrowserTab: NSObject, Identifiable {
     /// nothing is torn down.
     func suspend(unless isSelected: @escaping () -> Bool) async {
         guard let live = page else { return }
-        if !live.isLoading,
-           (try? await live.callJavaScript(
-               "return window.mdEditorCanSuspend ? window.mdEditorCanSuspend() : true"
-           )) as? Bool == false {
+        // Never tear down a page mid-navigation: the file handover / boot would be lost. Wait a
+        // bounded moment for the load to finish; if it is still loading, keep the page alive and
+        // let a later tab switch retry the suspension.
+        for _ in 0..<50 where live.isLoading {
+            if isSelected() { return }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        if live.isLoading { return }
+        if (try? await live.callJavaScript(
+            "return window.mdEditorCanSuspend ? window.mdEditorCanSuspend() : true"
+        )) as? Bool == false {
             return
         }
         let generation = suspendGeneration
@@ -205,12 +212,27 @@ final class BrowserTab: NSObject, Identifiable {
         if !live.title.isEmpty { s.title = live.title }
         if !live.isLoading {
             _ = try? await live.callJavaScript("if (window.mdEditorFlush) window.mdEditorFlush(); return true")
-            if let path = try? await live.callJavaScript("return window.mdEditorLinkPath ? window.mdEditorLinkPath() : null") as? String {
-                s.linkPath = path
-            } else {
-                s.linkPath = nil
+            do {
+                let result = try await live.callJavaScript(
+                    "return window.mdEditorLinkPath ? window.mdEditorLinkPath() : null"
+                )
+                if let path = result as? String, !path.isEmpty {
+                    s.linkPath = path
+                } else {
+                    s.linkPath = nil
+                }
+            } catch {
+                // A transient JS failure must not erase the remembered link (duplicate detection
+                // and relaunch restore rely on it).
             }
-            s.isBlank = (try? await live.callJavaScript("return window.mdEditorIsBlank ? window.mdEditorIsBlank() : false")) as? Bool == true
+            do {
+                let blank = try await live.callJavaScript(
+                    "return window.mdEditorIsBlank ? window.mdEditorIsBlank() : false"
+                )
+                s.isBlank = (blank as? Bool) == true
+            } catch {
+                // Keep the previous value.
+            }
         }
         return s
     }

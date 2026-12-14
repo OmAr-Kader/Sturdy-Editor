@@ -627,6 +627,7 @@ mod tests {
 
         let v = doc_open("sess-1", Some(&f));
         assert_eq!((v["rev"].as_u64(), v["resumed"].as_bool(), v["readonly"].as_bool()), (Some(0), Some(false), Some(false)), "{v}");
+        assert_eq!((v["len"].as_u64(), v["bytes"].as_u64()), (Some(12), Some(12)), "{v}");
 
         // one keystroke: "!" before the newline
         doc_delta_ok("sess-1", 0, serde_json::json!([{ "from": 11, "to": 11, "insert": "!" }]), 13);
@@ -761,7 +762,7 @@ mod tests {
         std::fs::write(&f, "COMPLETELY DIFFERENT AND LONGER\n").unwrap();
         evict_session("ext-a");
         let v = doc_open("ext-a", Some(&f));
-        assert_eq!(v["resumed"].as_bool(), Some(true), "{v}");
+        assert_eq!((v["resumed"].as_bool(), v["dirty"].as_bool()), (Some(true), Some(true)), "{v}");
         // the cached whole version (the user's text) is what comes back, never mangled
         assert_eq!(doc_text_all("ext-a"), "edited v1\n");
 
@@ -776,6 +777,29 @@ mod tests {
         let v = doc_open("ext-b", Some(&f2));
         assert_eq!(v["resumed"].as_bool(), Some(false), "{v}");
         assert_eq!(doc_text_all("ext-b"), "EXTERNAL CONTENT\n");
+    }
+
+    #[test]
+    fn doc_session_reopen_identical_content_is_clean_after_external_touch() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("identical-reopen.md");
+        std::fs::write(&f, "same\n").unwrap();
+        doc_open("identical-1", Some(&f));
+        // edit then undo back to the file content, then cache the whole version
+        doc_delta_ok("identical-1", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "x" }]), 6);
+        doc_delta_ok("identical-1", 1, serde_json::json!([{ "from": 0, "to": 1, "insert": "" }]), 5);
+        let body = serde_json::json!({ "client": "identical-1" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/snapshot", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        // another app rewrites the same bytes (new mtime)
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(&f, "same\n").unwrap();
+        evict_session("identical-1");
+        let v = doc_open("identical-1", Some(&f));
+        assert_eq!((v["resumed"].as_bool(), v["dirty"].as_bool()), (Some(false), Some(false)), "{v}");
+        let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body);
+        assert_eq!((s, b.contains("\"dirty\":false")), (200, true), "{b}");
     }
 
     #[test]

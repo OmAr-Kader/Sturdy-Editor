@@ -275,6 +275,7 @@ async function restoreLink() {
   // file. Only a no-server draft (kept in localStorage) can mismatch: with the helper, the
   // journal on the helper side is the draft and always belongs to its own path.
   if (link && !serverLikely() && store.get(KEYS.doc) && store.get(KEYS.docOf) !== linkId()) link = null;
+  if (!link) store.set(KEYS.link, '');   // drop an invalid/legacy stored link instead of retrying it forever
   dirty = link ? store.get(KEYS.dirty) === '1' : false;
   persistedLink = link;
   persistReady = true;
@@ -296,8 +297,13 @@ let deltaBaseUnknown = false; // the page doc may differ from the mirror: the ne
 let sessionRetryTimer = 0;
 let sessionBusy = false;      // a session is being swapped (open/rekey): hold new sends
 let reopenPromise = null;     // single-flight reopenDocSession
+let sessionEpoch = 0;         // bumps whenever the live session is adopted/closed (stale replies are ignored)
+let docOpenChain = Promise.resolve();   // serializes /api/doc/open so the helper's session always matches the last request
 
 const serverLikely = () => /^(https?|mdeditor):$/.test(location.protocol);
+// The helper-backed mode: always true for the app's own scheme (even before /api/ping answers),
+// and true on http(s) once the helper has answered. A plain static page stays in no-server mode.
+const serverMode = () => !!serverRoot || location.protocol === 'mdeditor:';
 const DELTA_HEADERS = { 'Content-Type': 'application/json', 'X-MD-Editor': '1' };
 
 function sessionPath() {
@@ -305,12 +311,52 @@ function sessionPath() {
   return link && link.kind === 'server' ? link.path : null;
 }
 
-async function openDocSession(path, opts = {}) {
-  const r = await api('/api/doc/open', { client: clientId(), path: path || undefined, fresh: opts.fresh ? true : undefined }, 15000);
+// One /api/doc/open request at a time. The helper keys its live session by client id, so two
+// overlapping opens (boot restore + a handed-over file, a retry + a user open) must not race.
+function requestDocOpen(path, opts = {}) {
+  const body = { client: clientId(), path: path || undefined, fresh: opts.fresh ? true : undefined };
+  const run = docOpenChain.then(() => api('/api/doc/open', body, 60000));
+  docOpenChain = run.catch(() => {});
+  return run;
+}
+
+// Transient helper failures (restart, XPC interruption, slow external drive) must not drop a
+// tab's link or leave its editor blank. Permanent policy errors are returned immediately.
+async function requestDocOpenWithRetry(path, opts = {}, attempts = 4, shouldAbort = null) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try { return await requestDocOpen(path, opts); }
+    catch (err) {
+      lastErr = err;
+      if (shouldAbort && shouldAbort()) throw err;
+      if (err.data && err.data.outside) throw err;
+      if (err.status === 400 || err.status === 413) throw err;
+      if (i < attempts - 1) await sleep(250 * (i + 1));
+    }
+  }
+  throw lastErr;
+}
+
+// Installs the response of /api/doc/open as this tab's live session. `len` is the mirror's
+// UTF-16 length, so a full-replace delta can always address the exact mirror it is replacing.
+function adoptDocSession(r) {
+  sessionEpoch++;
+  clearTimeout(sessionRetryTimer);
   // r.path is the canonical form the helper echoes (relative to the root, or absolute outside it)
-  docSession = { rev: r.rev || 0, path: r.path || null, alive: true, mirrorLen: null };
+  docSession = {
+    rev: r.rev || 0,
+    path: r.path || null,
+    alive: true,
+    mirrorLen: typeof r.len === 'number' ? r.len : null,
+  };
   lastAckedRev = typeof r.rev === 'number' ? r.rev : null;
   deltaBaseUnknown = false;
+  return docSession;
+}
+
+async function openDocSession(path, opts = {}) {
+  const r = await requestDocOpen(path, opts);
+  adoptDocSession(r);
   return r;
 }
 
@@ -332,24 +378,33 @@ async function reopenDocSession() {
   reopenPromise = (async () => {
     const path = sessionPath();
     const wasUnknown = deltaBaseUnknown;
-    const prevAcked = lastAckedRev;   // capture before openDocSession overwrites it
+    const prevAcked = lastAckedRev;   // capture before adoptDocSession overwrites it
+    const epoch = sessionEpoch;
+    let unknownNow = wasUnknown;
     let r;
     try {
-      r = await openDocSession(path);
+      r = await requestDocOpen(path);
     } catch (err) {
+      deltaBaseUnknown = unknownNow;
       markSessionDead();
       scheduleSessionRetry();
       return false;
     }
-    if (wasUnknown || prevAcked === null || r.rev !== prevAcked) {
+    if (sessionEpoch !== epoch) return false;   // another open adopted a session meanwhile
+    unknownNow = wasUnknown || deltaBaseUnknown;
+    adoptDocSession(r);
+    if (unknownNow || prevAcked === null || r.rev !== prevAcked) {
       // The base moved (helper restarted on an older journal, file changed externally, or the
       // page doc was never synced): compare and reconcile — the page doc wins.
       try {
         const mirror = await readSessionText(null, 0);
-        docSession.mirrorLen = mirror.length;
-        deltaPending = null;
-        deltaBaseUnknown = true;
+        if (docSession && docSession.path === (r.path || null)) {
+          docSession.mirrorLen = mirror.length;
+          deltaPending = null;
+          deltaBaseUnknown = true;
+        }
       } catch (err) {
+        deltaBaseUnknown = unknownNow;
         markSessionDead();
         scheduleSessionRetry();
         return false;
@@ -369,17 +424,28 @@ async function reopenDocSession() {
 async function resyncDocSession() {
   if (!serverRoot || !docSession) return;
   sessionBusy = true;
+  const path = sessionPath();
   const wasUnknown = deltaBaseUnknown;
   const prevAcked = lastAckedRev;
+  const epoch = sessionEpoch;
+  let unknownNow = wasUnknown;
   try {
-    const r = await openDocSession(sessionPath());
-    if (wasUnknown || prevAcked === null || r.rev !== prevAcked) {
+    const r = await requestDocOpen(path);
+    if (sessionEpoch !== epoch) return;
+    // Keep a divergence flagged while the request was in flight (e.g. undo history restored
+    // during boot): adopting the session must not silently clear it.
+    unknownNow = wasUnknown || deltaBaseUnknown;
+    adoptDocSession(r);
+    if (unknownNow || prevAcked === null || r.rev !== prevAcked) {
       const mirror = await readSessionText(null, 0);
-      docSession.mirrorLen = mirror.length;
-      deltaPending = null;
-      deltaBaseUnknown = true;
+      if (docSession && docSession.path === (r.path || null)) {
+        docSession.mirrorLen = mirror.length;
+        deltaPending = null;
+        deltaBaseUnknown = true;
+      }
     }
   } catch (err) {
+    deltaBaseUnknown = unknownNow;
     markSessionDead();
     scheduleSessionRetry();
   } finally {
@@ -401,7 +467,7 @@ async function drainDelta() {
 // Brings the mirror in step with the page doc (reopens a dead session, sends every pending
 // edit) so a Save writes exactly what the user sees.
 async function syncSessionForSave() {
-  if (!serverRoot) return;
+  if (!serverMode()) return;
   await drainDelta();
   if (!docSession || !docSession.alive) {
     await reopenDocSession();
@@ -415,7 +481,7 @@ async function syncSessionForSave() {
 }
 
 function sendDelta(changes, postLen) {
-  if (!serverRoot) return;
+  if (!serverMode()) return;
   deltaPending = deltaPending ? { cs: deltaPending.cs.compose(changes), len: postLen } : { cs: changes, len: postLen };
   pumpDelta();
 }
@@ -426,20 +492,28 @@ async function pumpDelta() {
     if (!(await reopenDocSession())) return;
     if (!deltaPending && !deltaBaseUnknown) return;
   }
-  deltaSending = true;
   const sess = docSession;
+  const epoch = sessionEpoch;
+  deltaSending = true;
   let burst = null;
   try {
     let edits, len;
     if (deltaBaseUnknown) {
       // The mirror and the page doc diverged (fresh document, recovered history): one full
-      // replace makes them identical again. This is not the typing path.
+      // replace makes them identical again. This is not the typing path. Never guess the old
+      // mirror length: read it first when the session did not report it.
+      if (typeof sess.mirrorLen !== 'number') {
+        const mirror = await readSessionText(null, 0);
+        if (docSession !== sess || sessionEpoch !== epoch) return;
+        sess.mirrorLen = mirror.length;
+      }
       const text = ed.view.state.doc.toString();
-      edits = [{ from: 0, to: sess.mirrorLen || 0, insert: text }];
+      edits = [{ from: 0, to: sess.mirrorLen, insert: text }];
       len = text.length;
     } else {
       burst = deltaPending;
       deltaPending = null;
+      if (!burst) return;
       edits = [];
       burst.cs.iterChanges((fromA, toA, fromB, toB, inserted) => {
         edits.push({ from: fromA, to: toA, insert: inserted.toString() });
@@ -453,19 +527,23 @@ async function pumpDelta() {
       keepalive: true,
     });
     const r = await res.json().catch(() => null);
+    if (docSession !== sess || sessionEpoch !== epoch) return;
     if (r && typeof r.rev === 'number') {
       sess.rev = r.rev;
       sess.mirrorLen = len;
       deltaBaseUnknown = false;
       lastAckedRev = r.rev;
-      if (deltaPending || deltaBaseUnknown) pumpDelta();
     } else {
       sessionDeltaFailed(burst);
     }
   } catch (err) {
-    sessionDeltaFailed(burst);
+    if (docSession === sess && sessionEpoch === epoch) sessionDeltaFailed(burst);
   } finally {
     deltaSending = false;
+    // Send any burst that was composed while this request was in flight (and heal a session
+    // that changed underneath us). The old code called pumpDelta() before clearing the flag,
+    // which made that call a no-op until the next keystroke.
+    if (docSession && docSession.alive && (deltaPending || deltaBaseUnknown)) pumpDelta();
   }
 }
 
@@ -518,16 +596,20 @@ function fireDocSnapshot() {
 // Ends this tab's session for `path` (or the current one). Called when a different document
 // is opened in the same tab: the previous document's draft journal must not linger.
 function closeDocSession(path) {
-  if (!docSession && !path) return;
+  const hasArg = path !== undefined;
+  const target = hasArg ? path : (docSession ? docSession.path : undefined);
+  if (!docSession && !hasArg) return;
   try {
     fetch('/api/doc/close', {
       method: 'POST',
       headers: DELTA_HEADERS,
-      body: JSON.stringify({ client: clientId(), path: path || sessionPath() || undefined }),
+      body: JSON.stringify({ client: clientId(), path: target || undefined }),
       keepalive: true,
     }).catch(() => {});
   } catch (e) { /* ignore */ }
-  if (!path || docSession === null || (docSession && docSession.path === path)) {
+  const closingCurrent = !docSession || !hasArg || docSession.path === target;
+  if (closingCurrent) {
+    sessionEpoch++;
     docSession = null;
     lastAckedRev = null;
     deltaPending = null;
@@ -546,13 +628,15 @@ async function rekeyDocSession(newPath, savedLf) {
   try {
     // An unlinked draft's journal is spent once its text is in the saved file.
     if (prevPath === null && docSession && newPath) closeDocSession();
-    await openDocSession(newPath);
+    const r = await requestDocOpen(newPath);
+    adoptDocSession(r);
     deltaPending = null;
     if (typeof savedLf === 'string') {
       docSession.mirrorLen = savedLf.length;
       if (ed.view.state.doc.toString() !== savedLf) deltaBaseUnknown = true;
     } else {
       const mirror = await readSessionText(null, 0);
+      docSession.mirrorLen = mirror.length;
       if (ed.view.state.doc.toString() !== mirror) deltaBaseUnknown = true;
     }
     // the previous document's journal must not linger; its draft is this session's now
@@ -601,7 +685,20 @@ const diag = { err: '', shown: false };
 async function detectServer() {
   diag.err = '';
   if (/^(https?|mdeditor):$/.test(location.protocol)) {
-    try { serverRoot = (await api('/api/ping')).root; } catch (e) { serverRoot = null; diag.err = e.message || String(e); }
+    let lastErr = null;
+    for (let i = 0; i < 5; i++) {
+      try {
+        const r = await api('/api/ping', null, 5000);
+        serverRoot = r.root;
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        serverRoot = null;
+        if (i < 4) await sleep(200 * (i + 1));
+      }
+    }
+    if (lastErr) diag.err = lastErr.message || String(lastErr);
   } else {
     // opened straight from disk (no server behind the page)
     serverRoot = null;

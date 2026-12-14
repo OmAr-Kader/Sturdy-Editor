@@ -118,10 +118,12 @@ function applyView(v, syncCompare = true) {
     // Skipped while a large file is loading (the editor already holds the new document, while
     // the compare panes still hold the previous one).
     const sel = cmp ? cmp.view.b.state.selection.main : null;
-    if (syncCompare && cmp && cmp.getModifiedValue() !== ed.getValue()) ed.setValue(cmp.getModifiedValue());
-    if (serverRoot && docSession) {
-      deltaBaseUnknown = true;
-      pumpDelta();
+    if (syncCompare && cmp && cmp.getModifiedValue() !== ed.getValue()) {
+      ed.setValue(cmp.getModifiedValue());
+      if (serverRoot && docSession) {
+        deltaBaseUnknown = true;
+        pumpDelta();
+      }
     }
     if (sel) applyCursorToView(ed.view, sel.head, sel.anchor);
     if (v === 'edit' || v === 'split') ed.focus();
@@ -131,6 +133,7 @@ function applyView(v, syncCompare = true) {
 }
 async function setView(view, persist = true) {
   if (persist) { wanted = view; store.set(viewKey(), view); }
+  if (!docReady) return;   // boot/loading: wanted is remembered and applied once the document is in
   let v = validView(view);
   if (v === 'compare' && !(await ensureBaseline())) v = codeLang ? 'edit' : 'split';
   applyView(v);
@@ -142,6 +145,9 @@ function refreshView() {
     compareBtn.title = compareOk() ? 'Edits on the left, the file on disk on the right'
       : 'Compare needs a linked file (open or drop a file) and the md-editor server';
   }
+  // Never mount/switch views from a not-yet-loaded editor (Compare would mount empty panes and
+  // Preview would render the placeholder). The load paths call refreshView once docReady is true.
+  if (!docReady) return;
   if (validView(wanted) !== app.dataset.view) setView(wanted, false);
 }
 document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));

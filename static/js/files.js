@@ -97,6 +97,7 @@ function setDocReadonly(on, reason = '') {
 let saving = false;
 async function saveMd(saveAs = false) {
   if (saving) return;   // one save at a time; a second request would overwrite the first one's state
+  if (!docReady) { setStatus('The document is still loading', true); return; }
   if (docReadonly && !saveAs) {
     setStatus('This file opens read-only — Save as… writes a new file instead.', true);
     return;
@@ -305,6 +306,7 @@ function loadOptionsFor(meta, text) {
 
 async function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded = false, openedCrlf = false, meta = null, flags = null) {
   pauseCursorTracking();
+  docReady = false;
   link = newLink;
   // The session mirror is already LF-normalized; with the helper, `meta.dirty` says whether the
   // journal resumed unflushed edits (baseline unknown until Compare reads the disk copy).
@@ -314,13 +316,14 @@ async function applyDocument(original, fileName, newLink, mtime = null, alreadyL
   baselineMtime = mtime;
   setDocExt(extOf(fileName));
   crlf = serverRoot ? !!(meta && meta.crlf) : (alreadyLoaded ? openedCrlf : /\r\n/.test(original));
-  dirty = false;
+  dirty = !!(meta && meta.dirty);
   // Fresh document: fresh undo history (the wrapper's loadDocument), language re-detected from the name.
   // For the big path, `original` is the text the chunked reader assembled. Drop any cached history
   // from the previous document so a reload cannot bring it back.
   ed.loadDocument(original.replace(/^\uFEFF/, ''), fileName, loadOptionsFor(meta, original));
   store.set(KEYS.state, '');
   setHugeMode(ed.view.state.doc.length >= BIG_LIMIT);
+  docReady = true;
   setDocReadonly(!!(flags && flags.readonly), (flags && flags.reason) || '');
   nameInput.value = stripExt(fileName);
   fitName();
@@ -351,27 +354,50 @@ let openToken = 0;
 // session is kept until the new one exists, so a failed open never loses the old draft.
 async function openDocument(path) {
   const token = ++openToken;
+  clearTimeout(restoreRetryTimer);   // a pending boot-restore retry must not fight this open
+  restoreToken++;
   app.dataset.busy = 'false';
   sessionBusy = true;
-  const prevPath = docSession ? docSession.path : null;   // canonical form (what doc/open echoed)
+  const prevLink = link;
+  const prevReady = docReady;
+  const prevSession = docSession;
+  const prevPath = prevSession ? prevSession.path : null;   // canonical form (what doc/open echoed)
+  const pendingLink = { kind: 'server', path: fullPath(path), name: baseName(path) };
+  // Commit the link before the first await: if the tab is suspended while the file is still
+  // loading, the next boot restores this file instead of falling back to an old/blank tab.
+  link = pendingLink;
+  docReady = false;
+  store.set(KEYS.state, '');
+  persistLink();
   let meta;
   try {
     // Reopening a path resumes its journal (the draft is never silently discarded); the
     // same-file case is short-circuited in openHandedOver before this can run.
-    meta = await openDocSession(path);
+    meta = await requestDocOpenWithRetry(path, {}, 3, () => token !== openToken);
   } catch (err) {
     sessionBusy = false;
+    if (token !== openToken) return;
+    link = prevLink;
+    docReady = prevReady;
+    persistLink();
+    showLink();
     throw err;
   }
   sessionBusy = false;
   if (token !== openToken) return;
-  deltaPending = null;                          // bursts of the previous document are void
-  if (prevPath && fullPath(prevPath) !== fullPath(path)) closeDocSession(prevPath);
   const newLink = { kind: 'server', path: meta.path, name: meta.name };
+  link = newLink;
+  persistLink();
+  // Close the previous document's session/journal before installing the new one (including an
+  // unlinked draft whose path was null).
+  if (prevSession && (prevPath === null || fullPath(prevPath) !== fullPath(meta.path))) {
+    closeDocSession(prevPath);
+  }
+  adoptDocSession(meta);
+  deltaPending = null;                          // bursts of the previous document are void
   if (meta.bytes >= BIG_LIMIT) {
     // Establish the real file mode before any source is shown: .log opens as log, never as the
     // previous tab's Markdown mode while progressive loading is under way.
-    link = newLink;
     setDocExt(extOf(meta.name));
     app.dataset.busy = 'true';
     ed.setReadOnly(true);
@@ -379,7 +405,7 @@ async function openDocument(path) {
     setStatus(`Preparing ${meta.name}…`);
     try {
       await new Promise((resolve) => requestAnimationFrame(resolve));
-      const text = await readSessionText(meta, meta.bytes);   // chunked /api/doc/text
+      const text = await readSessionTextWithRetry(meta, meta.bytes);   // chunked /api/doc/text
       if (token !== openToken) return;
       // One frame with the finished text ready, then a single loadDocument swap.
       setStatus(`Preparing ${meta.name}…`);
@@ -392,7 +418,7 @@ async function openDocument(path) {
       }
     }
   } else {
-    const text = await readSessionText(meta, meta.bytes);
+    const text = await readSessionTextWithRetry(meta, meta.bytes);
     if (token !== openToken) return;
     await applyDocument(text, meta.name, newLink, meta.mtime || null, true, meta.crlf, meta, meta);
   }

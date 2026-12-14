@@ -83,31 +83,14 @@ pub struct SessionState {
     pub path: Option<PathBuf>,
     pub journal: PathBuf,
     pub rev: u64,
-    /// The rev whose bytes are on disk (last flush, or 0). Kept for the journal's flush markers.
-    pub flushed_rev: u64,
     pub rope: Rope,
-    /// The flushed baseline: what the last flush wrote (the file as it was opened, or the mirror
-    /// at the last flush). Dirty is content-compared against this, exactly like the page's old
-    /// "differs from the baseline" check — undoing back to the original clears it.
+    /// The flushed baseline: the file as opened, or the mirror at the last flush.
+    /// Dirty is always `rope != baseline_rope` (content-compared).
     pub baseline_rope: Rope,
     pub crlf: bool,
     /// mtime/size of the file the flushed base was written from (updated at flush).
     pub base_mtime: String,
     pub base_bytes: u64,
-    /// The file on disk no longer matches `base_mtime`/`base_bytes`: the mirror was recovered
-    /// from the cached whole version, and the next flush follows today's save semantics
-    /// (backup, then overwrite).
-    pub base_stale: bool,
-}
-
-impl SessionState {
-    /// Content-compared, exactly like the page's old "differs from the baseline" check: undoing
-    /// back to the original clears it, no matter how many revisions it took to get there.
-    /// `base_stale` (the file changed externally) is deliberately NOT part of this: if the
-    /// mirror's content equals the file's content, saving would change nothing.
-    pub fn dirty(&self) -> bool {
-        self.rope != self.baseline_rope
-    }
 }
 
 pub struct DocSession {
@@ -290,10 +273,8 @@ fn read_journal(path: &Path, client: &str) -> Option<Journal> {
 pub struct Recovered {
     pub rope: Rope,
     pub rev: u64,
-    pub flushed_rev: u64,
     pub crlf: bool,
-    pub base_stale: bool,
-    /// Unflushed content was recovered from the journal.
+    /// Recovered content differs from the file on disk.
     pub resumed: bool,
 }
 
@@ -302,22 +283,8 @@ pub type FileBase = (String, u64, Rope, bool);
 
 fn fresh(file: &Option<FileBase>) -> Recovered {
     match file {
-        Some((_, _, rope, crlf)) => Recovered {
-            rope: rope.clone(),
-            rev: 0,
-            flushed_rev: 0,
-            crlf: *crlf,
-            base_stale: false,
-            resumed: false,
-        },
-        None => Recovered {
-            rope: Rope::new(),
-            rev: 0,
-            flushed_rev: 0,
-            crlf: false,
-            base_stale: false,
-            resumed: false,
-        },
+        Some((_, _, rope, crlf)) => Recovered { rope: rope.clone(), rev: 0, crlf: *crlf, resumed: false },
+        None => Recovered { rope: Rope::new(), rev: 0, crlf: false, resumed: false },
     }
 }
 
@@ -343,11 +310,9 @@ pub fn recover(client: &str, path: Option<&Path>, file: Option<FileBase>) -> Rec
     let empty_cand = path.is_none().then(|| (Rope::new(), 0u64, 0usize, String::new(), 0u64));
 
     let mut best = file_cand;
-    let mut used_snap = false;
     if let Some(s) = snap_cand {
         if best.as_ref().map(|(_, br, _, _, _)| s.1 >= *br).unwrap_or(true) {
             best = Some(s);
-            used_snap = true;
         }
     }
     if best.is_none() {
@@ -361,7 +326,6 @@ pub fn recover(client: &str, path: Option<&Path>, file: Option<FileBase>) -> Rec
         return fresh(&file);
     };
 
-    let mut applied = 0usize;
     for (idx, e) in &j.entries {
         if *idx <= base_idx || e.rev <= rev {
             continue;
@@ -372,31 +336,25 @@ pub fn recover(client: &str, path: Option<&Path>, file: Option<FileBase>) -> Rec
             return fresh(&file);
         }
         rev = e.rev;
-        applied += 1;
     }
 
-    // The rev the file on disk corresponds to (last flush, or the untouched file at open).
-    let file_rev = j.marker.as_ref().map(|(_, m)| m.rev).unwrap_or(0);
-    // The chosen base was a snapshot holding edits the file never saw (tab suspended while dirty).
-    let snap_ahead = used_snap && rev > file_rev;
-    // Clean = the mirror is exactly the file on disk (or an empty unlinked draft): the journal
-    // holds nothing worth keeping and is cleared.
-    let clean = applied == 0
-        && (if path.is_none() { rope.len_chars() == 0 } else { file_matches && rev == file_rev });
+    // Clean = the recovered content equals the file on disk (or an empty unlinked draft):
+    // nothing beyond the file, so the journal is spent and cleared.
+    let clean = match (&file, path) {
+        (Some((_, _, file_rope, _)), Some(_)) => rope == *file_rope,
+        (_, None) => rope.len_chars() == 0,
+        _ => false,
+    };
     if clean {
-        // Nothing beyond the file: the cache is spent, clear it.
         let _ = std::fs::remove_file(&jp);
         return fresh(&file);
     }
 
-    let base_stale = path.is_some() && !file_matches;
     Recovered {
         crlf: if file_matches { file.as_ref().map(|(_, _, _, c)| *c).unwrap_or(false) } else { j.header.crlf },
         rope,
         rev,
-        flushed_rev: file_rev,
-        base_stale,
-        resumed: applied > 0 || base_stale || snap_ahead,
+        resumed: true,
     }
 }
 

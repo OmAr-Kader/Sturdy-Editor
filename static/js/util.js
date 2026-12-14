@@ -26,6 +26,11 @@ const cmpCopy = $('#cmpCopy');
 /* ---------- The editor handles (created in editor.js / compare.js, used everywhere at call time) ---------- */
 var ed = null;    // the CodeMirror 6 editor handle (wrapper API: getValue, loadDocument, view, ...)
 var cmp = null;   // the compare view handle, created on first use of the Compare view
+// True once the editor holds the tab's real document (not the boot placeholder/empty first paint).
+// Suspension, history caching and blank-tab checks must never act on a half-booted editor.
+var docReady = false;
+var bootComplete = false;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /* The CM6 bundle is an ES module: it loads in parallel with these classic scripts and may finish
    after them (browsers differ on whether deferred classics wait for a pending module graph), so
@@ -48,9 +53,39 @@ const TAB = (new URLSearchParams(location.search).get('tab') || '').replace(/[^\
 const SESSION = (new URLSearchParams(location.search).get('session') || '').replace(/[^\w-]/g, '');
 const tk = (k) => (TAB ? `${k}.${TAB}` : k);
 const KEYS = { doc: tk('sturdyEditor.doc'), name: tk('sturdyEditor.name'), theme: 'sturdyEditor.theme', view: tk('sturdyEditor.view'), link: tk('sturdyEditor.link'), dirty: tk('sturdyEditor.dirty'), docOf: tk('sturdyEditor.docOf'), ext: tk('sturdyEditor.ext'), lineno: tk('sturdyEditor.lineno'), state: tk('sturdyEditor.state'), client: tk('sturdyEditor.client') };
+// Old builds used the `mdEditor.*` prefix. Those drafts are obsolete (the journal is the draft
+// now) and a single old draft can fill the whole localStorage quota, making the current tab's
+// link/view keys silently fail to persist. In the app (helper mode) the old per-tab localStorage
+// document caches are obsolete too. Drop them once at startup.
+try {
+  const appPage = location.protocol === 'mdeditor:';
+  for (const k of Object.keys(localStorage)) {
+    if (k.startsWith('mdEditor.') ||
+        (appPage && (k.startsWith('sturdyEditor.doc.') || k.startsWith('sturdyEditor.docOf.')))) {
+      localStorage.removeItem(k);
+    }
+  }
+} catch (e) { /* storage unavailable */ }
+
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
-  set(k, v) { try { localStorage.setItem(k, v); return true; } catch (e) { return false; } },
+  set(k, v) {
+    try { localStorage.setItem(k, v); return true; }
+    catch (e) {
+      // A critical key (link, dirty, view, name, client, ...) must not be lost because undo
+      // history from suspended tabs filled the quota: drop cached history and retry once.
+      if (!k.includes('sturdyEditor.state')) {
+        try {
+          for (const key of Object.keys(localStorage)) {
+            if (key.includes('sturdyEditor.state.') || key.startsWith('mdEditor.')) localStorage.removeItem(key);
+          }
+          localStorage.setItem(k, v);
+          return true;
+        } catch (e2) { /* still full */ }
+      }
+      return false;
+    }
+  },
 };
 
 // This tab's session id, generated once and kept in localStorage: it identifies the document
@@ -89,3 +124,10 @@ const extOf = (name) => { const m = /\.([A-Za-z0-9]+)$/.exec(name || ''); return
 const isKnownExt = (e) => MD_EXTS.includes(e) || e in CODE_EXTS;
 let docExt = 'md';                    // extension of the document being edited (new documents are .md)
 let codeLang = null;                  // set when docExt is a code type, otherwise null (Markdown mode)
+
+// Identity of the document in this tab, used to reject undo history saved for another file.
+// In server mode it is the full link path; in no-server mode docOf holds the same value.
+function docIdentity() {
+  const id = typeof linkId === 'function' ? linkId() : '';
+  return id || store.get(KEYS.docOf) || '';
+}

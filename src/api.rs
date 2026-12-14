@@ -1312,24 +1312,26 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
             path: abs.clone(),
             journal: docsession::journal_path(&client, abs.as_deref()),
             rev: rec.rev,
-            flushed_rev: rec.flushed_rev,
             rope: rec.rope.clone(),
             // the flushed baseline: the file as it was opened, or the mirror at the last flush
             baseline_rope: file.as_ref().map(|(_, _, rope, _)| rope.clone()).unwrap_or_default(),
             crlf: rec.crlf,
             base_mtime: base_mtime.clone(),
             base_bytes,
-            base_stale: rec.base_stale,
         }),
     });
     st.sessions.lock().unwrap_or_else(|e| e.into_inner()).put(sess);
-    // Content-compared, exactly like /api/doc/dirty and Compare: a typed-then-undone document is
-    // clean no matter how many journal entries it took to get back to the original bytes.
+    // Content-compared, exactly like /api/doc/dirty and Compare: identical content is clean no
+    // matter how many journal entries or external touches it took to get there.
     let baseline_rope = file.as_ref().map(|(_, _, rope, _)| rope.clone()).unwrap_or_default();
-    let dirty = rec.rope != baseline_rope || rec.base_stale;
+    let dirty = rec.rope != baseline_rope;
     ok(json!({
         "rev": rec.rev,
-        "bytes": if abs.is_some() { bytes } else { rec.rope.len_bytes() as u64 },
+        // The mirror's size and UTF-16 length: the page uses them for chunked reads, lean-mode
+        // decisions and delta reconciliation. The disk file may differ while a draft is resumed.
+        "bytes": rec.rope.len_bytes() as u64,
+        "len": rec.rope.len_utf16_cu(),
+        "file_bytes": bytes,
         "crlf": rec.crlf,
         "mtime": mtime,
         "max_line": max_line,
@@ -1523,15 +1525,15 @@ pub async fn doc_stats(State(st): St, req: Request) -> Res {
 }
 
 /// Unsaved = the mirror differs from the flushed baseline (content-compared on the helper, so
-/// undoing back to the original clears it), or the base could not be verified against the file.
+/// undoing back to the original clears it).
 pub async fn doc_dirty(State(st): St, req: Request) -> Res {
     let DocClientReq { client } = body(req).await?;
     let client = client.unwrap_or_default();
     let sess = session_of(&st, &client)?;
     let state = sess.lock.lock().await;
-    let (rope, baseline, stale) = (state.rope.clone(), state.baseline_rope.clone(), state.base_stale);
+    let (rope, baseline) = (state.rope.clone(), state.baseline_rope.clone());
     drop(state);
-    let dirty = tokio::task::spawn_blocking(move || stale || rope != baseline)
+    let dirty = tokio::task::spawn_blocking(move || rope != baseline)
         .await
         .map_err(|_| ApiError::new(500, "Dirty check failed"))?;
     ok(json!({ "dirty": dirty }))
@@ -1674,11 +1676,9 @@ pub async fn doc_flush(State(st): St, req: Request) -> Res {
     .map_err(|_| ApiError::new(500, "Flush failed"))?
     .map_err(io_err)?;
     // the baseline is the rope that was written
-    state.flushed_rev = state.flushed_rev.max(rev);
     state.baseline_rope = rope_at_rev;
     state.base_mtime = mtime.clone();
     state.base_bytes = bytes_written;
-    state.base_stale = false;
     ok(json!({ "ok": true, "path": path_shown, "bytes": bytes_written, "mtime": mtime }))
 }
 
@@ -1714,11 +1714,9 @@ pub async fn doc_saveas(State(st): St, req: Request) -> Res {
     .map_err(io_err)?;
     state.path = Some(abs_for_state);
     state.journal = docsession::journal_path(&client, state.path.as_deref());
-    state.flushed_rev = state.flushed_rev.max(rev);
     state.baseline_rope = rope_at_rev;
     state.base_mtime = mtime.clone();
     state.base_bytes = bytes_written;
-    state.base_stale = false;
     ok(json!({ "ok": true, "path": path_shown, "bytes": bytes_written, "mtime": mtime }))
 }
 

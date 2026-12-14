@@ -77,35 +77,50 @@ function applyCursorToView(view, pos, anchor) {
   view.dispatch({ selection: { anchor: from, head }, scrollIntoView: true });
 }
 
+// Focus the surface the user edits: the main editor (Edit/Split) or the editable side of Compare.
+// Preview has no editable surface, so leave focus alone there.
+function focusActiveEditor() {
+  if (!ed) return;
+  if (app.dataset.view === 'compare') {
+    if (cmp) cmp.focusModified();
+    return;
+  }
+  if (app.dataset.view === 'preview') return;
+  ed.focus();
+}
+
 // Reads the cached position for the current link, puts the caret/selection there and focuses the
-// editor. Called after a tab is (re)built and after a document is loaded into this tab.
+// editor. Called after a tab is (re)built and after a document is loaded into this tab. Even
+// without a cached position (new/unlinked file) the editor is focused so typing works immediately.
 async function restoreCursorPosition() {
+  if (!ed || !docReady) return false;
   const path = cursorTargetPath();
   const token = ++cursorRestoreToken;
   pauseCursorTracking();
   let cached = null;
-  if (path && ed) {
+  if (path) {
     try { cached = await api('/api/getcursor', { path }, 4000); } catch (err) { cached = null; }
   }
   if (token !== cursorRestoreToken) return false;
   if (path !== cursorTargetPath()) return false;
   cursorWatcherReady = true;
-  if (!path || !ed || !cached || typeof cached.pos !== 'number') return false;
+  const hasPos = !!cached && typeof cached.pos === 'number';
 
   const apply = () => {
-    applyCursorToView(ed.view, cached.pos, cached.anchor);
-    if (cmp && app.dataset.view === 'compare') applyCursorToView(cmp.view.b, cached.pos, cached.anchor);
+    if (hasPos) {
+      applyCursorToView(ed.view, cached.pos, cached.anchor);
+      if (cmp && app.dataset.view === 'compare') applyCursorToView(cmp.view.b, cached.pos, cached.anchor);
+    }
+    focusActiveEditor();
   };
   apply();
-  cursorView().focus();
   // The first focus can happen before WebKit has laid the page out; scroll to the caret again on the
   // next frame so a resumed tab opens at the remembered line, not at the top.
   requestAnimationFrame(() => {
     if (token !== cursorRestoreToken || path !== cursorTargetPath()) return;
     apply();
-    cursorView().focus();
   });
-  return true;
+  return hasPos;
 }
 
 // Track caret/selection moves. Typing also reports through documentEdited(), which calls
