@@ -75,6 +75,10 @@ async function updateStats() {
 }
 
 let saveTimer = 0;
+let cacheChaseTimer = 0;
+// The chip chase is a short "the cache write just happened" flash, not a typing animation:
+// continuous typing keeps resetting saveTimer, so it only shows once the debounced write runs.
+const CACHE_CHASE_MS = 500;
 function scheduleSave() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
@@ -92,6 +96,11 @@ function scheduleSave() {
     const ok = docOk && store.set(KEYS.name, nameInput.value);
     cacheMsg = ok ? 'cached ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'cache unavailable';
     renderStatus();
+    if (ok) {
+      setLinkChase(true);
+      clearTimeout(cacheChaseTimer);
+      cacheChaseTimer = setTimeout(() => setLinkChase(false), CACHE_CHASE_MS);
+    }
   }, 1500);
 }
 

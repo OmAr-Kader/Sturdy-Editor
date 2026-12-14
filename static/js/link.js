@@ -29,6 +29,7 @@ const chipEl = $('#link');
 let link = null;        // { kind: 'server', path, name }
 let serverRoot = null;  // set when the md-editor server answers
 let dirty = false;      // edited since last save/open
+let linkChase = false;  // the short "cache write happened" flash is running on the chip
 let dialogOpen = false; // an OS file dialog is already showing; ignore further clicks
 let crlf = false;       // opened file used Windows line endings; keep them on save
 let fileMsg = '', cacheMsg = '', fileErr = false;
@@ -57,6 +58,16 @@ function updateTitle() {
   document.title = (dirty ? '• ' : '') + n;
 }
 
+/* The chase is the status of one event only: the debounced cache write in scheduleSave (editor.js)
+   just ran. It flashes for CACHE_CHASE_MS and is never on while the user is typing. Green,
+   unlinked and idle orange chips never show it. */
+function setLinkChase(on) {
+  const want = !!on && !!link && dirty;
+  if (linkChase === want) return;
+  linkChase = want;
+  chipEl.classList.toggle('checking', want);
+}
+
 function showLink() {
   if (!link) { baseline = null; baselineMtime = null; }
   syncMedia();
@@ -64,10 +75,13 @@ function showLink() {
   persistLink();
   refreshView();
   if (link) {
-    chipEl.className = 'link on' + (dirty ? ' dirty' : '');
+    const chase = linkChase && dirty;
+    if (!chase) linkChase = false;   // the flash is over (or was for another document)
+    chipEl.className = 'link on' + (dirty ? ' dirty' : '') + (chase ? ' checking' : '');
     chipEl.textContent = (dirty ? 'Unsaved · ' : 'Linked · ') + link.name;
     chipEl.title = `Save overwrites ${fullPath(link.path)}`;
   } else {
+    linkChase = false;
     chipEl.className = 'link off';
     chipEl.textContent = 'Not linked';
     chipEl.title = serverRoot
