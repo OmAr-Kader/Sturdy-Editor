@@ -85,6 +85,23 @@ function setBaseline(text, mtime = null) {
   if (app.dataset.view === 'compare') refreshCompare();
 }
 
+/* A Save writes the session mirror. syncSessionForSave() has already acked every edit, so the
+   editor holds exactly that text. Compare must take it as its new baseline directly: setting the
+   baseline to null made the save path re-read the file (reopening the session) and, when the
+   rebuild path ran, paint `baseline || ''` — an empty original pane.
+   Outside Compare the baseline stays unknown (null) and is read lazily when Compare is opened;
+   serializing a huge document for a view that is not visible is not worth it. */
+function captureSavedText() {
+  return app.dataset.view === 'compare' ? lfText(ed.getValue()) : null;
+}
+function installSavedBaseline(saved, mtime = null) {
+  // Compare may have been opened while the write was in flight: the current text is then the
+  // best copy of the mirror (a keystroke since the write is a new edit and shows as a diff).
+  baseline = saved !== null ? saved : (app.dataset.view === 'compare' ? lfText(ed.getValue()) : null);
+  baselineMtime = mtime;
+  if (app.dataset.view === 'compare') refreshCompare();
+}
+
 function applyView(v, syncCompare = true) {
   app.dataset.view = v;
   document.querySelectorAll('.seg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === v)));
@@ -167,19 +184,17 @@ async function reloadBaseline() {
 cmpLabel.addEventListener('click', reloadBaseline);
 cmpLabel.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); reloadBaseline(); } });
 
-function destroyCompare() {
-  compareToken++;
-  compareComputing = false;
-  try { if (CM6.cancelDiff) CM6.cancelDiff(); } catch (e) { /* worker already gone */ }
+// Tears down the mounted panes. The rebuild path calls this only once the replacement diff is
+// ready, so the old text stays on screen instead of blanking while a large diff is computed.
+function clearCompareView() {
   if (cmp) { cmp.destroy(); cmp = null; }
   cmpEl.replaceChildren();
   compareBuilt = null;
   compareLangName = null;
-  cmpLabel.textContent = 'On disk';
 }
 
 function buildCompareView(original, modified, changes) {
-  compareLangName = null;
+  clearCompareView();   // replace the previous panes; the old view stayed up while the diff ran
   const options = {
     parent: cmpEl,
     original,
@@ -207,7 +222,13 @@ function buildCompareView(original, modified, changes) {
     onModifiedChange: onCompareEdit,
   };
   if (changes) options.changes = changes;
+  // Fade the new panes in. The old view stayed visible until this point, so the swap is a short
+  // transition instead of a flash of empty space while a large diff is computed. The build can
+  // block the main thread for a while, so wait for the transparent state to be painted before
+  // starting the fade (double rAF); otherwise the transition finishes before the first frame.
+  cmpEl.classList.add('cmp-fade');
   cmp = CM6.createCompareView(options);
+  requestAnimationFrame(() => requestAnimationFrame(() => cmpEl.classList.remove('cmp-fade')));
   compareBuilt = { original, modified };
   // Undo/redo from the macOS Edit menu, same as the main editor.
   cmp.view.b.contentDOM.addEventListener('beforeinput', menuHistoryInput);
@@ -307,7 +328,8 @@ function refreshCompare() {
   const original = baseline || '';
   if (original.length + text.length > LARGE_DIFF) {
     if (!compareBuilt || compareBuilt.original !== original || compareBuilt.modified !== text) {
-      destroyCompare();
+      // Keep the old panes on screen while the new diff is computed; buildCompareView swaps them
+      // in once it is ready (with a short fade), so a large Save never blanks the view.
       mountCompare();
     } else {
       updateCompareLabel();

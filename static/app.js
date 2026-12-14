@@ -175,6 +175,7 @@ async function restoreSessionDraft() {
     setDocExt(extOf(r.name));
     nameInput.value = stripExt(r.name);
     fitName();
+    resetRenameState();
     resetScroll();
     showLink();
     setStatus(`Linked to ${fullPath(link.path)} — Save overwrites it`);
@@ -214,14 +215,29 @@ async function restoreSessionDraft() {
 
 function bootApp() {
   setDocExt(store.get(KEYS.ext) || 'md');
-  // With the helper the draft comes from the session journal (restoreSessionDraft below), so
-  // the synchronous first paint is the sample; without it, today's localStorage draft loads.
-  const saved = serverLikely() ? null : store.get(KEYS.doc);
-  ed.loadDocument(saved !== null ? saved : $('#sample').textContent.replace(/^\n/, ''), editorFilename());
+  // First paint: with the helper, a tab that will show a file starts EMPTY — the placeholder
+  // must never flash before the file (or its loading progress) arrives. A fresh tab keeps the
+  // sample; without the helper, today's localStorage draft loads.
+  let firstDoc = null;
+  if (!serverLikely()) {
+    firstDoc = store.get(KEYS.doc);
+  } else {
+    const params = new URLSearchParams(location.search);
+    let fileExpected = params.has('open') || params.has('file');
+    if (!fileExpected) {
+      try {
+        const meta = JSON.parse(store.get(KEYS.link) || 'null');
+        fileExpected = !!(meta && meta.kind === 'server' && meta.path && isAbs(meta.path));
+      } catch (e) { /* not a link */ }
+    }
+    if (fileExpected) firstDoc = '';
+  }
+  ed.loadDocument(firstDoc !== null ? firstDoc : $('#sample').textContent.replace(/^\n/, ''), editorFilename());
   if (!serverLikely()) restoreHistoryState();
   setHugeMode(ed.view.state.doc.length >= BIG_LIMIT);
   nameInput.value = store.get(KEYS.name) || 'untitled';
   fitName();
+  resetRenameState();
   updateTitle();
   wanted = store.get(viewKey()) || '';
   refreshView();

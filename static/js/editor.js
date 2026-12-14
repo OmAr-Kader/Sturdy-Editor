@@ -150,15 +150,19 @@ nameInput.addEventListener('input', () => {
   fitName();
   updateTitle();
   scheduleSave();
-  // only a real rename unlinks (browsers can fire a spurious input event when restoring a reloaded page)
-  if (link && nameInput.value !== stripExt(link.name)) {
-    link = null;
-    showLink();
-    setStatus('Renamed — the next Save asks where to put the file');
-    // The draft journal must follow the now-unlinked document (a reload resumes the unlinked
-    // session, not the old file's).
-    if (serverRoot) rekeyDocSession(null);
-  }
+  // Live ✓ / ✗ state. Typing NEVER unlinks the document: the link only moves when the user
+  // presses the green check (see commitRename in link.js).
+  scheduleRenameCheck();
+});
+nameInput.addEventListener('focus', () => {
+  // Keep the baseline from the first edit: clicking outside no longer cancels, so refocusing a
+  // changed field must not treat the typed name as the new "original".
+  if (!renameChanged()) renameOriginal = nameInput.value;
+  scheduleRenameCheck();
+});
+nameInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); commitRename(); }
+  else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
 });
 
 /* ---------- The CodeMirror 6 editor ----------

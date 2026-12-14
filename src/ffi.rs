@@ -332,6 +332,25 @@ mod tests {
     }
 
     #[test]
+    fn path_exists_route() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("exists-check.md");
+        std::fs::write(&f, "x").unwrap();
+        let body = serde_json::json!({ "path": f }).to_string();
+        let (s, _, b) = call("POST", "/api/pathexists", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"exists\":true"), "{b}");
+        let missing = dir().join("exists-check-missing.md");
+        let body = serde_json::json!({ "path": missing }).to_string();
+        let (s, _, b) = call("POST", "/api/pathexists", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"exists\":false"), "{b}");
+        // same guard as every other route
+        assert_eq!(call("POST", "/api/pathexists", &[("Host", "app"), ("Content-Type", "application/json")], "{}").0, 403);
+    }
+
+    #[test]
     fn cursor_cache_roundtrip() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();
@@ -508,6 +527,27 @@ mod tests {
             .count();
         assert!(count <= 50, "{count} backups kept");
         assert!(count >= 1);
+    }
+
+    #[test]
+    fn fileinfo_policy_and_reveal_refusals() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("info.md");
+        std::fs::write(&f, b"hello\n").unwrap();
+        let body = serde_json::json!({ "path": f }).to_string();
+        let (s, _, b) = call("POST", "/api/fileinfo", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"bytes\":6") && b.contains("\"mtime\":\""), "{b}");
+        // missing file: 404 for both routes (reveal refuses before it ever shells out)
+        let missing = serde_json::json!({ "path": dir().join("nope.md") }).to_string();
+        assert_eq!(call("POST", "/api/fileinfo", &JSON, &missing).0, 404);
+        assert_eq!(call("POST", "/api/reveal", &JSON, &missing).0, 404);
+        // outside the root and unapproved: the outside error shape
+        let outside = serde_json::json!({ "path": "/etc/hosts" }).to_string();
+        let (s, _, b) = call("POST", "/api/fileinfo", &JSON, &outside);
+        assert_eq!((s, b.contains("\"outside\":true")), (403, true), "{b}");
+        assert_eq!(call("POST", "/api/reveal", &JSON, &outside).0, 403);
     }
 
     #[test]
@@ -836,7 +876,7 @@ mod tests {
         let body = serde_json::json!({ "client": "views-1" }).to_string();
         let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body);
         assert_eq!((s, b.contains("\"dirty\":false")), (200, true), "undoing back to the original must clear dirty: {b}");
-        let (s, _, b) = call("POST", "/api/doc/diff", &JSON, &body);
+        let (_, _, b) = call("POST", "/api/doc/diff", &JSON, &body);
         let dv: serde_json::Value = serde_json::from_str(&b).unwrap();
         assert_eq!(dv["changes"].as_array().unwrap().len(), 0, "diff of identical ropes must be empty: {dv}");
 
@@ -847,7 +887,7 @@ mod tests {
         let rv: serde_json::Value = serde_json::from_str(&b).unwrap();
         assert_eq!(rv["windowed"].as_bool(), Some(false), "{rv}");
         let body = serde_json::json!({ "text": md, "client": "views-render-other", "seq": 1 }).to_string();
-        let (s, _, b2) = call("POST", "/api/render", &JSON, &body);
+        let (_, _, b2) = call("POST", "/api/render", &JSON, &body);
         let rv2: serde_json::Value = serde_json::from_str(&b2).unwrap();
         let h1: Vec<&str> = rv["blocks"].as_array().unwrap().iter().map(|x| x["h"].as_str().unwrap()).collect();
         let h2: Vec<&str> = rv2["blocks"].as_array().unwrap().iter().map(|x| x["h"].as_str().unwrap()).collect();
@@ -891,7 +931,7 @@ mod tests {
         let dv: serde_json::Value = serde_json::from_str(&b).unwrap();
         let changes = dv["changes"].as_array().unwrap();
         let baseline = ropey::Rope::from_str(&md);
-        let (s, _, b) = call("POST", "/api/doc/text", &JSON, &serde_json::json!({ "client": "bigview-1", "offset": 0, "length": 1048576 }).to_string());
+        let (_, _, b) = call("POST", "/api/doc/text", &JSON, &serde_json::json!({ "client": "bigview-1", "offset": 0, "length": 1048576 }).to_string());
         let tv: serde_json::Value = serde_json::from_str(&b).unwrap();
         let mirror = ropey::Rope::from_str(tv["content"].as_str().unwrap());
         let mut replay = baseline.clone();

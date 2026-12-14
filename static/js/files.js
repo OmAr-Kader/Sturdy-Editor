@@ -16,16 +16,17 @@ function markSaved() {
 }
 
 async function writeLinked() {
+  // Capture the text the flush is about to write, before the request goes out: a keystroke
+  // during the save is a new edit and must still show as a diff in Compare.
+  const saved = captureSavedText();
   let data = null;
   try { data = await api('/api/doc/flush', { client: clientId() }); }
   catch (err) {
     if (err.data && err.data.outside) { askAllow(link.path, () => writeLinked()); return; }
     throw err;
   }
-  // The file on disk now holds the mirror; Compare re-reads the baseline lazily.
-  baseline = null;
-  baselineMtime = data.mtime || null;
-  if (app.dataset.view === 'compare') refreshCompare();
+  // The file on disk now holds the mirror; hand Compare that text instead of making it re-read.
+  installSavedBaseline(saved, data.mtime || null);
   markSaved();
 }
 
@@ -45,6 +46,9 @@ async function saveAsServer() {
     return;
   } finally { dialogOpen = false; }
   let data;
+  // The saveas writes the mirror; capture it before the request (a keystroke during the save is
+  // a new edit and must still show as a diff in Compare).
+  const saved = captureSavedText();
   try {
     data = await api('/api/doc/saveas', { client: clientId(), path: wanted, overwrite });
   } catch (err) {
@@ -57,11 +61,10 @@ async function saveAsServer() {
   nameInput.value = stripExt(link.name);
   fitName();
   store.set(KEYS.name, nameInput.value);
+  resetRenameState();
   // The session was re-keyed to the new path on the helper side; follow it here.
   if (docSession) docSession.path = data.path;
-  baseline = null;
-  baselineMtime = data.mtime || null;
-  if (app.dataset.view === 'compare') refreshCompare();
+  installSavedBaseline(saved, data.mtime || null);
   setDocReadonly(false);   // the new file holds this text, so it is editable
   markSaved();
 }
@@ -308,6 +311,7 @@ async function applyDocument(original, fileName, newLink, mtime = null, alreadyL
   setDocReadonly(!!(flags && flags.readonly), (flags && flags.reason) || '');
   nameInput.value = stripExt(fileName);
   fitName();
+  resetRenameState();
   resetScroll();
   render();
   updateStats();

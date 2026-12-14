@@ -1025,6 +1025,48 @@ async fn save_impl(st: Arc<AppState>, req: Request, save_as: bool) -> Res {
     ok(json!({ "ok": true, "path": path, "bytes": bytes, "mtime": mtime }))
 }
 
+/// Stat only — never reads content, no MAX_FILE cap: the chip panel shows the linked file's size.
+pub async fn file_info(State(st): St, req: Request) -> Res {
+    let PathReq { path } = body(req).await?;
+    let abs = to_abs(&st, path)?;
+    let meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
+    if !meta.is_file() {
+        return Err(ApiError::new(404, "File not found"));
+    }
+    ok(json!({ "bytes": meta.len(), "mtime": mtime_tag(&meta) }))
+}
+
+/// Existence check for the name field: the page refuses a rename that would overwrite an existing
+/// file. Stat only — no content is read, and the same path policy as every other file route applies.
+pub async fn path_exists(State(st): St, req: Request) -> Res {
+    let PathReq { path } = body(req).await?;
+    let abs = to_abs(&st, path)?;
+    let exists = tokio::fs::symlink_metadata(&abs).await.is_ok();
+    ok(json!({ "exists": exists }))
+}
+
+/// Reveals the file in Finder, selected. Same path policy as reading; macOS only, like the app.
+pub async fn reveal(State(st): St, req: Request) -> Res {
+    let PathReq { path } = body(req).await?;
+    let abs = to_abs(&st, path)?;
+    let meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
+    if !meta.is_file() {
+        return Err(ApiError::new(404, "File not found"));
+    }
+    let out = tokio::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(&abs)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(io_err)?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(ApiError::new(500, if msg.is_empty() { "Finder could not open the file".to_string() } else { msg }));
+    }
+    ok(json!({ "ok": true }))
+}
+
 /* ---------- syntax colouring (see highlight.rs) ---------- */
 /// Colouring never runs on the request thread, and never more than one job at a time: it can be busy for a
 /// moment on a huge file, but it can never starve save / read, which use other blocking threads.

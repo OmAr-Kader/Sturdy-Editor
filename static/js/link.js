@@ -77,8 +77,167 @@ function showLink() {
 }
 
 
-/* ---------- Remember the link across reload / close ----------
-   A link is a plain absolute path kept in this tab's localStorage. */
+/* ---------- Renaming a linked file ----------
+   Typing never unlinks the document. The ✓ / ✗ pair after the name field is the only way to
+   commit: ✓ saves the current text as a NEW file in the linked file's folder (never overwriting
+   an existing file) and moves the link there; ✗ puts the old name back. */
+const nameOkBtn = $('#nameOk');
+const nameCancelBtn = $('#nameCancel');
+const renameActions = $('#renameActions');
+let renameOriginal = null;     // the field's value when editing began (unlinked documents)
+let renameCheckTimer = 0;
+let renameCheckSeq = 0;
+let renameBusy = false;
+let renameProblem = '';
+
+const nameBaseValue = () => nameInput.value.trim();
+
+function candidateFileName() {
+  return stripExt(nameBaseValue() || 'untitled') + '.' + docExt;
+}
+
+function localNameProblem(base) {
+  if (!base) return 'Enter a file name';
+  if (base === '.' || base === '..') return 'That name is not allowed';
+  if (/[\\/:*?"<>|\u0000-\u001f]/.test(base)) return 'A file name cannot contain / \\ : * ? " < > |';
+  if (/[. ]$/.test(base)) return 'A file name cannot end with a dot or space';
+  if (base.length > 200) return 'That name is too long';
+  return '';
+}
+
+function oldNameValue() {
+  return link ? stripExt(link.name) : (renameOriginal ?? nameInput.value);
+}
+
+function renameChanged() {
+  return nameBaseValue() !== oldNameValue();
+}
+
+function linkedDir() {
+  if (!link || link.kind !== 'server') return '';
+  return fullPath(link.path).replace(/[\\/][^\\/]*$/, '') || '/';
+}
+
+function renameTargetPath() {
+  const dir = linkedDir();
+  return dir ? dir.replace(/[\\/]$/, '') + '/' + candidateFileName() : '';
+}
+
+function setRenameState(problem = '', checking = false) {
+  renameProblem = problem || '';
+  const changed = renameChanged();
+  const valid = !renameProblem && !checking && changed && !renameBusy;
+  // The pair is not a permanent part of the toolbar: it only exists while the typed name differs
+  // from the name the document is linked to (and vanishes again when the user types it back).
+  renameActions.hidden = !changed;
+  nameOkBtn.disabled = !valid;
+  nameCancelBtn.disabled = renameBusy || !changed;
+  nameInput.classList.toggle('bad', !!renameProblem && changed);
+  nameInput.classList.toggle('good', valid);
+  nameOkBtn.title = renameProblem
+    || (checking ? 'Checking the name…' : (changed ? `Save a copy as ${candidateFileName()}` : 'The name has not changed'));
+  nameCancelBtn.title = changed ? `Keep ${link ? link.name : 'the current name'}` : 'The name has not changed';
+}
+
+function resetRenameState() {
+  renameOriginal = nameInput.value;
+  clearTimeout(renameCheckTimer);
+  renameCheckSeq++;
+  setRenameState('', false);
+}
+
+function scheduleRenameCheck() {
+  clearTimeout(renameCheckTimer);
+  const seq = ++renameCheckSeq;
+  const base = nameBaseValue();
+  const local = localNameProblem(base);
+  if (local) { setRenameState(local, false); return; }
+  if (!link || !serverRoot || !renameChanged()) { setRenameState('', false); return; }
+  setRenameState('', true);
+  renameCheckTimer = setTimeout(async () => {
+    const target = renameTargetPath();
+    if (!target) { if (seq === renameCheckSeq) setRenameState('', false); return; }
+    try {
+      const r = await api('/api/pathexists', { path: target }, 5000);
+      if (seq !== renameCheckSeq) return;
+      setRenameState(r.exists ? 'A file with that name already exists' : '', false);
+    } catch (err) {
+      if (seq !== renameCheckSeq) return;
+      setRenameState(err.status === 403 ? 'That folder is outside the allowed folders' : `Could not check the name: ${err.message || err}`, false);
+    }
+  }, 250);
+}
+
+async function commitRename() {
+  if (renameBusy) return;
+  const base = nameBaseValue();
+  const local = localNameProblem(base);
+  if (local) { setRenameState(local, false); setStatus(local, true); return; }
+  if (!link) {
+    // Unlinked: the name is only the title used by Save/Export. Accept it.
+    renameOriginal = base;
+    setRenameState('', false);
+    nameInput.blur();
+    return;
+  }
+  if (!renameChanged()) { nameInput.blur(); return; }
+  if (!serverRoot) { setStatus('The Rust helper is not reachable, so the file cannot be renamed on disk', true); return; }
+  const target = renameTargetPath();
+  if (!target) { setStatus('Could not work out the new path', true); return; }
+  renameBusy = true;
+  setRenameState('', false);
+  try {
+    await syncSessionForSave();
+    // Re-check right before writing: another app may have created the file while typing.
+    const chk = await api('/api/pathexists', { path: target }, 5000);
+    if (chk.exists) {
+      setStatus('A file with that name already exists — nothing was overwritten', true);
+      setRenameState('A file with that name already exists', false);
+      return;
+    }
+    // The saveas writes the mirror; capture it before the request (a keystroke during the save
+    // is a new edit and must still show as a diff in Compare).
+    const saved = captureSavedText();
+    const data = await api('/api/doc/saveas', { client: clientId(), path: target, overwrite: false });
+    link = { kind: 'server', path: data.path, name: baseName(data.path) };
+    setDocExt(extOf(link.name));
+    render();
+    nameInput.value = stripExt(link.name);
+    fitName();
+    store.set(KEYS.name, nameInput.value);
+    if (docSession) docSession.path = data.path;
+    installSavedBaseline(saved, data.mtime || null);
+    setDocReadonly(false);
+    markSaved();
+    setStatus(`Saved a copy as ${link.name} — the old file is unchanged`);
+    resetRenameState();
+  } catch (err) {
+    if (err.status === 409) {
+      setStatus('A file with that name already exists — nothing was overwritten', true);
+      setRenameState('A file with that name already exists', false);
+    } else {
+      setStatus(`Could not save the new name: ${err.message || err}`, true);
+    }
+  } finally {
+    renameBusy = false;
+    setRenameState(renameProblem, false);
+  }
+}
+
+function cancelRename() {
+  if (renameBusy) return;
+  nameInput.value = link ? stripExt(link.name) : (renameOriginal ?? nameInput.value);
+  fitName();
+  updateTitle();
+  scheduleSave();
+  resetRenameState();
+  nameInput.blur();
+}
+
+nameOkBtn.addEventListener('click', commitRename);
+nameCancelBtn.addEventListener('click', cancelRename);
+
+
 let persistedLink = undefined, persistReady = false;
 // Identity of a link = its FULL path. Never a bare file name.
 const linkId = () => (!link ? '' : 'server:' + fullPath(link.path));
@@ -415,42 +574,64 @@ async function detectServer() {
   if (!link && !serverRoot) openDiag(true);
 }
 
-/* ---------- "Why isn't it linked?" panel ---------- */
+/* ---------- File info panel (opened by the link chip) ---------- */
 const diagEl = $('#diag');
-function diagReport() {
-  const rows = [
-    ['Page address', location.protocol === 'file:' ? location.href : location.origin],
-    ['Rust helper', serverRoot ? `running (root ${serverRoot})` : `not reachable${diag.err ? ': ' + diag.err : ''}`],
-    ['Linked file', link ? link.name : 'none'],
-  ];
-  let verdict;
-  if (link) verdict = `All good: Save overwrites ${link.name}.`;
-  else if (serverRoot) verdict = 'Ready. Open a file from Sturdy Editor.app to link it.';
-  else if (location.protocol === 'file:') verdict = 'This page was opened straight from disk, so the Rust helper cannot be reached. Open it from Sturdy Editor.app.';
-  else if (diag.err) verdict = `The page could not use the Rust helper: ${diag.err}`;
-  else verdict = 'The Rust helper did not answer. Restart Sturdy Editor.app.';
-  return { rows, verdict };
+
+function fmtBytes(n) {
+  if (!Number.isFinite(n) || n < 0) return '';
+  if (n < 1024) return `${n} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let v = n, u = -1;
+  do { v /= 1024; u++; } while (v >= 1024 && u < units.length - 1);
+  return `${v >= 10 ? Math.round(v) : Math.round(v * 10) / 10} ${units[u]}`;
 }
 
 function openDiag(auto = false) {
   if (auto) { if (diag.shown) return; diag.shown = true; }
-  const { rows, verdict } = diagReport();
   diagEl.replaceChildren();
-  const h = document.createElement('h2'); h.textContent = 'File link status';
-  const p = document.createElement('p'); p.className = 'verdict'; p.textContent = verdict;
-  const dl = document.createElement('dl');
-  rows.forEach(([k, v]) => {
-    const dt = document.createElement('dt'); dt.textContent = k;
-    const dd = document.createElement('dd'); dd.textContent = v;
-    dl.append(dt, dd);
-  });
-  const bar = document.createElement('div'); bar.className = 'diag-actions';
-  const copy = document.createElement('button'); copy.type = 'button'; copy.textContent = 'Copy report';
-  copy.addEventListener('click', () => copyText(rows.map((r) => r.join(': ')).join('\n') + '\n' + verdict).then(() => { copy.textContent = 'Copied'; }));
-  const close = document.createElement('button'); close.type = 'button'; close.textContent = 'Close';
+  const h = document.createElement('h2');
+  const bar = document.createElement('div');
+  bar.className = 'diag-actions';
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.textContent = 'Close';
   close.addEventListener('click', () => { diagEl.hidden = true; });
-  bar.append(copy, close);
-  diagEl.append(h, p, dl, bar);
+  if (link && serverRoot) {
+    h.textContent = link.name;
+    const loc = document.createElement('p');
+    loc.className = 'file-loc';
+    loc.textContent = fullPath(link.path);
+    const size = document.createElement('p');
+    size.className = 'file-size';
+    size.textContent = '…';
+    api('/api/fileinfo', { path: link.path }, 8000).then((r) => {
+      if (typeof r.bytes === 'number') {
+        size.textContent = fmtBytes(r.bytes);
+        size.title = `${r.bytes.toLocaleString()} bytes`;
+      } else {
+        size.textContent = '';
+      }
+    }).catch(() => { size.textContent = ''; });
+    const reveal = document.createElement('button');
+    reveal.type = 'button';
+    reveal.className = 'btn-primary';
+    reveal.textContent = 'Open in Finder';
+    reveal.addEventListener('click', async () => {
+      try { await api('/api/reveal', { path: link.path }, 8000); }
+      catch (err) { setStatus(`Could not reveal in Finder: ${err.message}`, true); }
+    });
+    bar.append(reveal, close);
+    diagEl.append(h, loc, size, bar);
+  } else {
+    h.textContent = 'Not linked';
+    const p = document.createElement('p');
+    p.className = 'verdict';
+    p.textContent = serverRoot
+      ? 'Open a file from Sturdy Editor.app to link it. Save overwrites the file it is linked to.'
+      : 'The Rust helper is not reachable, so Save downloads a copy instead of overwriting a file.';
+    bar.append(close);
+    diagEl.append(h, p, bar);
+  }
   diagEl.hidden = false;
 }
 chipEl.addEventListener('click', () => openDiag(false));

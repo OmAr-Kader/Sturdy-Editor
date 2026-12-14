@@ -119,6 +119,20 @@ button, select, input { font: inherit; color: inherit; }
 .name:hover { border-color: var(--line); }
 .name:focus { border-color: var(--accent); outline: none; }
 .ext { color: var(--muted); font-family: var(--mono); font-size: 13px; margin-left: 1px; }
+.rename-actions { display: inline-flex; align-items: center; gap: 1px; margin-left: 4px; align-self: center; }
+.rename-actions[hidden] { display: none; }
+.rename-actions button {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0; border: 1px solid transparent; border-radius: 6px;
+  background: transparent; cursor: pointer;
+}
+.rename-actions button:disabled { opacity: .25; cursor: default; }
+.name-ok { color: var(--t-str); }
+.name-ok:not(:disabled):hover { background: color-mix(in srgb, var(--t-str) 14%, transparent); border-color: color-mix(in srgb, var(--t-str) 40%, var(--line)); }
+.name-cancel { color: var(--t-del); }
+.name-cancel:not(:disabled):hover { background: color-mix(in srgb, var(--t-del) 14%, transparent); border-color: color-mix(in srgb, var(--t-del) 40%, var(--line)); }
+.name.bad { border-color: var(--t-del); }
+.name.good { border-color: var(--t-str); }
 
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .seg button {
@@ -238,7 +252,8 @@ button, select, input { font: inherit; color: inherit; }
 
 /* ---------- Compare: your edits left, the file on disk right (@codemirror/merge) ---------- */
 .pane-compare { display: none; overflow: hidden; background: var(--panel); }
-#cmp { position: absolute; inset: 0; }
+#cmp { position: absolute; inset: 0; opacity: 1; transition: opacity 160ms ease; }
+#cmp.cmp-fade { opacity: 0; }
 #cmp .cm-mergeView { height: 100%; }
 #cmp .cm-mergeView .cm-mergeViewEditors { min-height: 100%; }
 #cmp .cm-mergeView .cm-mergeViewEditor { display: flex; flex-direction: column; }
@@ -489,6 +504,8 @@ button, select, input { font: inherit; color: inherit; }
 .diag[hidden] { display: none; }
 .diag h2 { margin: 0 0 6px; font-size: 15px; }
 .diag .verdict { margin: 0 0 10px; line-height: 1.5; font-weight: 600; }
+.diag .file-loc { margin: 0 0 4px; font: 12px var(--mono); color: var(--muted); user-select: text; word-break: break-all; }
+.diag .file-size { margin: 0 0 12px; font-size: 12.5px; color: var(--muted); }
 .diag dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 12px; font-size: 12.5px; }
 .diag dt { color: var(--muted); }
 .diag dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
