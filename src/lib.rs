@@ -10,6 +10,7 @@
 //! page's own Host/Origin (`mdeditor://app`).
 mod api;
 mod assets;
+pub mod docsession;
 mod highlight;
 #[allow(dead_code)]
 mod logs;
@@ -40,6 +41,8 @@ pub struct AppState {
     pub render_seq: Mutex<HashMap<String, u64>>,
     /// One asynchronous write lock per file path, so two Saves can never interleave.
     pub save_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// Live document sessions (one per tab): a rope mirror + journal, keyed by client id.
+    pub sessions: Mutex<docsession::SessionMap>,
     /// Secret the app presents when it reports the result of a native file dialog. Never sent to
     /// the web page. Empty = dialogs disabled.
     pub native_token: String,
@@ -75,6 +78,17 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/api/hl/blocks", post(api::hl_blocks))
         .route("/api/save", post(api::save))
         .route("/api/saveas", post(api::save_as))
+        .route("/api/doc/open", post(api::doc_open))
+        .route("/api/doc/delta", post(api::doc_delta))
+        .route("/api/doc/text", post(api::doc_text))
+        .route("/api/doc/stats", post(api::doc_stats))
+        .route("/api/doc/dirty", post(api::doc_dirty))
+        .route("/api/doc/render", post(api::doc_render))
+        .route("/api/doc/diff", post(api::doc_diff))
+        .route("/api/doc/flush", post(api::doc_flush))
+        .route("/api/doc/saveas", post(api::doc_saveas))
+        .route("/api/doc/snapshot", post(api::doc_snapshot))
+        .route("/api/doc/close", post(api::doc_close))
         .route_layer(axum::middleware::from_fn(api::guard_mw));
     Router::new()
         .route("/api/hello", get(api::hello))
@@ -95,6 +109,7 @@ pub(crate) fn make_state(root: PathBuf, extra_roots: Vec<PathBuf>, native_token:
         cursors: Mutex::new(api::load_cursors()),
         render_seq: Mutex::new(HashMap::new()),
         save_locks: Mutex::new(HashMap::new()),
+        sessions: Mutex::new(Default::default()),
         native_token,
     })
 }

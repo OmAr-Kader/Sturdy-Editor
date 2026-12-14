@@ -1,6 +1,6 @@
 use crate::paths::{self, file_name, has_allowed_ext, in_root, rel};
 use crate::resolve::{self, lf, MAX_FILE};
-use crate::AppState;
+use crate::{docsession, AppState};
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -31,7 +31,7 @@ const FILENAME_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'+')
     .add(b';');
 
-fn mtime_tag(meta: &std::fs::Metadata) -> String {
+pub(crate) fn mtime_tag(meta: &std::fs::Metadata) -> String {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -41,13 +41,13 @@ fn mtime_tag(meta: &std::fs::Metadata) -> String {
 
 /// Longest line in bytes (newline-delimited). Used to switch off wrapping and language parsing for
 /// minified/single-line files before they are loaded into CodeMirror.
-fn max_line_len(bytes: &[u8]) -> usize {
+pub(crate) fn max_line_len(bytes: &[u8]) -> usize {
     bytes.split(|b| *b == b'\n').map(|line| line.len()).max().unwrap_or(0)
 }
 
 /// `Some(reason)` when these bytes are not text the editor may write back: UTF-16 (a BOM), a NUL
 /// byte, or malformed UTF-8. Saving re-checks the file on disk with the same test.
-fn text_problem(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn text_problem(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return Some("This file is UTF-16; it opens read-only");
     }
@@ -296,7 +296,7 @@ struct RenderReq {
 }
 
 /// 64-bit FNV-1a, hex. The preview compares these hashes to replace only the blocks that changed.
-fn fnv1a_hex(s: &str) -> String {
+pub(crate) fn fnv1a_hex(s: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.as_bytes() {
         h ^= *b as u64;
@@ -940,20 +940,27 @@ struct SaveReq {
     overwrite: Option<bool>,
 }
 
-async fn save_impl(st: Arc<AppState>, req: Request, save_as: bool) -> Res {
-    let SaveReq { path, content, overwrite } = body(req).await?;
-    let content = content.ok_or_else(|| ApiError::new(400, "Missing content"))?;
-    let abs = to_abs(&st, path)?;
+/// The whole save safety chain (per-path lock, text re-check of the bytes on disk, backup,
+/// in-place write, sync, read-back verify), shared by /api/save, /api/saveas and the session
+/// flush routes. Returns (path as shown to the client, bytes written, mtime tag).
+async fn save_bytes(
+    st: &Arc<AppState>,
+    abs: PathBuf,
+    content: Vec<u8>,
+    save_as: bool,
+    overwrite: bool,
+) -> Result<(String, u64, String), ApiError> {
     let meta = tokio::fs::metadata(&abs).await.ok();
     let exists = meta.is_some();
     if !save_as && !exists {
         return Err(ApiError::new(404, "The linked file no longer exists"));
     }
-    if save_as && exists && overwrite != Some(true) {
-        return Ok(json_response(
-            StatusCode::CONFLICT,
-            json!({ "error": "File already exists", "exists": true, "path": rel(&st.root, &abs) }),
-        ));
+    if save_as && exists && !overwrite {
+        // The page asks the user, then retries with overwrite: true.
+        let mut e = ApiError::new(409, "File already exists");
+        e.extra.insert("exists".into(), Value::Bool(true));
+        e.extra.insert("path".into(), Value::String(rel(&st.root, &abs)));
+        return Err(e);
     }
     if meta.map(|m| m.is_dir()).unwrap_or(false) {
         return Err(ApiError::new(400, "That path is a folder"));
@@ -994,21 +1001,28 @@ async fn save_impl(st: Arc<AppState>, req: Request, save_as: bool) -> Res {
         .open(&abs)
         .await
         .map_err(io_err)?;
-    out.write_all(content.as_bytes()).await.map_err(io_err)?;
+    out.write_all(&content).await.map_err(io_err)?;
     out.sync_all().await.map_err(io_err)?;
     drop(out);
     // read it back: only report success when the file on disk really holds the text
     let back = tokio::fs::read(&abs).await.map_err(io_err)?;
-    if back != content.as_bytes() {
+    if back != content {
         return Err(ApiError::new(500, "Verification failed: the file on disk does not match what was sent"));
     }
     let written = tokio::fs::metadata(&abs).await.ok();
-    ok(json!({
-        "ok": true,
-        "path": rel(&st.root, &abs),
-        "bytes": content.len(),
-        "mtime": written.map(|m| mtime_tag(&m)).unwrap_or_default(),
-    }))
+    Ok((
+        rel(&st.root, &abs),
+        content.len() as u64,
+        written.map(|m| mtime_tag(&m)).unwrap_or_default(),
+    ))
+}
+
+async fn save_impl(st: Arc<AppState>, req: Request, save_as: bool) -> Res {
+    let SaveReq { path, content, overwrite } = body(req).await?;
+    let content = content.ok_or_else(|| ApiError::new(400, "Missing content"))?;
+    let abs = to_abs(&st, path)?;
+    let (path, bytes, mtime) = save_bytes(&st, abs, content.into_bytes(), save_as, overwrite.unwrap_or(false)).await?;
+    ok(json!({ "ok": true, "path": path, "bytes": bytes, "mtime": mtime }))
 }
 
 /* ---------- syntax colouring (see highlight.rs) ---------- */
@@ -1142,6 +1156,511 @@ pub async fn save(State(st): St, req: Request) -> Res {
 }
 pub async fn save_as(State(st): St, req: Request) -> Res {
     save_impl(st, req, true).await
+}
+
+/* ---------- live document sessions (see docsession.rs) ---------- */
+
+/// A per-tab id the page generates once and keeps in localStorage. It identifies the session
+/// across reloads, tab suspension and helper restarts.
+fn valid_client(c: &str) -> bool {
+    !c.is_empty() && c.len() <= 128 && !c.chars().any(char::is_control)
+}
+
+fn session_of(st: &AppState, client: &str) -> Result<Arc<docsession::DocSession>, ApiError> {
+    if !valid_client(client) {
+        return Err(ApiError::new(400, "Invalid client id"));
+    }
+    st.sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(client)
+        .ok_or_else(|| ApiError::new(409, "No session for this tab"))
+}
+
+fn resync() -> Res {
+    ok(json!({ "resync": true }))
+}
+
+#[derive(Deserialize, Default)]
+struct DocOpenReq {
+    client: Option<String>,
+    path: Option<String>,
+    /// Discard any journal for this client+path and open the file as it is on disk (the page
+    /// reopens the same file in a tab after the user confirmed discarding unsaved changes).
+    fresh: Option<bool>,
+}
+
+/// Opens (or resumes) the session for one tab. With `path`: reads the file through the same
+/// policy as /api/read (OPEN_LIMIT instead of MAX_FILE), normalizes it like the page does and
+/// sets `crlf` from the raw bytes. Without `path`: an unlinked draft whose journal IS the
+/// draft. A journal with unflushed entries resumes the mirror exactly where it was acked.
+pub async fn doc_open(State(st): St, req: Request) -> Res {
+    let DocOpenReq { client, path, fresh } = body(req).await?;
+    let client = client
+        .filter(|c| valid_client(c))
+        .ok_or_else(|| ApiError::new(400, "Invalid client id"))?;
+    let abs = match path.filter(|p| !p.trim().is_empty()) {
+        Some(p) => Some(to_abs(&st, Some(p))?),
+        None => None,
+    };
+
+    // The file the session is linked to (missing file = unlinked/deleted: recovery decides).
+    let mut file: Option<docsession::FileBase> = None;
+    let (bytes, mtime, max_line, readonly, reason) = match &abs {
+        Some(p) => {
+            let meta = tokio::fs::metadata(p).await.map_err(io_err)?;
+            if !meta.is_file() {
+                return Err(ApiError::new(400, "That path is not a file"));
+            }
+            if meta.len() > docsession::OPEN_LIMIT {
+                return Err(ApiError::new(
+                    413,
+                    format!(
+                        "This file is {} MB; the largest file that opens is {} MB",
+                        meta.len() / (1024 * 1024),
+                        docsession::OPEN_LIMIT / (1024 * 1024)
+                    ),
+                ));
+            }
+            let raw = tokio::fs::read(p).await.map_err(io_err)?;
+            let problem = text_problem(&raw);
+            let crlf = raw.windows(2).any(|w| w == b"\r\n");
+            let rope =
+                ropey::Rope::from_str(&docsession::normalize_text(&String::from_utf8_lossy(&raw)));
+            file = Some((mtime_tag(&meta), meta.len(), rope, crlf));
+            (
+                meta.len(),
+                mtime_tag(&meta),
+                max_line_len(&raw),
+                problem.is_some(),
+                problem.unwrap_or("").to_string(),
+            )
+        }
+        None => (0, String::new(), 0, false, String::new()),
+    };
+
+    let (client2, abs2) = (client.clone(), abs.clone());
+    let fresh = fresh.unwrap_or(false);
+    let file_for_recover = file.clone();
+    let rec = tokio::task::spawn_blocking(move || {
+        docsession::gc_journals();
+        if fresh {
+            let _ = std::fs::remove_file(docsession::journal_path(&client2, abs2.as_deref()));
+        }
+        docsession::recover(&client2, abs2.as_deref(), file_for_recover)
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Session recovery failed"))?;
+
+    let base_mtime = file.as_ref().map(|(m, _, _, _)| m.clone()).unwrap_or_default();
+    let base_bytes = file.as_ref().map(|(_, b, _, _)| *b).unwrap_or(0);
+    let sess = Arc::new(docsession::DocSession {
+        client: client.clone(),
+        lock: tokio::sync::Mutex::new(docsession::SessionState {
+            path: abs.clone(),
+            journal: docsession::journal_path(&client, abs.as_deref()),
+            rev: rec.rev,
+            flushed_rev: rec.flushed_rev,
+            rope: rec.rope.clone(),
+            // the flushed baseline: the file as it was opened, or the mirror at the last flush
+            baseline_rope: file.as_ref().map(|(_, _, rope, _)| rope.clone()).unwrap_or_default(),
+            crlf: rec.crlf,
+            base_mtime: base_mtime.clone(),
+            base_bytes,
+            base_stale: rec.base_stale,
+        }),
+    });
+    st.sessions.lock().unwrap_or_else(|e| e.into_inner()).put(sess);
+    // Content-compared, exactly like /api/doc/dirty and Compare: a typed-then-undone document is
+    // clean no matter how many journal entries it took to get back to the original bytes.
+    let baseline_rope = file.as_ref().map(|(_, _, rope, _)| rope.clone()).unwrap_or_default();
+    let dirty = rec.rope != baseline_rope;
+    ok(json!({
+        "rev": rec.rev,
+        "bytes": if abs.is_some() { bytes } else { rec.rope.len_bytes() as u64 },
+        "crlf": rec.crlf,
+        "mtime": mtime,
+        "max_line": max_line,
+        "readonly": readonly,
+        "reason": reason,
+        "resumed": rec.resumed,
+        "dirty": dirty,
+        "path": abs.as_ref().map(|p| rel(&st.root, p)).unwrap_or_default(),
+        "name": abs.as_ref().map(|p| file_name(p)).unwrap_or_default(),
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct DocDeltaReq {
+    client: Option<String>,
+    rev: Option<u64>,
+    edits: Option<Vec<docsession::Edit>>,
+    len: Option<usize>,
+}
+
+/// Applies one burst of edits to the mirror at `rev`, appends the entry to the journal and
+/// fsyncs it, then acks the new rev. Any problem (stale rev, bad offsets, length mismatch,
+/// journal failure) answers `{ resync: true }` with the mirror untouched.
+pub async fn doc_delta(State(st): St, req: Request) -> Res {
+    let DocDeltaReq { client, rev, edits, len } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let Ok(sess) = session_of(&st, &client) else {
+        return resync();
+    };
+    let rev = rev.unwrap_or(u64::MAX);
+    let edits = edits.unwrap_or_default();
+    let want_len = len.unwrap_or(usize::MAX);
+
+    let state = sess.lock.lock().await;
+    if state.rev != rev {
+        return resync();
+    }
+    let new_rev = state.rev + 1;
+    let rope = state.rope.clone();
+    let (path, journal, base_mtime, base_bytes, crlf) =
+        (state.path.clone(), state.journal.clone(), state.base_mtime.clone(), state.base_bytes, state.crlf);
+    drop(state);
+
+    let client2 = sess.client.clone();
+    let applied = tokio::task::spawn_blocking(move || -> std::io::Result<Result<ropey::Rope, ()>> {
+        let mut rope = rope;
+        if !docsession::apply_edits(&mut rope, &edits) {
+            return Ok(Err(()));
+        }
+        if rope.len_utf16_cu() != want_len {
+            return Ok(Err(()));
+        }
+        docsession::journal_entry(&journal, &client2, path.as_deref(), new_rev, &edits, &base_mtime, base_bytes, crlf)?;
+        Ok(Ok(rope))
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Delta failed"))?;
+
+    let Ok(Ok(rope)) = applied else {
+        return resync();
+    };
+    let mut state = sess.lock.lock().await;
+    state.rope = rope;
+    state.rev = new_rev;
+    ok(json!({ "rev": new_rev }))
+}
+
+#[derive(Deserialize, Default)]
+struct DocTextReq {
+    client: Option<String>,
+    offset: Option<u64>,
+    length: Option<usize>,
+}
+
+/// Chunked read of the mirror (read_range shape): at most 1 MiB of UTF-8, ending on a char
+/// boundary; `next` is the byte offset for the following request.
+pub async fn doc_text(State(st): St, req: Request) -> Res {
+    let DocTextReq { client, offset, length } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let state = sess.lock.lock().await;
+    let rope = state.rope.clone();
+    drop(state);
+    let offset = offset.unwrap_or(0);
+    let wanted = length.unwrap_or(1024 * 1024).clamp(4096, 1024 * 1024);
+    let out = tokio::task::spawn_blocking(move || {
+        let len = rope.len_bytes();
+        let offset = (offset as usize).min(len);
+        let mut end = (offset + wanted).min(len);
+        // end on a char boundary: byte_to_char rounds into the char, char_to_byte back to its start
+        let start = rope.char_to_byte(rope.byte_to_char(end));
+        if start < end {
+            end = start;
+        }
+        let content = rope.get_byte_slice(offset..end).map(|s| s.to_string()).unwrap_or_default();
+        (content, end as u64, end >= len)
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Read failed"))?;
+    ok(json!({ "content": out.0, "next": out.1, "done": out.2 }))
+}
+
+#[derive(Deserialize, Default)]
+struct DocClientReq {
+    client: Option<String>,
+}
+
+/// Caches the whole mirror as a snapshot line in the journal (and rotates the entries away).
+/// Called when a tab is suspended: the journal then holds the complete draft — the "cached
+/// whole version" — so recovery works even if the file later changes on disk.
+pub async fn doc_snapshot(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let Ok(sess) = session_of(&st, &client) else {
+        return resync();
+    };
+    let state = sess.lock.lock().await;
+    let (rev, rope, crlf, base_mtime, base_bytes, path, journal) = (
+        state.rev,
+        state.rope.clone(),
+        state.crlf,
+        state.base_mtime.clone(),
+        state.base_bytes,
+        state.path.clone(),
+        state.journal.clone(),
+    );
+    drop(state);
+    let client2 = sess.client.clone();
+    tokio::task::spawn_blocking(move || {
+        docsession::journal_snapshot(&journal, &client2, path.as_deref(), rev, &rope, crlf, &base_mtime, base_bytes)
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Snapshot failed"))?
+    .map_err(io_err)?;
+    ok(json!({ "rev": rev }))
+}
+
+#[derive(Deserialize, Default)]
+struct DocCloseReq {
+    client: Option<String>,
+    /// Close the session for this path instead of the client's current one (the page cleans
+    /// up the previous document's journal after switching files in the same tab).
+    path: Option<String>,
+}
+
+/// Ends a session (document switched away or tab closed): the in-memory session and its
+/// journal are dropped. Suspending a tab does NOT close it.
+pub async fn doc_close(State(st): St, req: Request) -> Res {
+    let DocCloseReq { client, path } = body(req).await?;
+    let client = client.unwrap_or_default();
+    if !valid_client(&client) {
+        return Err(ApiError::new(400, "Invalid client id"));
+    }
+    let journal = match path.filter(|p| !p.trim().is_empty()) {
+        Some(p) => {
+            let abs = to_abs(&st, Some(p))?;
+            let sess = st.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&client);
+            // only drop the live session when it really is the one being closed
+            if let Some(sess) = sess {
+                let sp = sess.lock.lock().await.path.clone();
+                if sp.as_deref() == Some(abs.as_path()) {
+                    st.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&client);
+                }
+            }
+            docsession::journal_path(&client, Some(&abs))
+        }
+        None => {
+            let sess = st.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&client);
+            match sess {
+                Some(s) => s.lock.lock().await.journal.clone(),
+                None => docsession::journal_path(&client, None),
+            }
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        let _ = std::fs::remove_file(&journal);
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Close failed"))?;
+    ok(json!({ "ok": true }))
+}
+
+/// Words/chars/lines straight from the mirror: the page never serializes the document for the
+/// status line. `chars` is UTF-16 code units, like api::text_stats.
+pub async fn doc_stats(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let rope = sess.lock.lock().await.rope.clone();
+    let (words, chars, lines) = tokio::task::spawn_blocking(move || docsession::rope_stats(&rope))
+        .await
+        .map_err(|_| ApiError::new(500, "Stats failed"))?;
+    ok(json!({ "words": words, "chars": chars, "lines": lines }))
+}
+
+/// Unsaved = the mirror differs from the flushed baseline (content-compared on the helper, so
+/// undoing back to the original clears it), or the base could not be verified against the file.
+pub async fn doc_dirty(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let state = sess.lock.lock().await;
+    let (rope, baseline, stale) = (state.rope.clone(), state.baseline_rope.clone(), state.base_stale);
+    drop(state);
+    let dirty = tokio::task::spawn_blocking(move || stale || rope != baseline)
+        .await
+        .map_err(|_| ApiError::new(500, "Dirty check failed"))?;
+    ok(json!({ "dirty": dirty }))
+}
+
+#[derive(Deserialize, Default)]
+struct DocRenderReq {
+    client: Option<String>,
+    /// Per-page-load render id (like /api/render's `client`): the stale map must key on
+    /// something that restarts with the page, or every render after a tab resume is stale.
+    rc: Option<String>,
+    seq: Option<u64>,
+    /// UTF-16 caret position the preview should center on (large documents render a window).
+    around: Option<usize>,
+}
+
+/// Preview rendering from the mirror: same block hashes and .codeblock markup as /api/render,
+/// but no document text crosses the wire. Large documents render a window around the caret,
+/// cut at blank-line boundaries, with moreTop/moreBottom saying where content was cut.
+pub async fn doc_render(State(st): St, req: Request) -> Res {
+    let DocRenderReq { client, rc, seq, around } = body(req).await?;
+    let client = client.unwrap_or_default();
+    if !valid_client(&client) {
+        return Err(ApiError::new(400, "Invalid client id"));
+    }
+    if let Some(seq) = seq {
+        let map_key = rc.filter(|c| !c.is_empty()).unwrap_or_else(|| client.clone());
+        let mut seqs = st.render_seq.lock().unwrap_or_else(|e| e.into_inner());
+        if seqs.len() >= 64 && !seqs.contains_key(&map_key) {
+            seqs.clear();   // bounded memory: a page that keeps creating ids cannot grow this forever
+        }
+        let last = seqs.get(&map_key).copied().unwrap_or(0);
+        if seq <= last {
+            return ok(json!({ "stale": true }));
+        }
+        seqs.insert(map_key, seq);
+    }
+    let sess = session_of(&st, &client)?;
+    let rope = sess.lock.lock().await.rope.clone();
+    let around = around.unwrap_or(0);
+    let rendered = tokio::task::spawn_blocking(move || {
+        let (start, end, more_top, more_bottom) = docsession::render_window(&rope, around);
+        let lo = rope.char_to_byte(start);
+        let hi = rope.char_to_byte(end);
+        let text = rope.get_byte_slice(lo..hi).map(|s| s.to_string()).unwrap_or_default();
+        let blocks = render_blocks(&text);
+        (blocks, start > 0 || end < rope.len_chars(), more_top, more_bottom)
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Preview rendering failed"))?;
+    let blocks: Vec<Value> = rendered
+        .0
+        .into_iter()
+        .map(|(h, html)| json!({ "h": h, "html": html }))
+        .collect();
+    ok(json!({
+        "blocks": blocks,
+        "windowed": rendered.1,
+        "moreTop": rendered.2,
+        "moreBottom": rendered.3,
+    }))
+}
+
+/// The mirror-vs-flushed-baseline diff in CM6 Change format, for createCompareView({ changes }).
+/// Computed on a blocking thread; the page never ships either string to the worker.
+pub async fn doc_diff(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let state = sess.lock.lock().await;
+    let (rope, baseline) = (state.rope.clone(), state.baseline_rope.clone());
+    drop(state);
+    let changes = tokio::task::spawn_blocking(move || docsession::diff_ropes(&baseline, &rope))
+        .await
+        .map_err(|_| ApiError::new(500, "Diff failed"))?;
+    let changes: Vec<[usize; 4]> = changes
+        .into_iter()
+        .map(|c| [c.from_a, c.to_a, c.from_b, c.to_b])
+        .collect();
+    ok(json!({ "changes": changes }))
+}
+
+#[derive(Deserialize, Default)]
+struct DocSaveAsReq {
+    client: Option<String>,
+    path: Option<String>,
+    overwrite: Option<bool>,
+}
+
+/// Serializes the mirror (CRLF re-applied per the session's flag, exactly withEol) and runs the
+/// existing save chain on those bytes. The page never builds the content string. On success the
+/// journal is rotated to a flush marker and the session's flushed baseline becomes the mirror.
+pub async fn doc_flush(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+
+    // snapshot what to write under the lock, then run the save chain without holding it (an
+    // in-flight delta that lands mid-save is simply the next unflushed rev)
+    let (rope, crlf, rev, path, journal) = {
+        let state = sess.lock.lock().await;
+        let path = state.path.clone().ok_or_else(|| {
+            ApiError::new(409, "This document is not linked to a file; Save as… picks a path")
+        })?;
+        (state.rope.clone(), state.crlf, state.rev, path, state.journal.clone())
+    };
+    let rope_at_rev = rope.clone();
+    let bytes = tokio::task::spawn_blocking(move || docsession::rope_to_bytes(&rope, crlf))
+        .await
+        .map_err(|_| ApiError::new(500, "Flush failed"))?;
+    let (path_shown, bytes_written, mtime) = save_bytes(&st, path.clone(), bytes, false, false).await?;
+
+    // rotate the journal to a flush marker and bring the session's flushed baseline in step
+    let client2 = sess.client.clone();
+    let mtime_for_journal = mtime.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let bytes = std::fs::metadata(&path)?.len();
+        docsession::journal_flush_marker(&journal, &client2, Some(path.as_path()), rev, &mtime_for_journal, bytes, crlf)
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Flush failed"))?
+    .map_err(io_err)?;
+    {
+        let mut state = sess.lock.lock().await;
+        // the baseline is the rope that was written; a delta that landed mid-flush keeps the
+        // session dirty (its rev is ahead of flushed_rev and its text ahead of the baseline)
+        state.flushed_rev = state.flushed_rev.max(rev);
+        state.baseline_rope = rope_at_rev;
+        state.base_mtime = mtime.clone();
+        state.base_bytes = bytes_written;
+        state.base_stale = false;
+    }
+    ok(json!({ "ok": true, "path": path_shown, "bytes": bytes_written, "mtime": mtime }))
+}
+
+/// Save As through the session: writes the mirror to the chosen path (same chain, same outside
+/// error shape), then re-keys the session to it — path, journal and flushed baseline.
+pub async fn doc_saveas(State(st): St, req: Request) -> Res {
+    let DocSaveAsReq { client, path, overwrite } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let abs = to_abs(&st, path)?;
+
+    let (rope, crlf, rev) = {
+        let state = sess.lock.lock().await;
+        (state.rope.clone(), state.crlf, state.rev)
+    };
+    let rope_at_rev = rope.clone();
+    let bytes = tokio::task::spawn_blocking(move || docsession::rope_to_bytes(&rope, crlf))
+        .await
+        .map_err(|_| ApiError::new(500, "Save failed"))?;
+    let (path_shown, bytes_written, mtime) = save_bytes(&st, abs.clone(), bytes, true, overwrite.unwrap_or(false)).await?;
+
+    // re-key: the journal moves to the new path; the old one is spent
+    let client2 = sess.client.clone();
+    let old_journal = sess.lock.lock().await.journal.clone();
+    let new_journal = docsession::journal_path(&client2, Some(&abs));
+    let abs_for_state = abs.clone();
+    let mtime_for_journal = mtime.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        docsession::journal_flush_marker(&new_journal, &client2, Some(abs.as_path()), rev, &mtime_for_journal, bytes_written, crlf)?;
+        let _ = std::fs::remove_file(&old_journal);
+        Ok(())
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Save failed"))?
+    .map_err(io_err)?;
+    {
+        let mut state = sess.lock.lock().await;
+        state.path = Some(abs_for_state);
+        state.journal = docsession::journal_path(&client, state.path.as_deref());
+        state.flushed_rev = state.flushed_rev.max(rev);
+        state.baseline_rope = rope_at_rev;
+        state.base_mtime = mtime.clone();
+        state.base_bytes = bytes_written;
+        state.base_stale = false;
+    }
+    ok(json!({ "ok": true, "path": path_shown, "bytes": bytes_written, "mtime": mtime }))
 }
 
 /// Anything under /api/ that is not a known route.

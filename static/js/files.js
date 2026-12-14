@@ -7,32 +7,29 @@
 const withEol = (text) => (crlf ? text.replace(/\n/g, '\r\n') : text);
 
 function markSaved() {
-  dirty = bigMode ? false : lfText(ed.getValue()) !== baseline;   // text typed during the save stays Unsaved
+  // With the helper, the flush wrote the mirror; anything typed since stays Unsaved (the
+  // debounced doc/dirty check corrects the chip within a second).
+  dirty = serverRoot ? false : (hugeMode ? false : lfText(ed.getValue()) !== baseline);
   showLink();
   const where = link ? fullPath(link.path) : '';
   setStatus(`Saved to ${where} at ${clock()}`);
 }
 
-async function writeLinked(text) {
+async function writeLinked() {
   let data = null;
-  try { data = await api('/api/save', { path: link.path, content: text }); }
+  try { data = await api('/api/doc/flush', { client: clientId() }); }
   catch (err) {
-    if (err.data && err.data.outside) { askAllow(link.path, () => writeLinked(text)); return; }
+    if (err.data && err.data.outside) { askAllow(link.path, () => writeLinked()); return; }
     throw err;
   }
-  if (bigMode) {
-    // The file on disk now holds exactly this text; keep the (large) baseline in memory so Compare
-    // refreshes without re-reading it. A big-file Save in Compare recomputes through the worker.
-    baseline = lfText(text);
-    baselineMtime = data.mtime || null;
-    if (app.dataset.view === 'compare') refreshCompare();
-  } else {
-    setBaseline(lfText(text), data.mtime || null);
-  }
+  // The file on disk now holds the mirror; Compare re-reads the baseline lazily.
+  baseline = null;
+  baselineMtime = data.mtime || null;
+  if (app.dataset.view === 'compare') refreshCompare();
   markSaved();
 }
 
-async function saveAsServer(text) {
+async function saveAsServer() {
   let wanted, overwrite = false;
   if (dialogOpen) return;
   dialogOpen = true;
@@ -49,24 +46,22 @@ async function saveAsServer(text) {
   } finally { dialogOpen = false; }
   let data;
   try {
-    data = await api('/api/saveas', { path: wanted, content: text, overwrite });
+    data = await api('/api/doc/saveas', { client: clientId(), path: wanted, overwrite });
   } catch (err) {
     if (err.status !== 409) throw err;
     if (!(await askYesNo('Overwrite file?', `${err.data.path} already exists. Overwrite it?`, 'Overwrite'))) return;
-    data = await api('/api/saveas', { path: wanted, content: text, overwrite: true });
+    data = await api('/api/doc/saveas', { client: clientId(), path: wanted, overwrite: true });
   }
   link = { kind: 'server', path: data.path, name: baseName(data.path) };
   setDocExt(extOf(link.name)); render();
   nameInput.value = stripExt(link.name);
   fitName();
   store.set(KEYS.name, nameInput.value);
-  if (bigMode) {
-    baseline = lfText(text);
-    baselineMtime = data.mtime || null;
-    if (app.dataset.view === 'compare') refreshCompare();
-  } else {
-    setBaseline(lfText(text), data.mtime || null);
-  }
+  // The session was re-keyed to the new path on the helper side; follow it here.
+  if (docSession) docSession.path = data.path;
+  baseline = null;
+  baselineMtime = data.mtime || null;
+  if (app.dataset.view === 'compare') refreshCompare();
   setDocReadonly(false);   // the new file holds this text, so it is editable
   markSaved();
 }
@@ -92,15 +87,22 @@ async function saveMd(saveAs = false) {
   }
   saving = true;
   try {
-    const text = withEol(ed.getValue());
     try {
-      if (link && !saveAs) return await writeLinked(text);
-      if (serverRoot) return await saveAsServer(text);
+      if (link && !saveAs) {
+        // the flush serializes the helper's mirror: every edit must be in it first
+        await syncSessionForSave();
+        return await writeLinked();
+      }
+      if (serverRoot) {
+        await syncSessionForSave();
+        return await saveAsServer();
+      }
     } catch (err) {
       console.error('Save failed:', err);
       setStatus(`Could not save: ${err.message || err}`, true);
       return; // never fall back to a silent download after a real error
     }
+    const text = withEol(ed.getValue());
     download(safeName() + '.' + docExt, text, codeLang ? 'text/plain;charset=utf-8' : 'text/markdown;charset=utf-8');
     setStatus(
       'Not linked to a file, so a copy was downloaded. Click the "Not linked" chip to see how to enable Save in place.',
@@ -288,17 +290,21 @@ function loadOptionsFor(meta, text) {
 async function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded = false, openedCrlf = false, meta = null, flags = null) {
   pauseCursorTracking();
   link = newLink;
-  baseline = newLink && !alreadyLoaded && original.length < BIG_LIMIT ? lfText(original) : null;
+  // The session mirror is already LF-normalized; with the helper, `meta.dirty` says whether the
+  // journal resumed unflushed edits (baseline unknown until Compare reads the disk copy).
+  baseline = serverRoot
+    ? (meta && meta.dirty ? null : lfText(original))
+    : (newLink && !alreadyLoaded && original.length < BIG_LIMIT ? lfText(original) : null);
   baselineMtime = mtime;
   setDocExt(extOf(fileName));
-  crlf = alreadyLoaded ? openedCrlf : /\r\n/.test(original);
+  crlf = serverRoot ? !!(meta && meta.crlf) : (alreadyLoaded ? openedCrlf : /\r\n/.test(original));
   dirty = false;
   // Fresh document: fresh undo history (the wrapper's loadDocument), language re-detected from the name.
   // For the big path, `original` is the text the chunked reader assembled. Drop any cached history
   // from the previous document so a reload cannot bring it back.
   ed.loadDocument(original.replace(/^\uFEFF/, ''), fileName, loadOptionsFor(meta, original));
   store.set(KEYS.state, '');
-  setBigMode(ed.view.state.doc.length >= BIG_LIMIT);
+  setHugeMode(ed.view.state.doc.length >= BIG_LIMIT);
   setDocReadonly(!!(flags && flags.readonly), (flags && flags.reason) || '');
   nameInput.value = stripExt(fileName);
   fitName();
@@ -323,11 +329,27 @@ async function applyDocument(original, fileName, newLink, mtime = null, alreadyL
 
 let openToken = 0;
 
+// Opens a file through this tab's document session: doc/open builds (or resumes) the mirror on
+// the helper, then the text comes back in chunks through /api/doc/text. The previous document's
+// session is kept until the new one exists, so a failed open never loses the old draft.
 async function openDocument(path) {
   const token = ++openToken;
   app.dataset.busy = 'false';
-  const meta = await api('/api/filemeta', { path }, 8000);
+  sessionBusy = true;
+  const prevPath = docSession ? docSession.path : null;   // canonical form (what doc/open echoed)
+  let meta;
+  try {
+    // Reopening a path resumes its journal (the draft is never silently discarded); the
+    // same-file case is short-circuited in openHandedOver before this can run.
+    meta = await openDocSession(path);
+  } catch (err) {
+    sessionBusy = false;
+    throw err;
+  }
+  sessionBusy = false;
   if (token !== openToken) return;
+  deltaPending = null;                          // bursts of the previous document are void
+  if (prevPath && fullPath(prevPath) !== fullPath(path)) closeDocSession(prevPath);
   const newLink = { kind: 'server', path: meta.path, name: meta.name };
   if (meta.bytes >= BIG_LIMIT) {
     // Establish the real file mode before any source is shown: .log opens as log, never as the
@@ -340,12 +362,12 @@ async function openDocument(path) {
     setStatus(`Preparing ${meta.name}…`);
     try {
       await new Promise((resolve) => requestAnimationFrame(resolve));
-      const loaded = await readDocumentIncrementally(path, meta);   // chunked /api/readrange
+      const text = await readSessionText(meta, meta.bytes);   // chunked /api/doc/text
       if (token !== openToken) return;
       // One frame with the finished text ready, then a single loadDocument swap.
       setStatus(`Preparing ${meta.name}…`);
       await new Promise((resolve) => requestAnimationFrame(resolve));
-      await applyDocument(loaded.text, meta.name, newLink, meta.mtime || null, true, loaded.crlf, meta, loaded);
+      await applyDocument(text, meta.name, newLink, meta.mtime || null, true, meta.crlf, meta, meta);
     } finally {
       if (token === openToken) {
         app.dataset.busy = 'false';
@@ -353,9 +375,9 @@ async function openDocument(path) {
       }
     }
   } else {
-    const rd = await api('/api/read', { path }, 8000);
+    const text = await readSessionText(meta, meta.bytes);
     if (token !== openToken) return;
-    await applyDocument(rd.content, meta.name, newLink, meta.mtime || null, false, false, meta, rd);
+    await applyDocument(text, meta.name, newLink, meta.mtime || null, true, meta.crlf, meta, meta);
   }
 }
 

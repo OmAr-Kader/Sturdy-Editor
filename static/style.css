@@ -169,8 +169,6 @@ button, select, input { font: inherit; color: inherit; }
 [data-view="preview"] .panes { grid-template-columns: 1fr; }
 [data-view="preview"] .pane-edit { display: none; }
 /* Large files: no Markdown preview (the rendered DOM would be huge); the editor spans the pane. */
-[data-large] .panes { grid-template-columns: 1fr; }
-[data-large] .pane-preview { display: none; }
 
 /* ---------- Editor (CodeMirror 6) ----------
    The wrapper's "app" theme already colours the editor through the CSS variables above (text,
@@ -242,6 +240,10 @@ button, select, input { font: inherit; color: inherit; }
 .pane-compare { display: none; overflow: hidden; background: var(--panel); }
 #cmp { position: absolute; inset: 0; }
 #cmp .cm-mergeView { height: 100%; }
+#cmp .cm-mergeView .cm-mergeViewEditors { min-height: 100%; }
+#cmp .cm-mergeView .cm-mergeViewEditor { display: flex; flex-direction: column; }
+#cmp .cm-mergeView .cm-mergeViewEditor > .cm-editor { flex: 1 1 auto; }
+#cmp .cm-mergeView .cm-scroller { flex: 1 1 auto; }
 #cmp .cm-editor { background: var(--panel); color: var(--text); }
 #cmp .cm-editor.cm-focused { outline: none; }
 #cmp .cm-scroller {
@@ -306,6 +308,15 @@ button, select, input { font: inherit; color: inherit; }
   overflow-wrap: anywhere;
 }
 .prose > :first-child { margin-top: 0; }
+/* Quiet "…" marker at a cut edge of a windowed preview (large documents follow the caret). */
+.preview-edge {
+  text-align: center;
+  color: var(--muted);
+  font: 600 18px/1 system-ui, sans-serif;
+  letter-spacing: .35em;
+  padding: 10px 0 14px;
+  user-select: none;
+}
 .prose h1, .prose h2, .prose h3, .prose h4, .prose h5, .prose h6 {
   font-family: var(--ui);
   line-height: 1.25;

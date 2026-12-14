@@ -47,11 +47,25 @@ const TAB = (new URLSearchParams(location.search).get('tab') || '').replace(/[^\
 // ignores (and drops) history left by the previous run.
 const SESSION = (new URLSearchParams(location.search).get('session') || '').replace(/[^\w-]/g, '');
 const tk = (k) => (TAB ? `${k}.${TAB}` : k);
-const KEYS = { doc: tk('sturdyEditor.doc'), name: tk('sturdyEditor.name'), theme: 'sturdyEditor.theme', view: tk('sturdyEditor.view'), link: tk('sturdyEditor.link'), dirty: tk('sturdyEditor.dirty'), docOf: tk('sturdyEditor.docOf'), ext: tk('sturdyEditor.ext'), lineno: tk('sturdyEditor.lineno'), state: tk('sturdyEditor.state') };
+const KEYS = { doc: tk('sturdyEditor.doc'), name: tk('sturdyEditor.name'), theme: 'sturdyEditor.theme', view: tk('sturdyEditor.view'), link: tk('sturdyEditor.link'), dirty: tk('sturdyEditor.dirty'), docOf: tk('sturdyEditor.docOf'), ext: tk('sturdyEditor.ext'), lineno: tk('sturdyEditor.lineno'), state: tk('sturdyEditor.state'), client: tk('sturdyEditor.client') };
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); return true; } catch (e) { return false; } },
 };
+
+// This tab's session id, generated once and kept in localStorage: it identifies the document
+// session (and its journal on the helper) across reloads, tab suspension and helper restarts.
+let clientIdCache = null;
+function clientId() {
+  if (!clientIdCache) {
+    clientIdCache = store.get(KEYS.client);
+    if (!clientIdCache) {
+      clientIdCache = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      store.set(KEYS.client, clientIdCache);
+    }
+  }
+  return clientIdCache;
+}
 
 const FENCE = '`'.repeat(3);
 

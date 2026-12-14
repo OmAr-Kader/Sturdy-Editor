@@ -49,11 +49,13 @@ async function updateStats() {
   const doc = ed.view.state.doc;
   const chars = doc.length;
   const lines = doc.lines;
-  if (bigMode) {
-    statsEl.textContent = `${chars.toLocaleString()} chars · ${lines.toLocaleString()} lines · large-file mode`;
+  if (hugeMode && !serverRoot) {
+    // counting words locally would serialize the whole document; the helper does it when present
+    statsEl.textContent = `${chars.toLocaleString()} chars · ${lines.toLocaleString()} lines`;
     return;
   }
-  if (!serverRoot) {
+  if (!serverRoot || !docSession) {
+    // no helper, or no session yet (a fresh document opens its session at the first edit)
     paintStats(localWords(), chars, lines);
     return;
   }
@@ -61,7 +63,8 @@ async function updateStats() {
   if (statsCtl) statsCtl.abort();
   const ctl = statsCtl = new AbortController();
   try {
-    const r = await api('/api/stats', { text: doc.toString() }, 5000, ctl);
+    // counted on the helper, from the mirror — no doc.toString() on the main thread
+    const r = await api('/api/doc/stats', { client: clientId() }, 5000, ctl);
     if (seq === statsSeq) paintStats(r.words, chars, lines);
   } catch (err) {
     // A transient helper failure must never blank the status line; count locally for this tick.
@@ -75,10 +78,18 @@ let saveTimer = 0;
 function scheduleSave() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    // localStorage synchronously copies strings into WebKit's storage process. Avoid that multi-MB
-    // copy after every edit; linked large files remain recoverable from disk and keep dirty state.
-    const docOk = bigMode ? store.set(KEYS.doc, '') : store.set(KEYS.doc, ed.getValue());
-    const ok = docOk && store.set(KEYS.name, nameInput.value) && store.set(KEYS.docOf, linkId());
+    // With the helper, the journal on the helper side IS the draft (durable per keystroke):
+    // only the tiny keys are cached here. localStorage synchronously copies strings into
+    // WebKit's storage process, so a multi-MB document must never go through it.
+    let docOk = true;
+    if (serverRoot) {
+      store.set(KEYS.doc, '');
+      store.set(KEYS.docOf, '');
+    } else {
+      docOk = hugeMode ? store.set(KEYS.doc, '') : store.set(KEYS.doc, ed.getValue());
+      docOk = docOk && store.set(KEYS.docOf, linkId());
+    }
+    const ok = docOk && store.set(KEYS.name, nameInput.value);
     cacheMsg = ok ? 'cached ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'cache unavailable';
     renderStatus();
   }, 1500);
@@ -87,20 +98,35 @@ function scheduleSave() {
 let dirtyCheckTimer = 0;
 function scheduleDirtyCheck() {
   clearTimeout(dirtyCheckTimer);
-  dirtyCheckTimer = setTimeout(() => {
-    // Unsaved = differs from the file on disk (baseline); without a known disk copy any edit counts.
-    const d = bigMode ? true : (link && baseline !== null ? lfText(ed.getValue()) !== baseline : true);
-    if (d !== dirty) { dirty = d; showLink(); }
+  dirtyCheckTimer = setTimeout(async () => {
+    if (!serverRoot) {
+      // Unsaved = differs from the file on disk (baseline); without a known disk copy any edit counts.
+      const d = hugeMode ? true : (link && baseline !== null ? lfText(ed.getValue()) !== baseline : true);
+      if (d !== dirty) { dirty = d; showLink(); }
+      return;
+    }
+    try {
+      // Unsaved = the mirror differs from the flushed baseline — content-compared on the helper,
+      // so undoing back to the original clears it. No whole-document work on the main thread.
+      if (!docSession) return;   // a fresh document has no session until the first edit
+      const r = await api('/api/doc/dirty', { client: clientId() }, 5000);
+      if (typeof r.dirty === 'boolean' && r.dirty !== dirty) { dirty = r.dirty; showLink(); }
+    } catch (err) { /* keep the current state */ }
   }, 1000);
 }
 
 // One pipeline for every document change, wherever it was typed (the editor or the editable side of
 // Compare — the mirror in compare.js replays compare edits through the main editor's onChange).
 function documentEdited(info) {
-  if (info && typeof info.documentLength === 'number') bigTextLength = info.documentLength;
   // Typing must not wait on a full-document comparison: mark Unsaved now and do the exact
   // "back to clean" check once the user pauses.
   if (!dirty) { dirty = true; showLink(); }
+  // Durability is immediate: the delta goes out now (composed with anything still waiting),
+  // and the helper fsyncs it to the journal before acking. No timer sits between a keystroke
+  // and durable storage.
+  if (serverRoot && info && info.update && info.update.changes) {
+    sendDelta(info.update.changes, info.documentLength);
+  }
   scheduleRender();
   scheduleSave();
   scheduleStats();
@@ -129,6 +155,9 @@ nameInput.addEventListener('input', () => {
     link = null;
     showLink();
     setStatus('Renamed — the next Save asks where to put the file');
+    // The draft journal must follow the now-unlinked document (a reload resumes the unlinked
+    // session, not the old file's).
+    if (serverRoot) rekeyDocSession(null);
   }
 });
 

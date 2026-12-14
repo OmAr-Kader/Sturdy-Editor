@@ -231,6 +231,7 @@ function setMediaContext(dir, on) {
   mediaBase = dir; mediaOn = on;
   previewBlocks = [];       // cached block nodes hold URLs for the old folder
   preview.replaceChildren();
+  clearPreviewEdges();
   scheduleRender();
 }
 
@@ -271,25 +272,71 @@ function applyPreviewBlocks(blocks) {
   for (let i = start; i < oldEnd; i++) prev[i].nodes.forEach((n) => n.remove());
   enhance(frag);                 // wrap code/media before the nodes become visible
   if (anchor) preview.insertBefore(frag, anchor);
+  else if (previewEdgeBottom) preview.insertBefore(frag, previewEdgeBottom);
   else preview.appendChild(frag);
   activateMedia(preview);        // start loads only once attached (WebKit drops earlier ones)
   previewBlocks = prev.slice(0, start).concat(added, prev.slice(oldEnd));
 }
 
+/* The quiet "…" markers shown when a large document's preview is windowed around the caret. */
+let previewEdgeTop = null, previewEdgeBottom = null;
+function previewEdge(which) {
+  const edge = document.createElement('div');
+  edge.className = 'preview-edge';
+  edge.textContent = '…';
+  edge.title = which === 'top'
+    ? 'Earlier content is not shown while the preview follows the caret'
+    : 'Later content is not shown while the preview follows the caret';
+  return edge;
+}
+function setPreviewEdges(top, bottom) {
+  if (top && !previewEdgeTop) {
+    previewEdgeTop = previewEdge('top');
+    preview.prepend(previewEdgeTop);
+  } else if (!top && previewEdgeTop) {
+    previewEdgeTop.remove();
+    previewEdgeTop = null;
+  }
+  if (bottom && !previewEdgeBottom) {
+    previewEdgeBottom = previewEdge('bottom');
+    preview.appendChild(previewEdgeBottom);
+  } else if (!bottom && previewEdgeBottom) {
+    previewEdgeBottom.remove();
+    previewEdgeBottom = null;
+  }
+}
+function clearPreviewEdges() {
+  previewEdgeTop = null;
+  previewEdgeBottom = null;   // the nodes themselves are gone with the pane's content
+}
+
 let previewSeq = 0;
-async function renderPreview(src) {
-  if (bigMode) return;
+async function renderPreview() {
   const seq = ++previewSeq;
   try {
-    const r = await api('/api/render', { text: src, client: previewClient, seq }, 20000);
-    if (seq !== previewSeq || bigMode || r.stale) return;
+    let r;
+    if (serverRoot && docSession) {
+      // rendered on the helper, from the mirror: no document text crosses the wire. `around`
+      // is the caret, so a large document renders the window around it. `rc` is a per-loads
+      // render id: the stale map must restart with the page, like /api/render's client does.
+      const view = cursorView();
+      const around = view ? view.state.selection.main.head : 0;
+      r = await api('/api/doc/render', { client: clientId(), rc: previewClient, seq, around }, 20000);
+    } else {
+      // no session yet (a fresh document opens its session at the first edit) or no helper:
+      // render the text directly, exactly like before.
+      r = await api('/api/render', { text: ed.view.state.doc.toString(), client: previewClient, seq }, 20000);
+    }
+    if (seq !== previewSeq || r.stale) return;
     if (!Array.isArray(r.blocks)) {
       preview.innerHTML = r.html || '';
       previewBlocks = [];
+      clearPreviewEdges();
       enhance(preview);
       activateMedia(preview);
       return;
     }
+    setPreviewEdges(!!r.moreTop, !!r.moreBottom);
     applyPreviewBlocks(r.blocks);
   } catch (err) {
     if (seq === previewSeq) setStatus(`Preview failed: ${err.message}`, true);
@@ -299,11 +346,11 @@ async function renderPreview(src) {
 function render() {
   if (!previewVisible()) { previewStale = true; return; }
   previewStale = false;
-  renderPreview(ed.view.state.doc.toString());
+  renderPreview();
 }
 
 function previewVisible() {
-  return !codeLang && !bigMode && (app.dataset.view === 'split' || app.dataset.view === 'preview');
+  return !codeLang && (app.dataset.view === 'split' || app.dataset.view === 'preview');
 }
 
 let renderTimer = 0;

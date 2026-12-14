@@ -98,12 +98,285 @@ async function restoreLink() {
   if (meta && meta.kind === 'server' && meta.path && isAbs(meta.path)) {
     link = { kind: 'server', path: meta.path, name: baseName(meta.path) };
   }
-  // The cached text must belong to exactly this link, otherwise Save could overwrite the wrong file.
-  if (link && store.get(KEYS.docOf) !== linkId()) link = null;
+  // The cached text must belong to exactly this link, otherwise Save could overwrite the wrong
+  // file. Only a no-server draft (kept in localStorage) can mismatch: with the helper, the
+  // journal on the helper side is the draft and always belongs to its own path.
+  if (link && !serverLikely() && store.get(KEYS.doc) && store.get(KEYS.docOf) !== linkId()) link = null;
   dirty = link ? store.get(KEYS.dirty) === '1' : false;
   persistedLink = link;
   persistReady = true;
   showLink();
+}
+
+/* ---------- Document session: the journal on the helper is the draft ----------
+   One live mirror per tab (see docsession.rs), fed by small per-keystroke deltas. A delta is
+   durable the moment the helper acks it (journal + fsync) — there is no debounce timer
+   between typing and durable storage. One request is in flight at a time; bursts typed while
+   a request is out are composed (ChangeSet.compose) and sent on ack. Any problem answers
+   { resync } and the session is reopened — the journal recovers everything acked, so a resync
+   never loses content the page still shows. */
+let docSession = null;        // { rev, path: link path or null, alive, mirrorLen } — null until first open
+let lastAckedRev = null;      // the rev the page doc is known to match (deltas compose from here)
+let deltaPending = null;      // { cs: composed ChangeSet, len: post-change UTF-16 length }
+let deltaSending = false;     // one in-flight /api/doc/delta
+let deltaBaseUnknown = false; // the page doc may differ from the mirror: the next delta is a full replace
+let sessionRetryTimer = 0;
+let sessionBusy = false;      // a session is being swapped (open/rekey): hold new sends
+
+const serverLikely = () => /^(https?|mdeditor):$/.test(location.protocol);
+const DELTA_HEADERS = { 'Content-Type': 'application/json', 'X-MD-Editor': '1' };
+
+function sessionPath() {
+  if (docSession) return docSession.path;
+  return link && link.kind === 'server' ? link.path : null;
+}
+
+async function openDocSession(path, opts = {}) {
+  const r = await api('/api/doc/open', { client: clientId(), path: path || undefined, fresh: opts.fresh ? true : undefined }, 15000);
+  // r.path is the canonical form the helper echoes (relative to the root, or absolute outside it)
+  docSession = { rev: r.rev || 0, path: r.path || null, alive: true, mirrorLen: null };
+  lastAckedRev = typeof r.rev === 'number' ? r.rev : null;
+  deltaBaseUnknown = false;
+  return r;
+}
+
+function markSessionDead() {
+  if (docSession) docSession.alive = false;
+}
+
+function scheduleSessionRetry() {
+  clearTimeout(sessionRetryTimer);
+  sessionRetryTimer = setTimeout(() => { pumpDelta(); }, 5000);
+}
+
+// Reopens a dead session. The journal recovers every acked edit, so when the recovered rev
+// still matches what the page composes from, the pending burst simply continues. Otherwise the
+// base moved (helper restarted on an older journal, file changed externally): the page doc is
+// authoritative and the next delta replaces the mirror wholesale.
+async function reopenDocSession() {
+  const path = sessionPath();
+  const wasUnknown = deltaBaseUnknown;
+  const prevAcked = lastAckedRev;   // capture before openDocSession overwrites it
+  let r;
+  try {
+    r = await openDocSession(path);
+  } catch (err) {
+    markSessionDead();
+    scheduleSessionRetry();
+    return false;
+  }
+  if (wasUnknown || prevAcked === null || r.rev !== prevAcked) {
+    // The base moved (helper restarted on an older journal, file changed externally, or the
+    // page doc was never synced): compare and reconcile — the page doc wins.
+    try {
+      const mirror = await readSessionText(null, 0);
+      docSession.mirrorLen = mirror.length;
+      deltaPending = null;
+      deltaBaseUnknown = true;
+    } catch (err) {
+      markSessionDead();
+      scheduleSessionRetry();
+      return false;
+    }
+  }
+  return true;
+}
+
+// Re-reads the file from disk into the session's flushed baseline (Compare's reload does this),
+// then reconciles the mirror with the page doc if the recovery moved.
+async function resyncDocSession() {
+  if (!serverRoot || !docSession) return;
+  sessionBusy = true;
+  const wasUnknown = deltaBaseUnknown;
+  const prevAcked = lastAckedRev;
+  try {
+    const r = await openDocSession(sessionPath());
+    if (wasUnknown || prevAcked === null || r.rev !== prevAcked) {
+      const mirror = await readSessionText(null, 0);
+      docSession.mirrorLen = mirror.length;
+      deltaPending = null;
+      deltaBaseUnknown = true;
+    }
+  } catch (err) {
+    markSessionDead();
+    scheduleSessionRetry();
+  } finally {
+    sessionBusy = false;
+  }
+  pumpDelta();
+}
+
+// Waits (bounded) until every pending edit has been acked, so server-side views (Compare's
+// initial diff) see exactly the document the page shows.
+async function drainDelta() {
+  const deadline = Date.now() + 3000;
+  while ((deltaPending || deltaSending || deltaBaseUnknown) && Date.now() < deadline) {
+    pumpDelta();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+}
+
+// Brings the mirror in step with the page doc (reopens a dead session, sends every pending
+// edit) so a Save writes exactly what the user sees.
+async function syncSessionForSave() {
+  if (!serverRoot) return;
+  await drainDelta();
+  if (!docSession || !docSession.alive) {
+    await reopenDocSession();
+    await drainDelta();
+  }
+}
+
+function sendDelta(changes, postLen) {
+  if (!serverRoot) return;
+  deltaPending = deltaPending ? { cs: deltaPending.cs.compose(changes), len: postLen } : { cs: changes, len: postLen };
+  pumpDelta();
+}
+
+async function pumpDelta() {
+  if (deltaSending || sessionBusy || (!deltaPending && !deltaBaseUnknown)) return;
+  if (!docSession || !docSession.alive) {
+    if (!(await reopenDocSession())) return;
+    if (!deltaPending && !deltaBaseUnknown) return;
+  }
+  deltaSending = true;
+  const sess = docSession;
+  let burst = null;
+  try {
+    let edits, len;
+    if (deltaBaseUnknown) {
+      // The mirror and the page doc diverged (fresh document, recovered history): one full
+      // replace makes them identical again. This is not the typing path.
+      const text = ed.view.state.doc.toString();
+      edits = [{ from: 0, to: sess.mirrorLen || 0, insert: text }];
+      len = text.length;
+    } else {
+      burst = deltaPending;
+      deltaPending = null;
+      edits = [];
+      burst.cs.iterChanges((fromA, toA, fromB, toB, inserted) => {
+        edits.push({ from: fromA, to: toA, insert: inserted.toString() });
+      });
+      len = burst.len;
+    }
+    const res = await fetch('/api/doc/delta', {
+      method: 'POST',
+      headers: DELTA_HEADERS,
+      body: JSON.stringify({ client: clientId(), rev: sess.rev, edits, len }),
+      keepalive: true,
+    });
+    const r = await res.json().catch(() => null);
+    if (r && typeof r.rev === 'number') {
+      sess.rev = r.rev;
+      sess.mirrorLen = len;
+      deltaBaseUnknown = false;
+      lastAckedRev = r.rev;
+      if (deltaPending || deltaBaseUnknown) pumpDelta();
+    } else {
+      sessionDeltaFailed(burst);
+    }
+  } catch (err) {
+    sessionDeltaFailed(burst);
+  } finally {
+    deltaSending = false;
+  }
+}
+
+function sessionDeltaFailed(burst) {
+  // Put the burst back (oldest first); the mirror was not touched, so it still applies after
+  // the session reopens. The retry timer and the next keystroke both pump again.
+  if (burst && deltaPending) deltaPending = { cs: burst.cs.compose(deltaPending.cs), len: deltaPending.len };
+  else if (burst) deltaPending = burst;
+  markSessionDead();
+  scheduleSessionRetry();
+}
+
+// Tab suspension / pagehide: the burst in flight is already durable-bound (keepalive); send
+// the rest against the rev that request will ack. If the prediction is wrong, the next boot's
+// reconcile heals it — nothing acked is ever lost.
+function flushDeltaForSuspension() {
+  if (!deltaPending || !docSession || !docSession.alive) return;
+  if (!deltaSending) { pumpDelta(); return; }
+  const burst = deltaPending;
+  deltaPending = null;
+  const edits = [];
+  burst.cs.iterChanges((fromA, toA, fromB, toB, inserted) => {
+    edits.push({ from: fromA, to: toA, insert: inserted.toString() });
+  });
+  fetch('/api/doc/delta', {
+    method: 'POST',
+    headers: DELTA_HEADERS,
+    body: JSON.stringify({ client: clientId(), rev: docSession.rev + 1, edits, len: burst.len }),
+    keepalive: true,
+  }).catch(() => {});
+  docSession.rev += 1;   // optimistic: a mismatch resyncs and the next open reconciles
+  docSession.mirrorLen = burst.len;
+  lastAckedRev = docSession.rev;
+}
+
+// Caches the whole mirror in the journal (the helper writes its own copy; no text crosses the
+// wire). No file on disk is written — the file only ever changes through an explicit Save.
+function fireDocSnapshot() {
+  if (!docSession || !docSession.alive) return;
+  try {
+    fetch('/api/doc/snapshot', {
+      method: 'POST',
+      headers: DELTA_HEADERS,
+      body: JSON.stringify({ client: clientId() }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch (e) { /* ignore */ }
+}
+
+// Ends this tab's session for `path` (or the current one). Called when a different document
+// is opened in the same tab: the previous document's draft journal must not linger.
+function closeDocSession(path) {
+  if (!docSession && !path) return;
+  try {
+    fetch('/api/doc/close', {
+      method: 'POST',
+      headers: DELTA_HEADERS,
+      body: JSON.stringify({ client: clientId(), path: path || sessionPath() || undefined }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch (e) { /* ignore */ }
+  if (!path || docSession === null || (docSession && docSession.path === path)) {
+    docSession = null;
+    lastAckedRev = null;
+    deltaPending = null;
+    deltaBaseUnknown = false;
+    clearTimeout(sessionRetryTimer);
+  }
+}
+
+// Points this tab's session at a different document: after a Save re-keyed the file, a Save As
+// chose a new path, or a rename unlinked the document. With `savedLf` (the LF text a Save just
+// wrote) the new mirror is known exactly; otherwise the mirror comes from the journal and is
+// compared — either way, the page doc wins and the next delta says so wholesale if they differ.
+async function rekeyDocSession(newPath, savedLf) {
+  sessionBusy = true;
+  const prevPath = docSession ? docSession.path : null;
+  try {
+    // An unlinked draft's journal is spent once its text is in the saved file.
+    if (prevPath === null && docSession && newPath) closeDocSession();
+    await openDocSession(newPath);
+    deltaPending = null;
+    if (typeof savedLf === 'string') {
+      docSession.mirrorLen = savedLf.length;
+      if (ed.view.state.doc.toString() !== savedLf) deltaBaseUnknown = true;
+    } else {
+      const mirror = await readSessionText(null, 0);
+      if (ed.view.state.doc.toString() !== mirror) deltaBaseUnknown = true;
+    }
+    // the previous document's journal must not linger; its draft is this session's now
+    if (prevPath && prevPath !== docSession.path) closeDocSession(prevPath);
+  } catch (err) {
+    markSessionDead();
+    scheduleSessionRetry();
+  } finally {
+    sessionBusy = false;
+  }
+  pumpDelta();
 }
 
 async function api(url, body, timeoutMs = 0, outerCtl = null) {
@@ -136,17 +409,8 @@ async function detectServer() {
     serverRoot = null;
   }
   updateStats();   // switch from the boot-time local count to the helper once it is known
-  // a restored server link must still point at a readable file (server restart / moved file)
-  if (link && link.kind === 'server' && serverRoot) {
-    try {
-      const meta = await api('/api/filemeta', { path: link.path }, 8000);
-      if (meta.readonly) setDocReadonly(true, meta.reason);
-    }
-    catch (e) {
-      if (e.data && e.data.outside) { const lp = link.path; showLink(); askAllow(lp, async () => {}); return; }
-      if (e.status) { link = null; dirty = false; setStatus(`Previous link was dropped: ${e.message}`, true); }
-    }
-  }
+  // A restored link's readability, permission and size are checked when the session opens
+  // (restoreSessionDraft / openDocument), which also enforces the larger open limit.
   showLink();
   if (!link && !serverRoot) openDiag(true);
 }

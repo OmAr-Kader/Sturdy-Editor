@@ -1263,6 +1263,15 @@ export function cancelDiff() {
 }
 
 /**
+ * Build `Change` instances from plain `[fromA, toA, fromB, toB]` quadruples — the shape the
+ * MD Editor helper's /api/doc/diff returns — for `createCompareView({ changes })`.
+ * MD Editor addition.
+ */
+export function diffChanges(pairs) {
+  return (pairs || []).map(([fromA, toA, fromB, toB]) => new Change(fromA, toA, fromB, toB));
+}
+
+/**
  * Compute a diff between two documents in a Web Worker.
  *
  * Only the most recent call is kept. Starting a new call, or calling

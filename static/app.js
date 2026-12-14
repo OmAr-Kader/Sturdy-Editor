@@ -5,21 +5,45 @@
 'use strict';
 
 /* ---------- File handed over by Sturdy Editor.app (opened with ?open) ---------- */
+// The sample placeholder must never stand in for a file that failed to open.
+function clearSampleIfShowing() {
+  const sample = $('#sample').textContent.replace(/^\n/, '');
+  if (!link && ed && ed.getValue() === sample) ed.loadDocument('', editorFilename());
+}
+
 async function openHandedOver(file) {
   let r;
   try {
     if (file) {
       const name = baseName(file);
+      // The app handing back the file this tab already shows (tab resume / relaunch): the
+      // document is already loaded from its session — opening it again would ask a nonsense
+      // "Unsaved changes?" question and discard the journal. Nothing to do.
+      if (link && docSession && docSession.alive && fullPath(link.path) === fullPath(file)) {
+        ed.focus();
+        return;
+      }
       if (dirty && link && !(await askYesNo('Unsaved changes', `You have unsaved changes in ${link.name}.\nOpen ${name} anyway?`, 'Open anyway'))) return;
       await openDocument(file);
       return;
     }
     r = await api('/api/last', {}, 8000);
   }
-  catch (err) { setStatus(`Could not open the file from Sturdy Editor: ${err.message}`, true); return; }
-  if (!r.path) { setStatus('Sturdy Editor did not hand over a file', true); return; }
-  if (dirty && link && !(await askYesNo('Unsaved changes', `You have unsaved changes in ${link.name}.\nOpen ${r.name} anyway?`, 'Open anyway'))) return;
-  await applyDocument(r.content, r.name, { kind: 'server', path: r.path, name: r.name }, r.mtime || null, false, false, r, r);
+  catch (err) {
+    clearSampleIfShowing();
+    setStatus(`Could not open the file from Sturdy Editor: ${err.message}`, true);
+    return;
+  }
+  if (!file && !r.path) { setStatus('Sturdy Editor did not hand over a file', true); return; }
+  if (!file) {
+    // the last handed-over file: if it is the one this tab already shows, there is nothing to do
+    if (link && docSession && docSession.alive && fullPath(link.path) === fullPath(r.path)) {
+      ed.focus();
+      return;
+    }
+    if (dirty && link && !(await askYesNo('Unsaved changes', `You have unsaved changes in ${link.name}.\nOpen ${r.name} anyway?`, 'Open anyway'))) return;
+    await openDocument(r.path);
+  }
 }
 async function openLastFromLauncher() {
   const file = new URLSearchParams(location.search).get('file');   // set per tab by Sturdy Editor.app
@@ -28,17 +52,29 @@ async function openLastFromLauncher() {
   return openHandedOver(file);
 }
 
-// Sturdy Editor.app suspends background tabs (frees their web process); it calls this first so the
-// debounced draft save cannot be lost. The draft and this launch's undo history are cached.
+// Sturdy Editor.app suspends background tabs (frees their web process); it calls this first so
+// nothing typed in this tab is lost. With the helper, the journal is the durability point: the
+// pending delta is sent (keepalive) and the whole version is cached. The file on disk is only
+// ever written by an explicit Save. Without the helper, the draft goes to localStorage as before.
 window.mdEditorFlush = () => {
   clearTimeout(saveTimer);
-  store.set(KEYS.doc, bigMode ? '' : ed.getValue());
+  if (serverRoot) {
+    flushDeltaForSuspension();
+    fireDocSnapshot();
+  } else {
+    store.set(KEYS.doc, hugeMode ? '' : ed.getValue());
+    store.set(KEYS.docOf, linkId());
+  }
   store.set(KEYS.name, nameInput.value);
-  store.set(KEYS.docOf, linkId());
   saveHistoryState();
   saveCursorNow();
   return true;
 };
+
+// Suspension and unloading both flush the journal the same way (a reload resumes from it).
+window.addEventListener('pagehide', () => {
+  if (serverRoot) { flushDeltaForSuspension(); fireDocSnapshot(); }
+});
 
 // Toolbar "+" / ⌘O / drop: the app picked a file (and approved it with the helper) for this tab. It exists from the
 // first moment, so an early call from the app is not lost; it simply waits until the link has been restored
@@ -53,9 +89,10 @@ window.mdEditorIsBlank = () => {
   return !link && !dirty && (ed.getValue().trim() === '' || ed.getValue() === sample);
 };
 window.mdEditorLinkPath = () => (link && link.kind === 'server' ? fullPath(link.path) : null);
-// A dirty large file is intentionally not copied to localStorage. Keep its WebPage alive when the
-// user changes tabs rather than risking data loss; clean large files may be reloaded from disk.
-window.mdEditorCanSuspend = () => !(bigMode && dirty);
+// With the helper, a dirty document of any size is recoverable from its journal, so a tab may
+// always be suspended. Without it, a dirty large file keeps its WebPage alive (its draft would
+// not fit localStorage); clean large files may be reloaded from disk.
+window.mdEditorCanSuspend = () => !(hugeMode && dirty && !serverRoot);
 
 /* ---------- Undo history across tab unloading ----------
    When Sturdy Editor.app unloads a tab because of the Max loaded tabs limit, mdEditorFlush stores the
@@ -64,7 +101,7 @@ window.mdEditorCanSuspend = () => !(bigMode && dirty);
    written by an earlier launch has a different SESSION and is dropped. Explicitly closing a tab
    removes its keys (clearStoredState), as does opening a different document. */
 function saveHistoryState() {
-  if (bigMode) return;   // getStateJSON() would serialize the whole large document
+  if (hugeMode) return;   // getStateJSON() would serialize the whole huge document
   try {
     const state = ed ? ed.getStateJSON() : null;
     store.set(KEYS.state, state ? JSON.stringify({ session: SESSION, state }) : '');
@@ -89,26 +126,100 @@ function restoreHistoryState() {
 }
 
 /* ---------- Boot ---------- */
-// A linked large file is never cached (storing multi-MB text in localStorage is too slow in WebKit),
-// so reopening its tab finds an empty draft. Show the file as it is on disk instead — the same chunked
-// read, big mode and clean state as a fresh open. This also ignores a draft left by an older build:
-// a large file always opens as the original, never as a stale cached copy. A small file's draft is
-// real (unsaved) content and is kept as-is.
-async function restoreBigOriginal() {
+// With the helper, this tab's draft lives in the session journal on the helper side (durable
+// per keystroke): boot resumes it — doc/open recovers the journal, doc/text brings the text
+// back in chunks. Without the helper, the localStorage draft is the draft, exactly as before.
+async function restoreSessionDraft() {
+  let r = null;
   try {
-    const meta = await api('/api/filemeta', { path: link.path }, 8000);
-    if (meta.bytes < BIG_LIMIT) return false;
-    await openDocument(link.path);
-    return true;
-  } catch (err) { return false; }   // unreadable or offline: fall back to the usual boot behavior
+    r = await openDocSession(link ? link.path : null);
+  } catch (err) {
+    docSession = null;
+    if (err.data && err.data.outside && link) {
+      const lp = link.path;
+      showLink();
+      askAllow(lp, () => { restoreSessionDraft(); });
+      return;
+    }
+    if (link && err.status) {
+      link = null;
+      dirty = false;
+      setStatus(`Previous link was dropped: ${err.message}`, true);
+      showLink();
+      // a file was expected and could not be opened: never leave the sample placeholder on screen
+      ed.loadDocument('', editorFilename());
+      try { r = await openDocSession(null); } catch (e) { return; }
+    } else {
+      return;   // the helper is unreachable: the page keeps its no-server behavior
+    }
+  }
+  crlf = !!r.crlf;
+  setDocReadonly(!!r.readonly, r.reason || '');
+  let mirrorText = null;
+  if (link) {
+    try { mirrorText = await readSessionText(r, r.bytes); } catch (e) {
+      // the file was expected and the text could not be read: empty editor + error, never the sample
+      docSession = null;
+      ed.loadDocument('', editorFilename());
+      return;
+    }
+    pauseCursorTracking();
+    // The document is loaded BEFORE anything that can refresh the view: setDocExt/showLink
+    // re-evaluate the wanted view, and Compare must never mount from a not-yet-loaded editor.
+    ed.loadDocument(mirrorText, r.name, loadOptionsFor(r, mirrorText));
+    store.set(KEYS.state, '');
+    setHugeMode(ed.view.state.doc.length >= BIG_LIMIT);
+    baseline = r.dirty ? null : mirrorText;   // a clean session's mirror is the disk copy
+    baselineMtime = r.mtime || null;
+    dirty = !!r.dirty;
+    setDocExt(extOf(r.name));
+    nameInput.value = stripExt(r.name);
+    fitName();
+    resetScroll();
+    showLink();
+    setStatus(`Linked to ${fullPath(link.path)} — Save overwrites it`);
+    if (r.resumed) setStatus('Recovered the unsaved edits from this tab');
+  } else if (r.resumed || r.dirty) {
+    try { mirrorText = await readSessionText(r, r.bytes); } catch (e) { return; }
+    ed.loadDocument(mirrorText, editorFilename(), loadOptionsFor(r, mirrorText));
+    setHugeMode(ed.view.state.doc.length >= BIG_LIMIT);
+    dirty = true;
+    setStatus('');   // the reader's progress line is spent; the cache message is the status now
+    showLink();
+  } else {
+    // fresh document: no draft to resume. The session opens at the first edit (its empty
+    // mirror would otherwise blank the preview and stats until then); until then the page
+    // counts and renders locally, exactly like a no-server page.
+    closeDocSession();
+  }
+  // Undo history cached at suspension (same app launch only). If it is newer than the journal
+  // (a delta raced the suspension), the page doc wins and the next delta says so wholesale.
+  if (restoreHistoryState() && mirrorText !== null && ed.view.state.doc.toString() !== mirrorText) {
+    deltaBaseUnknown = true;
+    dirty = true;
+    showLink();
+    pumpDelta();
+  }
+  // Compare may have mounted during the load (setDocExt/showLink refresh the view): bring both
+  // panes in step with the document that is now in the editor.
+  if (app.dataset.view === 'compare') {
+    if (baseline === null) await ensureBaseline();
+    refreshCompare();
+  }
+  render();
+  updateStats();
+  scheduleSave();
+  scheduleDirtyCheck();   // the chip must converge to the content truth even if a flag leaked in
 }
 
 function bootApp() {
   setDocExt(store.get(KEYS.ext) || 'md');
-  const saved = store.get(KEYS.doc);
+  // With the helper the draft comes from the session journal (restoreSessionDraft below), so
+  // the synchronous first paint is the sample; without it, today's localStorage draft loads.
+  const saved = serverLikely() ? null : store.get(KEYS.doc);
   ed.loadDocument(saved !== null ? saved : $('#sample').textContent.replace(/^\n/, ''), editorFilename());
-  restoreHistoryState();
-  setBigMode(ed.view.state.doc.length >= BIG_LIMIT);
+  if (!serverLikely()) restoreHistoryState();
+  setHugeMode(ed.view.state.doc.length >= BIG_LIMIT);
   nameInput.value = store.get(KEYS.name) || 'untitled';
   fitName();
   updateTitle();
@@ -116,20 +227,13 @@ function bootApp() {
   refreshView();
   render();
   updateStats();
-  let restoredLarge = false;
   restoreLink().then(async () => {
     if (link) setStatus(`Linked to ${link.kind === 'server' ? link.path : link.name} — Save overwrites it`);
-    // Large files are never cached, so load the original before detectServer() can make Compare
-    // available. Otherwise Compare is built from the empty draft and its editable side stays empty.
-    if (link && baseline === null) restoredLarge = await restoreBigOriginal();
     return detectServer();
   }).then(async () => {
-    // a restored link has no disk copy yet: read it once so Unsaved is exact
-    if (link && baseline === null && !restoredLarge) {
-      if (await ensureBaseline()) {
-        dirty = lfText(ed.getValue()) !== baseline; showLink();
-      }
-    }
+    // The session (linked or unlinked) is this tab's draft store; it also validates the
+    // restored link, checks read-only state and enforces the open limit.
+    if (serverRoot) await restoreSessionDraft();
     refreshView();       // Compare becomes available once the link and the server are known
     if (serverRoot && new URLSearchParams(location.search).has('open')) {
       bootDone();
