@@ -13,6 +13,7 @@ function markSaved() {
   showLink();
   const where = link ? fullPath(link.path) : '';
   setStatus(`Saved to ${where} at ${clock()}`);
+  scheduleDirtyCheck();
 }
 
 async function writeLinked() {
@@ -20,10 +21,22 @@ async function writeLinked() {
   // during the save is a new edit and must still show as a diff in Compare.
   const saved = captureSavedText();
   let data = null;
-  try { data = await api('/api/doc/flush', { client: clientId() }); }
+  try { data = await api('/api/doc/flush', { client: clientId(), path: link.path }); }
   catch (err) {
     if (err.data && err.data.outside) { askAllow(link.path, () => writeLinked()); return; }
-    throw err;
+    if (err.data && err.data.changed) {
+      if (!(await askYesNo(
+        'File changed on disk',
+        `${fullPath(link.path)} was modified outside Sturdy Editor. Overwrite it with your version?`,
+        'Overwrite'
+      ))) {
+        setStatus('Not saved: file changed on disk', true);
+        return;
+      }
+      data = await api('/api/doc/flush', { client: clientId(), path: link.path, force: true });
+    } else {
+      throw err;
+    }
   }
   // The file on disk now holds the mirror; hand Compare that text instead of making it re-read.
   installSavedBaseline(saved, data.mtime || null);

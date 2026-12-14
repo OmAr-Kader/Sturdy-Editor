@@ -295,6 +295,7 @@ let deltaSending = false;     // one in-flight /api/doc/delta
 let deltaBaseUnknown = false; // the page doc may differ from the mirror: the next delta is a full replace
 let sessionRetryTimer = 0;
 let sessionBusy = false;      // a session is being swapped (open/rekey): hold new sends
+let reopenPromise = null;     // single-flight reopenDocSession
 
 const serverLikely = () => /^(https?|mdeditor):$/.test(location.protocol);
 const DELTA_HEADERS = { 'Content-Type': 'application/json', 'X-MD-Editor': '1' };
@@ -327,32 +328,40 @@ function scheduleSessionRetry() {
 // base moved (helper restarted on an older journal, file changed externally): the page doc is
 // authoritative and the next delta replaces the mirror wholesale.
 async function reopenDocSession() {
-  const path = sessionPath();
-  const wasUnknown = deltaBaseUnknown;
-  const prevAcked = lastAckedRev;   // capture before openDocSession overwrites it
-  let r;
-  try {
-    r = await openDocSession(path);
-  } catch (err) {
-    markSessionDead();
-    scheduleSessionRetry();
-    return false;
-  }
-  if (wasUnknown || prevAcked === null || r.rev !== prevAcked) {
-    // The base moved (helper restarted on an older journal, file changed externally, or the
-    // page doc was never synced): compare and reconcile — the page doc wins.
+  if (reopenPromise) return reopenPromise;
+  reopenPromise = (async () => {
+    const path = sessionPath();
+    const wasUnknown = deltaBaseUnknown;
+    const prevAcked = lastAckedRev;   // capture before openDocSession overwrites it
+    let r;
     try {
-      const mirror = await readSessionText(null, 0);
-      docSession.mirrorLen = mirror.length;
-      deltaPending = null;
-      deltaBaseUnknown = true;
+      r = await openDocSession(path);
     } catch (err) {
       markSessionDead();
       scheduleSessionRetry();
       return false;
     }
+    if (wasUnknown || prevAcked === null || r.rev !== prevAcked) {
+      // The base moved (helper restarted on an older journal, file changed externally, or the
+      // page doc was never synced): compare and reconcile — the page doc wins.
+      try {
+        const mirror = await readSessionText(null, 0);
+        docSession.mirrorLen = mirror.length;
+        deltaPending = null;
+        deltaBaseUnknown = true;
+      } catch (err) {
+        markSessionDead();
+        scheduleSessionRetry();
+        return false;
+      }
+    }
+    return true;
+  })();
+  try {
+    return await reopenPromise;
+  } finally {
+    reopenPromise = null;
   }
-  return true;
 }
 
 // Re-reads the file from disk into the session's flushed baseline (Compare's reload does this),
@@ -396,6 +405,11 @@ async function syncSessionForSave() {
   await drainDelta();
   if (!docSession || !docSession.alive) {
     await reopenDocSession();
+    await drainDelta();
+  }
+  if (docSession && docSession.alive &&
+      docSession.mirrorLen !== ed.view.state.doc.length) {
+    deltaBaseUnknown = true;
     await drainDelta();
   }
 }
@@ -552,7 +566,7 @@ async function rekeyDocSession(newPath, savedLf) {
   pumpDelta();
 }
 
-async function api(url, body, timeoutMs = 0, outerCtl = null) {
+async function api(url, body, timeoutMs = 0, outerCtl = null, retried = false) {
   const ctl = outerCtl || (timeoutMs ? new AbortController() : null);
   const timer = ctl && timeoutMs ? setTimeout(() => ctl.abort(), timeoutMs) : 0;
   try {
@@ -563,7 +577,18 @@ async function api(url, body, timeoutMs = 0, outerCtl = null) {
       ctl ? { signal: ctl.signal } : {}
     ));
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) { const err = new Error(data.error || res.statusText); err.status = res.status; err.data = data; throw err; }
+    if (!res.ok) {
+      const err = new Error(data.error || res.statusText); err.status = res.status; err.data = data;
+      if (res.status === 409 && url.startsWith('/api/doc/') && url !== '/api/doc/open'
+        && data.error === 'No session for this tab' && !retried) {
+        markSessionDead();
+        if (await reopenDocSession()) {
+          await drainDelta();
+          return api(url, body, timeoutMs, outerCtl, true);
+        }
+      }
+      throw err;
+    }
     return data;
   } catch (err) {
     if (err.name === 'AbortError') throw new Error('The server took too long to answer');

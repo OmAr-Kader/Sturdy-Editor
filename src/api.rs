@@ -60,7 +60,7 @@ pub(crate) fn text_problem(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Previous contents of overwritten files: `~/.sturdy-editor-backups/<name>-<hash8>.bak`, newest ~50.
+/// Previous contents of overwritten files: `~/.sturdy-editor-backups/<name>-<hash8>-<millis>.bak`, newest ~50.
 fn backups_dir() -> PathBuf {
     paths::home_dir().join(".sturdy-editor-backups")
 }
@@ -70,7 +70,11 @@ fn write_backup(abs: &std::path::Path, bytes: &[u8]) {
     let _ = std::fs::create_dir_all(&dir);
     let name = abs.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tag = fnv1a_hex(&abs.to_string_lossy());
-    let path = dir.join(format!("{name}-{}.bak", &tag[..8]));
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("{name}-{}-{millis}.bak", &tag[..8]));
     if std::fs::write(&path, bytes).is_err() {
         return;
     }
@@ -243,8 +247,14 @@ fn approve(st: &AppState, abs: PathBuf) {
     let mut ap = st.approved.lock().unwrap();
     if ap.insert(abs) {
         let list: Vec<String> = ap.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        let _ = std::fs::write(allowed_file(), serde_json::to_string(&list).unwrap_or_default());
+        let _ = write_atomic(&allowed_file(), serde_json::to_string(&list).unwrap_or_default().as_bytes());
     }
+}
+
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
 }
 
 /* ---------- path policy ---------- */
@@ -693,7 +703,7 @@ pub async fn open_file(State(st): St, req: Request) -> Res {
     }
     approve(&st, abs.clone());
     *st.last_open.lock().unwrap() = Some(abs.clone());
-    let _ = std::fs::write(last_file(), json!({ "path": abs.to_string_lossy() }).to_string());
+    let _ = write_atomic(&last_file(), json!({ "path": abs.to_string_lossy() }).to_string().as_bytes());
     ok(json!({ "ok": true, "path": abs.to_string_lossy() }))
 }
 
@@ -754,7 +764,7 @@ pub fn load_cursors() -> HashMap<String, CursorPos> {
 }
 
 fn save_cursors(map: &HashMap<String, CursorPos>) {
-    let _ = std::fs::write(cursors_file(), serde_json::to_string(map).unwrap_or_default());
+    let _ = write_atomic(&cursors_file(), serde_json::to_string(map).unwrap_or_default().as_bytes());
 }
 
 #[derive(Deserialize, Default)]
@@ -1285,7 +1295,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
     let fresh = fresh.unwrap_or(false);
     let file_for_recover = file.clone();
     let rec = tokio::task::spawn_blocking(move || {
-        docsession::gc_journals();
+        docsession::gc_journals(&docsession::journal_path(&client2, abs2.as_deref()));
         if fresh {
             let _ = std::fs::remove_file(docsession::journal_path(&client2, abs2.as_deref()));
         }
@@ -1316,7 +1326,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
     // Content-compared, exactly like /api/doc/dirty and Compare: a typed-then-undone document is
     // clean no matter how many journal entries it took to get back to the original bytes.
     let baseline_rope = file.as_ref().map(|(_, _, rope, _)| rope.clone()).unwrap_or_default();
-    let dirty = rec.rope != baseline_rope;
+    let dirty = rec.rope != baseline_rope || rec.base_stale;
     ok(json!({
         "rev": rec.rev,
         "bytes": if abs.is_some() { bytes } else { rec.rope.len_bytes() as u64 },
@@ -1353,7 +1363,7 @@ pub async fn doc_delta(State(st): St, req: Request) -> Res {
     let edits = edits.unwrap_or_default();
     let want_len = len.unwrap_or(usize::MAX);
 
-    let state = sess.lock.lock().await;
+    let mut state = sess.lock.lock().await;
     if state.rev != rev {
         return resync();
     }
@@ -1361,7 +1371,6 @@ pub async fn doc_delta(State(st): St, req: Request) -> Res {
     let rope = state.rope.clone();
     let (path, journal, base_mtime, base_bytes, crlf) =
         (state.path.clone(), state.journal.clone(), state.base_mtime.clone(), state.base_bytes, state.crlf);
-    drop(state);
 
     let client2 = sess.client.clone();
     let applied = tokio::task::spawn_blocking(move || -> std::io::Result<Result<ropey::Rope, ()>> {
@@ -1381,7 +1390,6 @@ pub async fn doc_delta(State(st): St, req: Request) -> Res {
     let Ok(Ok(rope)) = applied else {
         return resync();
     };
-    let mut state = sess.lock.lock().await;
     state.rope = rope;
     state.rev = new_rev;
     ok(json!({ "rev": new_rev }))
@@ -1446,7 +1454,6 @@ pub async fn doc_snapshot(State(st): St, req: Request) -> Res {
         state.path.clone(),
         state.journal.clone(),
     );
-    drop(state);
     let client2 = sess.client.clone();
     tokio::task::spawn_blocking(move || {
         docsession::journal_snapshot(&journal, &client2, path.as_deref(), rev, &rope, crlf, &base_mtime, base_bytes)
@@ -1614,23 +1621,43 @@ struct DocSaveAsReq {
     overwrite: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct DocFlushReq {
+    client: String,
+    path: Option<String>,
+    force: Option<bool>,
+}
+
 /// Serializes the mirror (CRLF re-applied per the session's flag, exactly withEol) and runs the
 /// existing save chain on those bytes. The page never builds the content string. On success the
 /// journal is rotated to a flush marker and the session's flushed baseline becomes the mirror.
 pub async fn doc_flush(State(st): St, req: Request) -> Res {
-    let DocClientReq { client } = body(req).await?;
-    let client = client.unwrap_or_default();
+    let DocFlushReq { client, path: req_path, force } = body(req).await?;
     let sess = session_of(&st, &client)?;
 
-    // snapshot what to write under the lock, then run the save chain without holding it (an
-    // in-flight delta that lands mid-save is simply the next unflushed rev)
-    let (rope, crlf, rev, path, journal) = {
-        let state = sess.lock.lock().await;
-        let path = state.path.clone().ok_or_else(|| {
-            ApiError::new(409, "This document is not linked to a file; Save as… picks a path")
-        })?;
-        (state.rope.clone(), state.crlf, state.rev, path, state.journal.clone())
-    };
+    // hold the session lock for the whole flush so no delta can land mid-save
+    let mut state = sess.lock.lock().await;
+    let path = state.path.clone().ok_or_else(|| {
+        ApiError::new(409, "This document is not linked to a file; Save as… picks a path")
+    })?;
+    if let Some(req_path) = req_path {
+        let abs = to_abs(&st, Some(req_path))?;
+        if abs != path {
+            let mut e = ApiError::new(409, "Wrong file");
+            e.extra.insert("pathMismatch".into(), Value::Bool(true));
+            return Err(e);
+        }
+    }
+    if !force.unwrap_or(false) && !state.base_mtime.is_empty() {
+        if let Ok(meta) = tokio::fs::metadata(&path).await {
+            if mtime_tag(&meta) != state.base_mtime || meta.len() != state.base_bytes {
+                let mut e = ApiError::new(409, "File changed on disk");
+                e.extra.insert("changed".into(), Value::Bool(true));
+                return Err(e);
+            }
+        }
+    }
+    let (rope, crlf, rev, journal) = (state.rope.clone(), state.crlf, state.rev, state.journal.clone());
     let rope_at_rev = rope.clone();
     let bytes = tokio::task::spawn_blocking(move || docsession::rope_to_bytes(&rope, crlf))
         .await
@@ -1641,22 +1668,17 @@ pub async fn doc_flush(State(st): St, req: Request) -> Res {
     let client2 = sess.client.clone();
     let mtime_for_journal = mtime.clone();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        let bytes = std::fs::metadata(&path)?.len();
-        docsession::journal_flush_marker(&journal, &client2, Some(path.as_path()), rev, &mtime_for_journal, bytes, crlf)
+        docsession::journal_flush_marker(&journal, &client2, Some(path.as_path()), rev, &mtime_for_journal, bytes_written, crlf)
     })
     .await
     .map_err(|_| ApiError::new(500, "Flush failed"))?
     .map_err(io_err)?;
-    {
-        let mut state = sess.lock.lock().await;
-        // the baseline is the rope that was written; a delta that landed mid-flush keeps the
-        // session dirty (its rev is ahead of flushed_rev and its text ahead of the baseline)
-        state.flushed_rev = state.flushed_rev.max(rev);
-        state.baseline_rope = rope_at_rev;
-        state.base_mtime = mtime.clone();
-        state.base_bytes = bytes_written;
-        state.base_stale = false;
-    }
+    // the baseline is the rope that was written
+    state.flushed_rev = state.flushed_rev.max(rev);
+    state.baseline_rope = rope_at_rev;
+    state.base_mtime = mtime.clone();
+    state.base_bytes = bytes_written;
+    state.base_stale = false;
     ok(json!({ "ok": true, "path": path_shown, "bytes": bytes_written, "mtime": mtime }))
 }
 
@@ -1666,12 +1688,10 @@ pub async fn doc_saveas(State(st): St, req: Request) -> Res {
     let DocSaveAsReq { client, path, overwrite } = body(req).await?;
     let client = client.unwrap_or_default();
     let sess = session_of(&st, &client)?;
+    let mut state = sess.lock.lock().await;
     let abs = to_abs(&st, path)?;
 
-    let (rope, crlf, rev) = {
-        let state = sess.lock.lock().await;
-        (state.rope.clone(), state.crlf, state.rev)
-    };
+    let (rope, crlf, rev) = (state.rope.clone(), state.crlf, state.rev);
     let rope_at_rev = rope.clone();
     let bytes = tokio::task::spawn_blocking(move || docsession::rope_to_bytes(&rope, crlf))
         .await
@@ -1680,7 +1700,7 @@ pub async fn doc_saveas(State(st): St, req: Request) -> Res {
 
     // re-key: the journal moves to the new path; the old one is spent
     let client2 = sess.client.clone();
-    let old_journal = sess.lock.lock().await.journal.clone();
+    let old_journal = state.journal.clone();
     let new_journal = docsession::journal_path(&client2, Some(&abs));
     let abs_for_state = abs.clone();
     let mtime_for_journal = mtime.clone();
@@ -1692,16 +1712,13 @@ pub async fn doc_saveas(State(st): St, req: Request) -> Res {
     .await
     .map_err(|_| ApiError::new(500, "Save failed"))?
     .map_err(io_err)?;
-    {
-        let mut state = sess.lock.lock().await;
-        state.path = Some(abs_for_state);
-        state.journal = docsession::journal_path(&client, state.path.as_deref());
-        state.flushed_rev = state.flushed_rev.max(rev);
-        state.baseline_rope = rope_at_rev;
-        state.base_mtime = mtime.clone();
-        state.base_bytes = bytes_written;
-        state.base_stale = false;
-    }
+    state.path = Some(abs_for_state);
+    state.journal = docsession::journal_path(&client, state.path.as_deref());
+    state.flushed_rev = state.flushed_rev.max(rev);
+    state.baseline_rope = rope_at_rev;
+    state.base_mtime = mtime.clone();
+    state.base_bytes = bytes_written;
+    state.base_stale = false;
     ok(json!({ "ok": true, "path": path_shown, "bytes": bytes_written, "mtime": mtime }))
 }
 

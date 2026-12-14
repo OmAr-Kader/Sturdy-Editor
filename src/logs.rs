@@ -159,7 +159,7 @@ pub fn color_line(line: &str, out: &mut String) {
     }
     let ansi = match highlighter().lock() {
         Ok(h) => h.apply(line).into_owned(),
-        Err(_) => return esc(line, out),
+        Err(e) => e.into_inner().apply(line).into_owned(),
     };
     let ansi = if strip_ansi(&ansi) == line {
         ansi

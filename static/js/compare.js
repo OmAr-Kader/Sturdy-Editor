@@ -119,6 +119,10 @@ function applyView(v, syncCompare = true) {
     // the compare panes still hold the previous one).
     const sel = cmp ? cmp.view.b.state.selection.main : null;
     if (syncCompare && cmp && cmp.getModifiedValue() !== ed.getValue()) ed.setValue(cmp.getModifiedValue());
+    if (serverRoot && docSession) {
+      deltaBaseUnknown = true;
+      pumpDelta();
+    }
     if (sel) applyCursorToView(ed.view, sel.head, sel.anchor);
     if (v === 'edit' || v === 'split') ed.focus();
     // The preview was kept up to date only while visible; catch up once when it is shown again.
@@ -315,6 +319,10 @@ function onCompareEdit(info) {
   } catch (err) {
     // The two documents drifted apart (must not happen): resync wholesale, the compare side wins.
     ed.setValue(cmp.getModifiedValue());
+    if (serverRoot && docSession) {
+      deltaBaseUnknown = true;
+      pumpDelta();
+    }
   }
   scheduleCompareLabel();
 }

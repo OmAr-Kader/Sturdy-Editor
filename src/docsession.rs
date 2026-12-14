@@ -31,7 +31,7 @@ pub const OPEN_LIMIT: u64 = 256 * 1024 * 1024;
 const SESSION_CAP: usize = 8;
 /// A closed tab's client id never comes back, so its journal is removed by age at open time.
 /// (Sturdy Editor.app also clears the tab's storage when the tab is closed.)
-const JOURNAL_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+const JOURNAL_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 const JOURNAL_V: u32 = 1;
 
 /// One sparse change, exactly as CM6's `iterChanges` produces it: UTF-16 offsets into the
@@ -712,14 +712,17 @@ pub fn journal_flush_marker(journal: &Path, client: &str, path: Option<&Path>, r
     std::fs::rename(&tmp, journal)
 }
 
-/// Removes journals whose client has not been seen for a week (a closed tab's client id never
+/// Removes journals whose client has not been seen for a month (a closed tab's client id never
 /// comes back). Cheap directory scan, run at open time.
-pub fn gc_journals() {
+pub fn gc_journals(keep: &Path) {
     let Ok(rd) = std::fs::read_dir(drafts_dir()) else { return };
     let cutoff = SystemTime::now().checked_sub(JOURNAL_MAX_AGE).unwrap_or(SystemTime::UNIX_EPOCH);
     for e in rd.flatten() {
         let p = e.path();
         if p.extension().and_then(|x| x.to_str()) != Some("journal") {
+            continue;
+        }
+        if p == keep {
             continue;
         }
         if let Ok(m) = e.metadata() {

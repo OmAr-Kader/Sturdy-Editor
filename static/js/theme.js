@@ -35,5 +35,5 @@ themeBtn.addEventListener('click', () => {
 });
 
 sysDark.addEventListener('change', () => {
-  if (currentPref() === 'system') applyTheme('system');
+  if (currentPref() === 'system') { window.__mdSchemeHint = null; applyTheme('system'); }
 });

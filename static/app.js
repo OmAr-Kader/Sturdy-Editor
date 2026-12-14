@@ -102,6 +102,7 @@ window.mdEditorCanSuspend = () => !(hugeMode && dirty && !serverRoot);
    removes its keys (clearStoredState), as does opening a different document. */
 function saveHistoryState() {
   if (hugeMode) return;   // getStateJSON() would serialize the whole huge document
+  if (ed && ed.view.state.doc.length >= BIG_LIMIT) return;
   try {
     const state = ed ? ed.getStateJSON() : null;
     store.set(KEYS.state, state ? JSON.stringify({ session: SESSION, state }) : '');

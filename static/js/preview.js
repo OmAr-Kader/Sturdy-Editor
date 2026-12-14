@@ -328,6 +328,7 @@ async function renderPreview() {
       r = await api('/api/render', { text: ed.view.state.doc.toString(), client: previewClient, seq }, 20000);
     }
     if (seq !== previewSeq || r.stale) return;
+    previewStale = false;
     if (!Array.isArray(r.blocks)) {
       preview.innerHTML = r.html || '';
       previewBlocks = [];
@@ -345,7 +346,6 @@ async function renderPreview() {
 
 function render() {
   if (!previewVisible()) { previewStale = true; return; }
-  previewStale = false;
   renderPreview();
 }
 
