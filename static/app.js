@@ -11,8 +11,9 @@ function clearSampleIfShowing() {
   if (!link && ed && ed.getValue() === sample) ed.loadDocument('', editorFilename());
 }
 
-async function openHandedOver(file) {
+async function openHandedOver(file, cloneFrom = undefined) {
   let r;
+  const openOpts = cloneFrom ? { cloneFrom } : {};
   try {
     if (file) {
       const name = baseName(file);
@@ -22,11 +23,11 @@ async function openHandedOver(file) {
       if (link && fullPath(link.path) === fullPath(file)) {
         if (docReady) { ed.focus(); return; }
         // Link is right but the boot restore has not finished/failed: load it now, no prompt.
-        await openDocument(file);
+        await openDocument(file, openOpts);
         return;
       }
       if (dirty && link && !(await askYesNo('Unsaved changes', `You have unsaved changes in ${link.name}.\nOpen ${name} anyway?`, 'Open anyway'))) return;
-      await openDocument(file);
+      await openDocument(file, openOpts);
       return;
     }
     r = await api('/api/last', {}, 8000);
@@ -41,18 +42,22 @@ async function openHandedOver(file) {
     // the last handed-over file: if it is the one this tab already shows, there is nothing to do
     if (link && fullPath(link.path) === fullPath(r.path)) {
       if (docReady) { ed.focus(); return; }
-      await openDocument(r.path);
+      await openDocument(r.path, openOpts);
       return;
     }
     if (dirty && link && !(await askYesNo('Unsaved changes', `You have unsaved changes in ${link.name}.\nOpen ${r.name} anyway?`, 'Open anyway'))) return;
-    await openDocument(r.path);
+    await openDocument(r.path, openOpts);
   }
 }
 async function openLastFromLauncher() {
-  const file = new URLSearchParams(location.search).get('file');   // set per tab by Sturdy Editor.app
+  const params = new URLSearchParams(location.search);
+  const file = params.get('file');   // set per tab by Sturdy Editor.app
+  const cloneFrom = params.get('cloneFrom') || undefined;
   const keep = [TAB && `tab=${TAB}`, SESSION && `session=${SESSION}`].filter(Boolean).join('&');
   history.replaceState(null, '', location.pathname + (keep ? `?${keep}` : ''));   // a reload must not re-open it
-  return openHandedOver(file);
+  const result = await openHandedOver(file, cloneFrom);
+  if (projectRoot && link) await revealInTree(fullPath(link.path));
+  return result;
 }
 
 // Sturdy Editor.app suspends background tabs (frees their web process); it calls this first so
@@ -85,7 +90,14 @@ window.addEventListener('pagehide', () => {
 // (otherwise restoreLink() could overwrite the result).
 let bootDone;
 const bootReady = new Promise((resolve) => { bootDone = resolve; });
-window.mdEditorOpenFile = async (path) => { await bootReady; await openHandedOver(path); ed.focus(); return true; };
+window.mdEditorOpenFile = async (path) => {
+  await bootReady;
+  await openHandedOver(path);
+  if (projectRoot && link) await revealInTree(fullPath(link.path));
+  ed.focus();
+  return true;
+};
+window.mdEditorOpenProject = async (path) => { await bootReady; await setProject(path); return true; };
 
 // Read by Sturdy Editor.app to avoid opening the same file in two tabs
 window.mdEditorIsBlank = () => {
@@ -174,9 +186,10 @@ async function restoreSessionDraft() {
   clearTimeout(restoreRetryTimer);
   const wantPath = link ? link.path : null;
   const wantFull = link ? fullPath(link.path) : null;
+  const cloneFrom = wantPath ? (new URLSearchParams(location.search).get('cloneFrom') || undefined) : undefined;
   let r = null;
   try {
-    r = await requestDocOpenWithRetry(wantPath, {}, 4, () => token !== restoreToken);
+    r = await requestDocOpenWithRetry(wantPath, cloneFrom ? { cloneFrom } : {}, 4, () => token !== restoreToken);
   } catch (err) {
     if (token !== restoreToken) return;
     if (err.data && err.data.outside && link) {
@@ -323,6 +336,7 @@ function bootApp() {
     // The session (linked or unlinked) is this tab's draft store; it also validates the
     // restored link, checks read-only state and enforces the open limit.
     if (serverRoot) await restoreSessionDraft();
+    await restoreProject();
     refreshView();       // Compare becomes available once the link and the server are known
     if (serverRoot && new URLSearchParams(location.search).has('open')) {
       await openLastFromLauncher();

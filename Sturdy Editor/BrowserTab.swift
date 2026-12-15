@@ -41,11 +41,21 @@ final class BrowserTab: NSObject, Identifiable {
     private(set) var openedFile: String?
     /// Handed to the page once (`?open=1&file=`); a later re-creation must not re-open it.
     private var pendingOpenFile: String?
+    /// Project folder this tab is showing (absolute path), if any.
+    private(set) var projectPath: String?
+    private var pendingProjectPath: String?
+    /// One-shot draft clone source for "Open in new tab" (the source tab's client id).
+    private var pendingCloneFrom: String?
+    /// One-shot folder to reveal/expand in the project tree.
+    private var pendingRevealPath: String?
+    /// The tab list owner, so page messages can create/update tabs.
+    weak var viewModel: BrowserViewModel?
 
     /// What the editor looked like when the page was last alive.
     private struct Snapshot {
         var title: String
         var linkPath: String?
+        var projectPath: String?
         var isBlank = false
     }
     private var snapshot: Snapshot
@@ -75,13 +85,21 @@ final class BrowserTab: NSObject, Identifiable {
     private var crashWatchTask: Task<Void, Never>?
     private var recentCrashes: [Date] = []
 
-    init(uuid: String = UUID().uuidString, openFile: String? = nil, title: String? = nil, linkPath: String? = nil) {
+    init(uuid: String = UUID().uuidString, openFile: String? = nil, title: String? = nil, linkPath: String? = nil, projectPath: String? = nil, cloneFrom: String? = nil, reveal: String? = nil) {
         self.uuid = uuid
         self.openedFile = openFile
         self.pendingOpenFile = openFile
+        self.projectPath = projectPath
+        self.pendingProjectPath = projectPath
+        self.pendingCloneFrom = cloneFrom
+        self.pendingRevealPath = reveal
+        let fallbackTitle = openFile.map { ($0 as NSString).lastPathComponent }
+            ?? projectPath.map { ($0 as NSString).lastPathComponent }
+            ?? "Markdown Editor"
         self.snapshot = Snapshot(
-            title: title ?? (openFile.map { ($0 as NSString).lastPathComponent } ?? "Markdown Editor"),
-            linkPath: linkPath ?? openFile
+            title: title ?? fallbackTitle,
+            linkPath: linkPath ?? openFile,
+            projectPath: projectPath
         )
         super.init()
         navigationForwarder.tab = self
@@ -116,6 +134,8 @@ final class BrowserTab: NSObject, Identifiable {
         let controller = configuration.userContentController
         controller.addUserScript(WKUserScript(source: dragBridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         controller.add(DragMessageHandler { [weak self] in self?.fileDragActive = true }, name: dragMessageName)
+        // Project tree / tab bridge (open in new tab, path renamed/deleted).
+        controller.add(ProjectMessageHandler { [weak self] message in self?.handleProjectMessage(message) }, name: projectMessageName)
 
         page = WebPage(
             configuration: configuration,
@@ -269,11 +289,25 @@ final class BrowserTab: NSObject, Identifiable {
 
     private func makeURL() -> URL? {
         var s = "\(ServerManager.scheme)://\(ServerManager.host)/?tab=\(uuid)&session=\(Self.editorSessionID)"
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        func encode(_ value: String) -> String {
+            value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+        }
+        if let project = pendingProjectPath ?? projectPath {
+            pendingProjectPath = nil
+            s += "&project=\(encode(project))"
+        }
         if let file = pendingOpenFile {
             pendingOpenFile = nil                    // only the first load opens it
-            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
-            let encoded = file.addingPercentEncoding(withAllowedCharacters: allowed) ?? file
-            s += "&open=1&file=\(encoded)"
+            s += "&open=1&file=\(encode(file))"
+        }
+        if let clone = pendingCloneFrom {
+            pendingCloneFrom = nil
+            s += "&cloneFrom=\(encode(clone))"
+        }
+        if let reveal = pendingRevealPath {
+            pendingRevealPath = nil
+            s += "&reveal=\(encode(reveal))"
         }
         return URL(string: s)
     }
@@ -341,6 +375,116 @@ final class BrowserTab: NSObject, Identifiable {
         start()
     }
 
+    /// Loads `projectPath` (already approved with the helper, see `ServerManager.registerProject`)
+    /// into this tab's editor, showing the project tree sidebar.
+    func openProject(_ path: String) async {
+        projectPath = path
+        snapshot.projectPath = path
+        snapshot.title = (path as NSString).lastPathComponent
+        guard page != nil else { pendingProjectPath = path; return }
+        for _ in 0..<100 {
+            guard let live = page else { pendingProjectPath = path; return }
+            if !live.isLoading,
+               (try? await live.callJavaScript("return typeof window.mdEditorOpenProject === 'function'")) as? Bool == true {
+                _ = try? await live.callJavaScript("return await window.mdEditorOpenProject(path)", arguments: ["path": path])
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        pendingProjectPath = path
+        start()
+    }
+
+    /// Refreshes the project tree from disk when the tab/app becomes active again.
+    func refreshProjectTree() async {
+        guard let page, !page.isLoading else { return }
+        _ = try? await page.callJavaScript(
+            "return window.mdEditorRefreshProject ? window.mdEditorRefreshProject() : false"
+        )
+    }
+
+    // MARK: - Project / path updates from the page
+
+    private func handleProjectMessage(_ message: Any) {
+        guard let body = message as? [String: Any] else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.viewModel?.handleProjectMessage(body, from: self)
+        }
+    }
+
+    private func mappedPath(_ path: String, old: String, new: String, isDir: Bool) -> String? {
+        if path == old { return new }
+        if isDir && path.hasPrefix(old + "/") { return new + String(path.dropFirst(old.count)) }
+        return nil
+    }
+
+    private func matchesPath(_ path: String, target: String, isDir: Bool) -> Bool {
+        path == target || (isDir && path.hasPrefix(target + "/"))
+    }
+
+    /// Keeps this tab's remembered paths in step after a rename in the project tree.
+    func applyPathRename(old: String, new: String, isDir: Bool) async {
+        if let p = projectPath, let m = mappedPath(p, old: old, new: new, isDir: isDir) {
+            projectPath = m
+            snapshot.projectPath = m
+        }
+        if let p = snapshot.projectPath, let m = mappedPath(p, old: old, new: new, isDir: isDir) {
+            snapshot.projectPath = m
+        }
+        if let p = snapshot.linkPath, let m = mappedPath(p, old: old, new: new, isDir: isDir) {
+            snapshot.linkPath = m
+        }
+        if let p = openedFile, let m = mappedPath(p, old: old, new: new, isDir: isDir) {
+            openedFile = m
+        }
+        if let p = pendingOpenFile, let m = mappedPath(p, old: old, new: new, isDir: isDir) {
+            pendingOpenFile = m
+        }
+        if let p = pendingProjectPath, let m = mappedPath(p, old: old, new: new, isDir: isDir) {
+            pendingProjectPath = m
+        }
+        if let p = pendingRevealPath, let m = mappedPath(p, old: old, new: new, isDir: isDir) {
+            pendingRevealPath = m
+        }
+        guard let page else { return }
+        _ = try? await page.callJavaScript(
+            "return window.mdEditorPathRenamed ? window.mdEditorPathRenamed(oldPath, newPath, isDir) : false",
+            arguments: ["oldPath": old, "newPath": new, "isDir": isDir]
+        )
+    }
+
+    /// Keeps this tab's remembered paths in step after a file/folder was moved to Trash.
+    func applyPathDeleted(path: String, isDir: Bool) async {
+        if let p = projectPath, matchesPath(p, target: path, isDir: isDir) {
+            projectPath = nil
+            snapshot.projectPath = nil
+        }
+        if let p = snapshot.projectPath, matchesPath(p, target: path, isDir: isDir) {
+            snapshot.projectPath = nil
+        }
+        if let p = snapshot.linkPath, matchesPath(p, target: path, isDir: isDir) {
+            snapshot.linkPath = nil
+        }
+        if let p = openedFile, matchesPath(p, target: path, isDir: isDir) {
+            openedFile = nil
+        }
+        if let p = pendingOpenFile, matchesPath(p, target: path, isDir: isDir) {
+            pendingOpenFile = nil
+        }
+        if let p = pendingProjectPath, matchesPath(p, target: path, isDir: isDir) {
+            pendingProjectPath = nil
+        }
+        if let p = pendingRevealPath, matchesPath(p, target: path, isDir: isDir) {
+            pendingRevealPath = nil
+        }
+        guard let page else { return }
+        _ = try? await page.callJavaScript(
+            "return window.mdEditorPathDeleted ? window.mdEditorPathDeleted(path, isDir) : false",
+            arguments: ["path": path, "isDir": isDir]
+        )
+    }
+
     /// Removes this tab's cached draft from web storage. Called when the user closes the tab.
     /// Needs a live page (storage is reached through one); a background tab is woken for it.
     func clearStoredState() async {
@@ -362,6 +506,7 @@ final class BrowserTab: NSObject, Identifiable {
     /// Last known title / linked file, for restoring the tab strip after a relaunch.
     var rememberedTitle: String { title }
     var rememberedLinkPath: String? { snapshot.linkPath }
+    var rememberedProjectPath: String? { snapshot.projectPath ?? projectPath }
 
     // MARK: - Undo / Redo
 
@@ -413,6 +558,23 @@ final class BrowserTab: NSObject, Identifiable {
         Task { [weak self] in
             _ = try? await self?.page?.callJavaScript("window.getSelection().removeAllRanges(); return true")
         }
+    }
+}
+
+// MARK: - Project / tab bridge
+
+/// Name of the script message handler the page posts project actions to.
+let projectMessageName = "mdProject"
+
+/// Receives project tree actions from the page (open in new tab, rename/delete notifications).
+final class ProjectMessageHandler: NSObject, WKScriptMessageHandler {
+    private let onMessage: @MainActor (Any) -> Void
+    init(onMessage: @escaping @MainActor (Any) -> Void) { self.onMessage = onMessage }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == projectMessageName else { return }
+        let body = message.body
+        Task { @MainActor in onMessage(body) }
     }
 }
 

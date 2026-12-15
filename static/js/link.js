@@ -202,35 +202,18 @@ async function commitRename() {
   setRenameState('', false);
   try {
     await syncSessionForSave();
-    // Re-check right before writing: another app may have created the file while typing.
-    const chk = await api('/api/pathexists', { path: target }, 5000);
-    if (chk.exists) {
-      setStatus('A file with that name already exists — nothing was overwritten', true);
-      setRenameState('A file with that name already exists', false);
-      return;
-    }
-    // The saveas writes the mirror; capture it before the request (a keystroke during the save
-    // is a new edit and must still show as a diff in Compare).
-    const saved = captureSavedText();
-    const data = await api('/api/doc/saveas', { client: clientId(), path: target, overwrite: false });
-    link = { kind: 'server', path: data.path, name: baseName(data.path) };
-    setDocExt(extOf(link.name));
-    render();
-    nameInput.value = stripExt(link.name);
-    fitName();
-    store.set(KEYS.name, nameInput.value);
-    if (docSession) docSession.path = data.path;
-    installSavedBaseline(saved, data.mtime || null);
-    setDocReadonly(false);
-    markSaved();
-    setStatus(`Saved a copy as ${link.name} — the old file is unchanged`);
-    resetRenameState();
+    const oldFull = fullPath(link.path);
+    // A real rename on disk: the old name disappears, so renaming back to it works and the
+    // project tree / other tabs follow the new path.
+    const data = await api('/api/rename', { path: link.path, newName: candidateFileName() }, 8000);
+    await applyPathRename(oldFull, data.abs, false, true);
+    setStatus(`Renamed to ${link.name}`);
   } catch (err) {
     if (err.status === 409) {
       setStatus('A file with that name already exists — nothing was overwritten', true);
       setRenameState('A file with that name already exists', false);
     } else {
-      setStatus(`Could not save the new name: ${err.message || err}`, true);
+      setStatus(`Could not rename: ${err.message || err}`, true);
     }
   } finally {
     renameBusy = false;
@@ -314,7 +297,12 @@ function sessionPath() {
 // One /api/doc/open request at a time. The helper keys its live session by client id, so two
 // overlapping opens (boot restore + a handed-over file, a retry + a user open) must not race.
 function requestDocOpen(path, opts = {}) {
-  const body = { client: clientId(), path: path || undefined, fresh: opts.fresh ? true : undefined };
+  const body = {
+    client: clientId(),
+    path: path || undefined,
+    fresh: opts.fresh ? true : undefined,
+    cloneFrom: opts.cloneFrom || undefined,
+  };
   const run = docOpenChain.then(() => api('/api/doc/open', body, 60000));
   docOpenChain = run.catch(() => {});
   return run;

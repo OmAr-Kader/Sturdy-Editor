@@ -135,6 +135,11 @@ impl SessionMap {
     pub fn remove(&mut self, client: &str) -> Option<Arc<DocSession>> {
         self.map.remove(client).map(|(s, _)| s)
     }
+
+    /// Snapshot of every live session (for re-keying / dropping sessions after a rename or delete).
+    pub fn all(&self) -> Vec<Arc<DocSession>> {
+        self.map.values().map(|(s, _)| s.clone()).collect()
+    }
 }
 
 /* ---------- text normalization (must match the page's editor exactly) ---------- */

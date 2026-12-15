@@ -242,13 +242,19 @@ pub fn load_allowed() -> std::collections::HashSet<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Allow one file outside the root, and remember it across restarts.
+/// Allow one file or project folder outside the root, and remember it across restarts.
 fn approve(st: &AppState, abs: PathBuf) {
     let mut ap = st.approved.lock().unwrap();
     if ap.insert(abs) {
         let list: Vec<String> = ap.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let _ = write_atomic(&allowed_file(), serde_json::to_string(&list).unwrap_or_default().as_bytes());
     }
+}
+
+fn save_approved(st: &AppState) {
+    let ap = st.approved.lock().unwrap();
+    let list: Vec<String> = ap.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let _ = write_atomic(&allowed_file(), serde_json::to_string(&list).unwrap_or_default().as_bytes());
 }
 
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -258,12 +264,24 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /* ---------- path policy ---------- */
-fn to_abs(st: &AppState, p: Option<String>) -> Result<PathBuf, ApiError> {
+/// True when `abs` is `root` itself or lies inside it.
+fn within(root: &std::path::Path, abs: &std::path::Path) -> bool {
+    abs == root || in_root(root, abs)
+}
+
+/// An approved path may be a single file or a project folder (then everything under it is allowed).
+fn approved_path(st: &AppState, abs: &std::path::Path) -> bool {
+    let ap = st.approved.lock().unwrap();
+    ap.iter().any(|a| abs == a || (abs.starts_with(a) && a.is_dir()))
+}
+
+/// Resolve a client path and enforce the folder policy, without requiring a supported extension
+/// (used by project tree operations that also touch folders).
+fn to_abs_any(st: &AppState, p: Option<String>) -> Result<PathBuf, ApiError> {
     let p = p.filter(|s| !s.trim().is_empty() && !s.contains('\0')).ok_or_else(|| ApiError::new(400, "Invalid path"))?;
     let abs = paths::resolve(&st.root, &p);
-    let approved = st.approved.lock().unwrap().contains(&abs);
-    let in_extra = st.extra_roots.iter().any(|r| in_root(r, &abs));
-    if !in_root(&st.root, &abs) && !in_extra && !approved {
+    let in_extra = st.extra_roots.iter().any(|r| within(r, &abs));
+    if !within(&st.root, &abs) && !in_extra && !approved_path(st, &abs) {
         let mut e = ApiError::new(
             403,
             format!("That file is outside {} and has not been allowed yet", st.root.display()),
@@ -271,6 +289,11 @@ fn to_abs(st: &AppState, p: Option<String>) -> Result<PathBuf, ApiError> {
         e.extra.insert("outside".into(), Value::Bool(true));
         return Err(e);
     }
+    Ok(abs)
+}
+
+fn to_abs(st: &AppState, p: Option<String>) -> Result<PathBuf, ApiError> {
+    let abs = to_abs_any(st, p)?;
     if !has_allowed_ext(&abs) {
         return Err(ApiError::new(400, "That file type is not supported"));
     }
@@ -660,19 +683,27 @@ struct ReadRangeReq {
 struct IconReq {
     name: Option<String>,
     dark: Option<bool>,
+    dir: Option<bool>,
 }
 
-/// File-type icon for a tab: `{ glyph, color }`. `glyph` is a Nerd Font code point (the app bundles
-/// "Symbols Nerd Font Mono" to draw it); `color` is `#rrggbb`, picked for a dark or light tab bar.
-/// Pure lookup: it never touches the disk, so the file name does not even have to exist.
+/// File-type icon for a tab or project tree: `{ glyph, color }`. `glyph` is a Nerd Font code point
+/// (the app bundles "Symbols Nerd Font Mono" to draw it); `color` is `#rrggbb`, picked for a dark
+/// or light theme. Pure lookup: it never touches the disk, so the name does not have to exist.
 pub async fn file_icon(State(_st): St, req: Request) -> Res {
-    let IconReq { name, dark } = body(req).await?;
-    let name = name.unwrap_or_default();
+    let IconReq { name, dark, dir } = body(req).await?;
+    let raw = name.unwrap_or_default();
+    let trimmed = raw.trim();
+    let is_dir = dir.unwrap_or(false) || trimmed.ends_with('/') || trimmed.ends_with('\\');
     // keep only the last path component, so "dir/Cargo.toml" and "Cargo.toml" give the same icon
-    let base = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let base = if base.is_empty() { "untitled.md" } else { base };
     let theme = if dark.unwrap_or(true) { devicons::Theme::Dark } else { devicons::Theme::Light };
-    let icon = devicons::icon_for_file(base, &Some(theme));
+    let icon = if is_dir {
+        // devicons treats a trailing slash as a directory (and lets directory icons win over dots)
+        devicons::icon_for_file(std::path::Path::new(&format!("{base}/")), &Some(theme))
+    } else {
+        devicons::icon_for_file(base, &Some(theme))
+    };
     ok(json!({ "glyph": icon.icon.to_string(), "color": icon.color }))
 }
 
@@ -914,9 +945,10 @@ struct LsReq {
 pub async fn ls(State(st): St, req: Request) -> Res {
     let LsReq { dir } = body(req).await?;
     let dir = dir.filter(|d| !d.is_empty()).unwrap_or_else(|| ".".into());
-    let abs = paths::normalize(&st.root.join(&dir));
-    if abs != st.root && !in_root(&st.root, &abs) {
-        return Err(ApiError::new(403, "Outside the root folder"));
+    let abs = to_abs_any(&st, Some(dir))?;
+    let meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
+    if !meta.is_dir() {
+        return Err(ApiError::new(400, "That path is not a folder"));
     }
     let mut entries: Vec<(bool, String)> = vec![]; // (is_dir, name)
     let mut rd = tokio::fs::read_dir(&abs).await.map_err(io_err)?;
@@ -937,9 +969,14 @@ pub async fn ls(State(st): St, req: Request) -> Res {
     let parent = if at_root { Value::Null } else { Value::String(rel(&st.root, abs.parent().unwrap_or(&st.root))) };
     ok(json!({
         "dir": if at_root { String::new() } else { rel(&st.root, &abs) },
+        "path": abs.to_string_lossy(),
         "parent": parent,
         "root": st.root.to_string_lossy(),
-        "entries": entries.iter().map(|(d, n)| json!({ "name": n, "type": if *d { "dir" } else { "file" } })).collect::<Vec<_>>(),
+        "entries": entries.iter().map(|(d, n)| json!({
+            "name": n,
+            "type": if *d { "dir" } else { "file" },
+            "path": abs.join(n).to_string_lossy(),
+        })).collect::<Vec<_>>(),
     }))
 }
 
@@ -1047,22 +1084,19 @@ pub async fn file_info(State(st): St, req: Request) -> Res {
 }
 
 /// Existence check for the name field: the page refuses a rename that would overwrite an existing
-/// file. Stat only — no content is read, and the same path policy as every other file route applies.
+/// file or folder. Stat only — no content is read, and the same path policy as every other route applies.
 pub async fn path_exists(State(st): St, req: Request) -> Res {
     let PathReq { path } = body(req).await?;
-    let abs = to_abs(&st, path)?;
+    let abs = to_abs_any(&st, path)?;
     let exists = tokio::fs::symlink_metadata(&abs).await.is_ok();
     ok(json!({ "exists": exists }))
 }
 
-/// Reveals the file in Finder, selected. Same path policy as reading; macOS only, like the app.
+/// Reveals a file or folder in Finder, selected. Same path policy as reading; macOS only, like the app.
 pub async fn reveal(State(st): St, req: Request) -> Res {
     let PathReq { path } = body(req).await?;
-    let abs = to_abs(&st, path)?;
-    let meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
-    if !meta.is_file() {
-        return Err(ApiError::new(404, "File not found"));
-    }
+    let abs = to_abs_any(&st, path)?;
+    let _meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
     let out = tokio::process::Command::new("/usr/bin/open")
         .arg("-R")
         .arg(&abs)
@@ -1075,6 +1109,256 @@ pub async fn reveal(State(st): St, req: Request) -> Res {
         return Err(ApiError::new(500, if msg.is_empty() { "Finder could not open the file".to_string() } else { msg }));
     }
     ok(json!({ "ok": true }))
+}
+
+/// Registers a project folder chosen by the user in the app's native Open panel. Requires the
+/// native token (the page can never approve a folder by itself).
+pub async fn project_open(State(st): St, req: Request) -> Res {
+    require_native(&st, req.headers())?;
+    let PathReq { path } = body(req).await?;
+    let p = path.filter(|s| !s.trim().is_empty() && !s.contains('\0')).ok_or_else(|| ApiError::new(400, "Invalid path"))?;
+    let abs = paths::resolve(&st.root, &p);
+    let meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
+    if !meta.is_dir() {
+        return Err(ApiError::new(400, "That path is not a folder"));
+    }
+    approve(&st, abs.clone());
+    ok(json!({ "ok": true, "path": abs.to_string_lossy() }))
+}
+
+#[derive(Deserialize, Default)]
+struct RenameReq {
+    path: Option<String>,
+    #[serde(rename = "newName")]
+    new_name: Option<String>,
+}
+
+fn valid_entry_name(name: &str) -> Result<(), ApiError> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(ApiError::new(400, "That name is not allowed"));
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') || name.chars().any(|c| c.is_control()) {
+        return Err(ApiError::new(400, "A name cannot contain / \\ or control characters"));
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err(ApiError::new(400, "A name cannot end with a dot or space"));
+    }
+    if name.len() > 255 {
+        return Err(ApiError::new(400, "That name is too long"));
+    }
+    Ok(())
+}
+
+/// True when `path` is `base` or lies inside it.
+fn same_or_under(path: &std::path::Path, base: &std::path::Path) -> bool {
+    path == base || path.starts_with(base)
+}
+
+/// Moves an approved path (and, for folders, everything under it) to the new location.
+fn rekey_approved(st: &AppState, old: &std::path::Path, new: &std::path::Path, is_dir: bool) {
+    let mut ap = st.approved.lock().unwrap();
+    let mut changed = false;
+    let old_entries: Vec<PathBuf> = ap.iter().cloned().collect();
+    for entry in old_entries {
+        if entry == old || (is_dir && entry.starts_with(old)) {
+            let suffix = entry.strip_prefix(old).unwrap_or(std::path::Path::new(""));
+            ap.remove(&entry);
+            ap.insert(new.join(suffix));
+            changed = true;
+        }
+    }
+    drop(ap);
+    if changed {
+        save_approved(st);
+    }
+}
+
+fn drop_approved_under(st: &AppState, target: &std::path::Path, is_dir: bool) {
+    let mut ap = st.approved.lock().unwrap();
+    let before = ap.len();
+    ap.retain(|entry| !(entry == target || (is_dir && entry.starts_with(target))));
+    let changed = ap.len() != before;
+    drop(ap);
+    if changed {
+        save_approved(st);
+    }
+}
+
+/// Real filesystem rename for a file or folder. Open document sessions, journals, cursors and
+/// remembered permissions are re-keyed so every tab follows the new path.
+pub async fn rename_path(State(st): St, req: Request) -> Res {
+    let RenameReq { path, new_name } = body(req).await?;
+    let abs = to_abs_any(&st, path)?;
+    let new_name = new_name.unwrap_or_default();
+    valid_entry_name(&new_name)?;
+    let meta = tokio::fs::symlink_metadata(&abs).await.map_err(io_err)?;
+    let is_dir = meta.is_dir();
+    if !is_dir && !has_allowed_ext(std::path::Path::new(&new_name)) {
+        return Err(ApiError::new(400, "That file type is not supported"));
+    }
+    let parent = abs.parent().ok_or_else(|| ApiError::new(400, "Cannot rename this folder"))?;
+    let target = parent.join(&new_name);
+    if target == abs {
+        return ok(json!({
+            "ok": true,
+            "path": rel(&st.root, &abs),
+            "abs": abs.to_string_lossy(),
+            "name": new_name,
+        }));
+    }
+    if tokio::fs::symlink_metadata(&target).await.is_ok() {
+        let mut e = ApiError::new(409, "A file or folder with that name already exists");
+        e.extra.insert("exists".into(), Value::Bool(true));
+        return Err(e);
+    }
+    tokio::fs::rename(&abs, &target).await.map_err(io_err)?;
+
+    // Re-key live document sessions and their journals.
+    let sessions = st.sessions.lock().unwrap_or_else(|e| e.into_inner()).all();
+    for sess in sessions {
+        let mut state = sess.lock.lock().await;
+        let Some(cur) = state.path.clone() else { continue };
+        if same_or_under(&cur, &abs) {
+            let suffix = cur.strip_prefix(&abs).unwrap_or(std::path::Path::new(""));
+            let next = target.join(suffix);
+            let old_journal = state.journal.clone();
+            let new_journal = docsession::journal_path(&sess.client, Some(&next));
+            if old_journal != new_journal {
+                let _ = tokio::fs::create_dir_all(docsession::drafts_dir()).await;
+                let _ = tokio::fs::rename(&old_journal, &new_journal).await;
+            }
+            state.path = Some(next);
+            state.journal = new_journal;
+        }
+    }
+
+    // Re-key remembered cursor positions.
+    {
+        let old_s = abs.to_string_lossy().into_owned();
+        let new_s = target.to_string_lossy().into_owned();
+        let mut map = st.cursors.lock().unwrap();
+        let mut changed = false;
+        let keys: Vec<String> = map.keys().cloned().collect();
+        for key in keys {
+            let matches = key == old_s || (is_dir && key.starts_with(&format!("{old_s}/")));
+            if matches {
+                if let Some(pos) = map.remove(&key) {
+                    let next = if key == old_s { new_s.clone() } else { format!("{new_s}{}", &key[old_s.len()..]) };
+                    map.insert(next, pos);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            save_cursors(&map);
+        }
+    }
+
+    rekey_approved(&st, &abs, &target, is_dir);
+    {
+        let mut last = st.last_open.lock().unwrap();
+        if let Some(p) = last.clone() {
+            if same_or_under(&p, &abs) {
+                let suffix = p.strip_prefix(&abs).unwrap_or(std::path::Path::new(""));
+                *last = Some(target.join(suffix));
+            }
+        }
+    }
+    ok(json!({
+        "ok": true,
+        "path": rel(&st.root, &target),
+        "abs": target.to_string_lossy(),
+        "name": new_name,
+        "isDir": is_dir,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct TrashReq {
+    path: Option<String>,
+}
+
+fn trash_script() -> &'static str {
+    r#"ObjC.import('Foundation');
+function run(argv) {
+  var url = $.NSURL.fileURLWithPath(argv[0]);
+  var resulting = Ref();
+  var err = Ref();
+  var ok = $.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, resulting, err);
+  if (!ok) {
+    var msg = 'Could not move to Trash';
+    try { msg = ObjC.unwrap(err[0].localizedDescription) || msg; } catch (e) {}
+    throw msg;
+  }
+  return 'ok';
+}"#
+}
+
+/// Moves a file or folder to the macOS Trash and drops its live sessions/journals/cursors.
+pub async fn trash_path(State(st): St, req: Request) -> Res {
+    let TrashReq { path } = body(req).await?;
+    let abs = to_abs_any(&st, path)?;
+    let meta = tokio::fs::symlink_metadata(&abs).await.map_err(io_err)?;
+    let is_dir = meta.is_dir();
+    if abs == st.root {
+        return Err(ApiError::new(400, "Cannot delete the root folder"));
+    }
+    let out = tokio::process::Command::new("/usr/bin/osascript")
+        .arg("-l")
+        .arg("JavaScript")
+        .arg("-e")
+        .arg(trash_script())
+        .arg(&abs)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(io_err)?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(ApiError::new(500, if msg.is_empty() { "Could not move to Trash".to_string() } else { msg }));
+    }
+
+    // Drop sessions and journals for the deleted path (and anything inside a deleted folder).
+    let sessions = st.sessions.lock().unwrap_or_else(|e| e.into_inner()).all();
+    let mut drop_clients = Vec::new();
+    for sess in sessions {
+        let state = sess.lock.lock().await;
+        if let Some(cur) = &state.path {
+            if same_or_under(cur, &abs) {
+                let _ = tokio::fs::remove_file(&state.journal).await;
+                drop_clients.push(sess.client.clone());
+            }
+        }
+    }
+    if !drop_clients.is_empty() {
+        let mut map = st.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for c in drop_clients {
+            map.remove(&c);
+        }
+    }
+
+    {
+        let old_s = abs.to_string_lossy().into_owned();
+        let mut map = st.cursors.lock().unwrap();
+        let before = map.len();
+        map.retain(|key, _| !(key == &old_s || (is_dir && key.starts_with(&format!("{old_s}/")))));
+        let changed = map.len() != before;
+        drop(map);
+        if changed {
+            let map = st.cursors.lock().unwrap();
+            save_cursors(&map);
+        }
+    }
+    drop_approved_under(&st, &abs, is_dir);
+    {
+        let mut last = st.last_open.lock().unwrap();
+        if let Some(p) = last.clone() {
+            if same_or_under(&p, &abs) {
+                *last = None;
+            }
+        }
+    }
+    ok(json!({ "ok": true, "isDir": is_dir }))
 }
 
 /* ---------- syntax colouring (see highlight.rs) ---------- */
@@ -1240,6 +1524,10 @@ struct DocOpenReq {
     /// Discard any journal for this client+path and open the file as it is on disk (the page
     /// reopens the same file in a tab after the user confirmed discarding unsaved changes).
     fresh: Option<bool>,
+    /// Copy the live draft (mirror + flushed baseline) from another tab's session for the same
+    /// path. Used by "Open in new tab" so the new tab resumes unsaved edits too.
+    #[serde(rename = "cloneFrom")]
+    clone_from: Option<String>,
 }
 
 /// Opens (or resumes) the session for one tab. With `path`: reads the file through the same
@@ -1247,7 +1535,7 @@ struct DocOpenReq {
 /// sets `crlf` from the raw bytes. Without `path`: an unlinked draft whose journal IS the
 /// draft. A journal with unflushed entries resumes the mirror exactly where it was acked.
 pub async fn doc_open(State(st): St, req: Request) -> Res {
-    let DocOpenReq { client, path, fresh } = body(req).await?;
+    let DocOpenReq { client, path, fresh, clone_from } = body(req).await?;
     let client = client
         .filter(|c| valid_client(c))
         .ok_or_else(|| ApiError::new(400, "Invalid client id"))?;
@@ -1290,6 +1578,99 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
         }
         None => (0, String::new(), 0, false, String::new()),
     };
+
+    // "Open in new tab": clone the source tab's live draft (or its journal) instead of starting
+    // from disk, so unsaved edits follow the user into the new tab.
+    if let Some(source) = clone_from.filter(|s| valid_client(s) && *s != client) {
+        let mut cloned: Option<(ropey::Rope, ropey::Rope, u64, bool, String, u64)> = None;
+        let src = st.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&source);
+        if let Some(src_sess) = src {
+            let state = src_sess.lock.lock().await;
+            if state.path == abs {
+                cloned = Some((
+                    state.rope.clone(),
+                    state.baseline_rope.clone(),
+                    state.rev,
+                    state.crlf,
+                    state.base_mtime.clone(),
+                    state.base_bytes,
+                ));
+            }
+        }
+        if cloned.is_none() {
+            // The source tab may be suspended/evicted: recover its journal directly.
+            let source2 = source.clone();
+            let abs2 = abs.clone();
+            let file2 = file.clone();
+            let recovered = tokio::task::spawn_blocking(move || {
+                docsession::recover(&source2, abs2.as_deref(), file2)
+            })
+            .await
+            .map_err(|_| ApiError::new(500, "Session recovery failed"))?;
+            let baseline = file.as_ref().map(|(_, _, r, _)| r.clone()).unwrap_or_default();
+            cloned = Some((
+                recovered.rope,
+                baseline,
+                recovered.rev,
+                recovered.crlf,
+                file.as_ref().map(|(m, _, _, _)| m.clone()).unwrap_or_default(),
+                file.as_ref().map(|(_, b, _, _)| *b).unwrap_or(0),
+            ));
+        }
+        if let Some((rope, baseline_rope, rev, crlf, base_mtime, base_bytes)) = cloned {
+            let journal = docsession::journal_path(&client, abs.as_deref());
+            let journal2 = journal.clone();
+            let client2 = client.clone();
+            let abs3 = abs.clone();
+            let rope2 = rope.clone();
+            let mtime2 = base_mtime.clone();
+            tokio::task::spawn_blocking(move || {
+                docsession::journal_snapshot(
+                    &journal2,
+                    &client2,
+                    abs3.as_deref(),
+                    rev,
+                    &rope2,
+                    crlf,
+                    &mtime2,
+                    base_bytes,
+                )
+            })
+            .await
+            .map_err(|_| ApiError::new(500, "Snapshot failed"))?
+            .map_err(io_err)?;
+            let dirty = rope != baseline_rope;
+            let sess = Arc::new(docsession::DocSession {
+                client: client.clone(),
+                lock: tokio::sync::Mutex::new(docsession::SessionState {
+                    path: abs.clone(),
+                    journal,
+                    rev,
+                    rope: rope.clone(),
+                    baseline_rope,
+                    crlf,
+                    base_mtime,
+                    base_bytes,
+                }),
+            });
+            st.sessions.lock().unwrap_or_else(|e| e.into_inner()).put(sess);
+            return ok(json!({
+                "rev": rev,
+                "bytes": rope.len_bytes() as u64,
+                "len": rope.len_utf16_cu(),
+                "file_bytes": bytes,
+                "crlf": crlf,
+                "mtime": mtime,
+                "max_line": max_line,
+                "readonly": readonly,
+                "reason": reason,
+                "resumed": dirty,
+                "dirty": dirty,
+                "path": abs.as_ref().map(|p| rel(&st.root, p)).unwrap_or_default(),
+                "name": abs.as_ref().map(|p| file_name(p)).unwrap_or_default(),
+            }));
+        }
+    }
 
     let (client2, abs2) = (client.clone(), abs.clone());
     let fresh = fresh.unwrap_or(false);

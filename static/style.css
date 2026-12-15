@@ -1,4 +1,9 @@
 /* static/style.css */
+@font-face {
+  font-family: "Symbols Nerd Font Mono";
+  src: url("fonts/SymbolsNerdFontMono-Regular.ttf") format("truetype");
+  font-display: block;
+}
 /* ---------- Tokens ---------- */
 :root {
   --ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -28,6 +33,7 @@
   --code-head: #e9edf4;
   --inline-bg: #eceff5;
   --sel: #cfe0ff;
+  --sidebar-bg: #FFFFFF;
 
   --t-comment: #7a8497;
   --t-punct: #5b6577;
@@ -57,6 +63,7 @@
   --code-head: #181e28;
   --inline-bg: #1e2531;
   --sel: #28437a;
+  --sidebar-bg: #1E1E1E;
 
   --t-comment: #667085;
   --t-punct: #8c97ab;
@@ -105,6 +112,14 @@ button, select, input { font: inherit; color: inherit; }
   flex-wrap: wrap;
 }
 .file { display: flex; align-items: baseline; min-width: 0; margin-right: auto; }
+.menu-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; padding: 0; flex: 0 0 auto;
+  background: transparent; border: 1px solid var(--line); border-radius: 8px; cursor: pointer;
+}
+.menu-btn[hidden] { display: none; }
+.menu-btn:hover { background: var(--hover); }
+.menu-btn[aria-pressed="true"] { background: var(--hover); }
 .name {
   width: 14ch;
   max-width: 40vw;
@@ -163,6 +178,75 @@ button, select, input { font: inherit; color: inherit; }
 :root[data-theme-pref="light"] #btnTheme .i-light,
 :root[data-theme-pref="dark"] #btnTheme .i-dark { display: block; }
 .sel select { padding-right: 6px; background: var(--panel); }
+
+/* ---------- Workspace & project tree sidebar ---------- */
+.workspace { display: flex; min-height: 0; min-width: 0; }
+.workspace > .panes { flex: 1 1 auto; min-width: 0; }
+.project-sidebar {
+  width: 240px; min-width: 180px; max-width: 45vw; flex: 0 0 auto;
+  display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  background: var(--sidebar-bg); border-right: 1px solid var(--line);
+}
+.project-sidebar[hidden] { display: none; }
+.project-head {
+  padding: 10px 12px 6px; font-size: 12px; font-weight: 600; color: var(--muted);
+  text-transform: uppercase; letter-spacing: .04em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.project-tree { flex: 1 1 auto; overflow: auto; padding: 2px 0 12px; font-size: 13px; }
+.tree-row {
+  display: flex; align-items: center; gap: 4px; height: 24px; padding-right: 8px;
+  cursor: pointer; user-select: none; white-space: nowrap; color: var(--text);
+}
+.tree-row:hover { background: var(--hover); }
+.tree-row.selected { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.tree-chevron {
+  width: 14px; flex: 0 0 14px; display: inline-flex; justify-content: center;
+  color: var(--muted); font-size: 10px; transition: transform .1s ease;
+}
+.tree-chevron.open { transform: rotate(90deg); }
+.tree-chevron.leaf { visibility: hidden; }
+.tree-icon {
+  font-family: "Symbols Nerd Font Mono"; font-size: 14px; line-height: 1;
+  width: 16px; flex: 0 0 16px; text-align: center;
+}
+.tree-label { overflow: hidden; text-overflow: ellipsis; }
+.tree-rename {
+  flex: 1 1 auto; min-width: 0; height: 20px; padding: 1px 4px;
+  font: inherit; color: var(--text); background: var(--panel);
+  border: 1px solid var(--accent); border-radius: 4px; outline: none;
+}
+.tree-empty { padding: 8px 12px; color: var(--muted); font-size: 12px; }
+
+.ctx-menu {
+  position: fixed; z-index: 50; min-width: 180px; padding: 4px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .25);
+}
+.ctx-menu button {
+  display: block; width: 100%; text-align: left; padding: 6px 10px;
+  background: transparent; border: 0; border-radius: 5px; cursor: pointer;
+  font: 13px var(--ui); color: var(--text);
+}
+.ctx-menu button:hover { background: var(--hover); }
+.ctx-menu button.danger { color: var(--t-del); }
+.ctx-sep { height: 1px; margin: 4px 0; background: var(--line); }
+
+.tree-confirm {
+  position: fixed; z-index: 55; width: 240px; padding: 10px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .25);
+}
+.tree-confirm-msg { font: 13px/1.4 var(--ui); color: var(--text); margin-bottom: 10px; }
+.tree-confirm-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.tree-confirm-actions button {
+  padding: 5px 10px; border-radius: 6px; cursor: pointer; font: 12px var(--ui);
+  background: transparent; border: 1px solid var(--line); color: var(--text);
+}
+.tree-confirm-actions button:hover { background: var(--hover); }
+.tree-confirm-actions button.danger {
+  background: var(--t-del); border-color: var(--t-del); color: #fff; font-weight: 600;
+}
+.tree-confirm-actions button.danger:hover { filter: brightness(1.08); }
 
 /* ---------- Panes ---------- */
 .panes { display: grid; grid-template-columns: 1fr 1fr; min-height: 0; }
@@ -476,7 +560,7 @@ button, select, input { font: inherit; color: inherit; }
 
 /* ---------- Print: just the rendered document ---------- */
 @media print {
-  .bar, .status, .pane-edit, .pane-compare, .codehead .copy { display: none !important; }
+  .bar, .status, .pane-edit, .pane-compare, .codehead .copy, .project-sidebar, .ctx-menu, .tree-confirm { display: none !important; }
   html, body, .app { height: auto; }
   .panes { display: block; }
   .pane-preview { overflow: visible; background: #fff; }

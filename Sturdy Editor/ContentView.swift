@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import AppKit
 
 struct ContentView: View {
 
@@ -69,6 +70,9 @@ struct ContentView: View {
             // before falling back to a blank one.
             try? await Task.sleep(for: .milliseconds(400))
             viewModel.ensureAtLeastOneTab()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            viewModel.refreshSelectedProjectTree()
         }
         .onReceive(NotificationCenter.default.publisher(for: .newTabRequested)) { _ in
             viewModel.addTab()

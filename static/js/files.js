@@ -352,7 +352,7 @@ let openToken = 0;
 // Opens a file through this tab's document session: doc/open builds (or resumes) the mirror on
 // the helper, then the text comes back in chunks through /api/doc/text. The previous document's
 // session is kept until the new one exists, so a failed open never loses the old draft.
-async function openDocument(path) {
+async function openDocument(path, opts = {}) {
   const token = ++openToken;
   clearTimeout(restoreRetryTimer);   // a pending boot-restore retry must not fight this open
   restoreToken++;
@@ -373,7 +373,7 @@ async function openDocument(path) {
   try {
     // Reopening a path resumes its journal (the draft is never silently discarded); the
     // same-file case is short-circuited in openHandedOver before this can run.
-    meta = await requestDocOpenWithRetry(path, {}, 3, () => token !== openToken);
+    meta = await requestDocOpenWithRetry(path, opts, 3, () => token !== openToken);
   } catch (err) {
     sessionBusy = false;
     if (token !== openToken) return;

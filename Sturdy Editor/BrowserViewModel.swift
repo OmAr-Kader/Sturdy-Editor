@@ -14,6 +14,7 @@ final class BrowserViewModel {
         didSet {
             persist()
             reconcileLivePages()
+            if oldValue != selectedTabID { refreshSelectedProjectTree() }
         }
     }
 
@@ -21,13 +22,16 @@ final class BrowserViewModel {
     private static let selectedKey = "selectedTabID"
     private static let titlesKey = "openTabTitles"
     private static let filesKey = "openTabFiles"
+    private static let projectsKey = "openTabProjects"
 
     init() {
         let defaults = UserDefaults.standard
         let ids = defaults.stringArray(forKey: Self.tabsKey) ?? []
         let titles = defaults.dictionary(forKey: Self.titlesKey) as? [String: String] ?? [:]
         let files = defaults.dictionary(forKey: Self.filesKey) as? [String: String] ?? [:]
-        tabs = ids.map { BrowserTab(uuid: $0, title: titles[$0], linkPath: files[$0]) }
+        let projects = defaults.dictionary(forKey: Self.projectsKey) as? [String: String] ?? [:]
+        tabs = ids.map { BrowserTab(uuid: $0, title: titles[$0], linkPath: files[$0], projectPath: projects[$0]) }
+        for tab in tabs { tab.viewModel = self }
         let selected = defaults.string(forKey: Self.selectedKey)
         selectedTabID = tabs.contains(where: { $0.uuid == selected }) ? selected : tabs.first?.uuid
 
@@ -79,16 +83,49 @@ final class BrowserViewModel {
         defaults.set(selectedTabID, forKey: Self.selectedKey)
         defaults.set(Dictionary(uniqueKeysWithValues: tabs.map { ($0.uuid, $0.rememberedTitle) }), forKey: Self.titlesKey)
         defaults.set(Dictionary(uniqueKeysWithValues: tabs.compactMap { tab in tab.rememberedLinkPath.map { (tab.uuid, $0) } }), forKey: Self.filesKey)
+        defaults.set(Dictionary(uniqueKeysWithValues: tabs.compactMap { tab in tab.rememberedProjectPath.map { (tab.uuid, $0) } }), forKey: Self.projectsKey)
     }
 
     // MARK: - Tabs
 
     @discardableResult
-    func addTab(openFile: String? = nil) -> BrowserTab {
-        let tab = BrowserTab(openFile: openFile)
+    func addTab(openFile: String? = nil, projectPath: String? = nil, cloneFrom: String? = nil, reveal: String? = nil) -> BrowserTab {
+        let tab = BrowserTab(openFile: openFile, projectPath: projectPath, cloneFrom: cloneFrom, reveal: reveal)
+        tab.viewModel = self
         tabs.append(tab)
         selectedTabID = tab.uuid
         return tab
+    }
+
+    /// Page bridge: the project tree asked to open a file/folder in a new tab.
+    @MainActor
+    func handleProjectMessage(_ body: [String: Any], from tab: BrowserTab) {
+        guard let type = body["type"] as? String else { return }
+        switch type {
+        case "openInNewTab":
+            let project = (body["project"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let file = (body["file"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let cloneFrom = (body["cloneFrom"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let reveal = (body["reveal"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            addTab(openFile: file, projectPath: project, cloneFrom: cloneFrom, reveal: reveal)
+            persist()
+        case "pathRenamed":
+            guard let old = body["oldPath"] as? String, let new = body["newPath"] as? String else { return }
+            let isDir = body["isDir"] as? Bool ?? false
+            for t in tabs {
+                Task { await t.applyPathRename(old: old, new: new, isDir: isDir) }
+            }
+            persist()
+        case "pathDeleted":
+            guard let path = body["path"] as? String else { return }
+            let isDir = body["isDir"] as? Bool ?? false
+            for t in tabs {
+                Task { await t.applyPathDeleted(path: path, isDir: isDir) }
+            }
+            persist()
+        default:
+            break
+        }
     }
 
     /// Called shortly after launch: a file handed over by Finder/Terminal may already have created
@@ -142,6 +179,12 @@ final class BrowserViewModel {
     }
 
     func selectTab(_ tab: BrowserTab) { selectedTabID = tab.uuid }
+
+    /// Re-reads the selected tab's project tree from disk (tab resume / app activation).
+    func refreshSelectedProjectTree() {
+        guard let tab = selectedTab else { return }
+        Task { await tab.refreshProjectTree() }
+    }
 
     // MARK: - Undo / Redo
 
@@ -203,6 +246,13 @@ final class BrowserViewModel {
     }
 
     private func openOne(_ url: URL) async {
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        if isDir {
+            guard let path = await registerProject(url) else { return }
+            let opened = addTab(projectPath: path)
+            await removeBlankTabs(except: opened)
+            return
+        }
         guard let path = await register(url) else { return }
         if let existing = await tab(showing: path) {
             selectTab(existing)
@@ -217,6 +267,19 @@ final class BrowserViewModel {
     private func register(_ url: URL) async -> String? {
         do {
             return try await ServerManager.shared.registerFile(url.standardizedFileURL.path)
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Could not open \(url.lastPathComponent)"
+            alert.informativeText = error.localizedDescription
+            alert.alertStyle = .warning
+            alert.runModal()
+            return nil
+        }
+    }
+
+    private func registerProject(_ url: URL) async -> String? {
+        do {
+            return try await ServerManager.shared.registerProject(url.standardizedFileURL.path)
         } catch {
             let alert = NSAlert()
             alert.messageText = "Could not open \(url.lastPathComponent)"
@@ -262,6 +325,14 @@ final class BrowserViewModel {
             }
 
             guard let url = await Self.chooseFile() else { return }     // cancelled
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir {
+                guard let path = await registerProject(url) else { return }
+                selectTab(target)
+                await target.openProject(path)
+                Self.bringAppForward()
+                return
+            }
             guard let path = await register(url) else { return }
 
             if let existing = await tab(showing: path, excluding: target) {
@@ -286,10 +357,10 @@ final class BrowserViewModel {
     private static func chooseFile() async -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = false
-        panel.message = "Choose the Markdown file to edit"
+        panel.message = "Choose a file or folder to open"
         panel.prompt = "Open"
 
         NSApp.activate()

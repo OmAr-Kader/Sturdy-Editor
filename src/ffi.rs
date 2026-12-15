@@ -351,6 +351,68 @@ mod tests {
     }
 
     #[test]
+    fn project_tree_rename_and_clone_draft() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let proj = dir().join("project-tree-test");
+        let sub = proj.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let a = proj.join("a.md");
+        let b = sub.join("b.md");
+        std::fs::write(&a, "# a\n").unwrap();
+        std::fs::write(&b, "# b\n").unwrap();
+
+        // /api/ls lists folders and supported files with absolute paths.
+        let body = serde_json::json!({ "dir": proj }).to_string();
+        let (s, _, out) = call("POST", "/api/ls", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        assert!(out.contains("\"name\":\"sub\"") && out.contains("\"name\":\"a.md\""), "{out}");
+        assert!(out.contains(&a.to_string_lossy().to_string()), "{out}");
+
+        // Real rename of a file: old path disappears, new path exists.
+        let body = serde_json::json!({ "path": a, "newName": "renamed.md" }).to_string();
+        let (s, _, out) = call("POST", "/api/rename", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let renamed = proj.join("renamed.md");
+        assert!(renamed.is_file() && !a.exists(), "{out}");
+        // Renaming back works because the old name is gone.
+        let body = serde_json::json!({ "path": renamed, "newName": "a.md" }).to_string();
+        let (s, _, out) = call("POST", "/api/rename", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        assert!(a.is_file() && !renamed.exists(), "{out}");
+
+        // Rename a folder and its child follows.
+        let body = serde_json::json!({ "path": sub, "newName": "sub2" }).to_string();
+        let (s, _, out) = call("POST", "/api/rename", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        assert!(proj.join("sub2").join("b.md").is_file() && !sub.exists(), "{out}");
+
+        // Open a session, edit it, then clone the draft into another client.
+        let body = serde_json::json!({ "client": "clone-src", "path": a }).to_string();
+        let (s, _, out) = call("POST", "/api/doc/open", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let opened: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let rev = opened["rev"].as_u64().unwrap();
+        let delta = serde_json::json!({
+            "client": "clone-src",
+            "rev": rev,
+            "edits": [{ "from": 0, "to": 0, "insert": "unsaved " }],
+            "len": 12,
+        }).to_string();
+        let (s, _, out) = call("POST", "/api/doc/delta", &JSON, &delta);
+        assert_eq!(s, 200, "{out}");
+        let body = serde_json::json!({ "client": "clone-dst", "path": a, "cloneFrom": "clone-src" }).to_string();
+        let (s, _, out) = call("POST", "/api/doc/open", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let cloned: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(cloned["dirty"].as_bool(), Some(true), "{out}");
+        let body = serde_json::json!({ "client": "clone-dst", "offset": 0, "length": 4096 }).to_string();
+        let (s, _, out) = call("POST", "/api/doc/text", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        assert!(out.contains("unsaved # a"), "{out}");
+    }
+
+    #[test]
     fn cursor_cache_roundtrip() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();

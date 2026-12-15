@@ -32,6 +32,9 @@
 <body>
   <div class="app" id="app" data-view="split">
     <header class="bar">
+      <button type="button" id="btnProject" class="menu-btn" title="Toggle project tree" aria-label="Toggle project tree" aria-pressed="false" hidden>
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 6h16M4 12h16M4 18h16"/></svg>
+      </button>
       <div class="file">
         <input id="docName" class="name" value="untitled" aria-label="File name">
         <span class="ext">.md</span>
@@ -92,30 +95,36 @@
       </div>
     </header>
 
-    <main class="panes" id="panes">
-      <section class="pane pane-edit" aria-label="Markdown source">
-        <!-- CodeMirror 6 mounts here (js/editor.js). Its own .cm-scroller owns the scrollbars;
-             syntax colouring, undo, spellcheck and inline suggestions are all native to it. -->
-        <div class="editor-wrap" id="edScroll">
-          <div class="editor-stack" id="edStack"></div>
-        </div>
-        <!-- Focus lands here only when Tab was NOT consumed by an inline suggestion; suggest.js then indents instead.
-             Outside the editor on purpose: focusing it must never scroll the document. -->
-        <span id="tabSink" tabindex="0" aria-hidden="true"></span>
-      </section>
-      <section class="pane pane-preview" id="previewPane" aria-label="Preview">
-        <article id="preview" class="prose"></article>
-      </section>
-      <section class="pane pane-compare" id="comparePane" aria-label="Compare your edits with the file on disk">
-        <div class="pbar">
-          <span class="plabel" id="cmpLabel" role="button" tabindex="0" title="Reload the file from disk and refresh the comparison">On disk</span>
-          <button type="button" class="pcopy" id="cmpCopy" title="Copy the original (file on disk)">Copy</button>
-        </div>
-        <!-- @codemirror/merge mounts here (js/compare.js): your editable text on the left with
-             diff bars, the file on disk read-only on the right, scrolling locked together. -->
-        <div id="cmp"></div>
-      </section>
-    </main>
+    <div class="workspace" id="workspace">
+      <aside class="project-sidebar" id="projectSidebar" aria-label="Project tree" hidden>
+        <div class="project-head" id="projectHead"></div>
+        <div class="project-tree" id="projectTree" role="tree"></div>
+      </aside>
+      <main class="panes" id="panes">
+        <section class="pane pane-edit" aria-label="Markdown source">
+          <!-- CodeMirror 6 mounts here (js/editor.js). Its own .cm-scroller owns the scrollbars;
+               syntax colouring, undo, spellcheck and inline suggestions are all native to it. -->
+          <div class="editor-wrap" id="edScroll">
+            <div class="editor-stack" id="edStack"></div>
+          </div>
+          <!-- Focus lands here only when Tab was NOT consumed by an inline suggestion; suggest.js then indents instead.
+               Outside the editor on purpose: focusing it must never scroll the document. -->
+          <span id="tabSink" tabindex="0" aria-hidden="true"></span>
+        </section>
+        <section class="pane pane-preview" id="previewPane" aria-label="Preview">
+          <article id="preview" class="prose"></article>
+        </section>
+        <section class="pane pane-compare" id="comparePane" aria-label="Compare your edits with the file on disk">
+          <div class="pbar">
+            <span class="plabel" id="cmpLabel" role="button" tabindex="0" title="Reload the file from disk and refresh the comparison">On disk</span>
+            <button type="button" class="pcopy" id="cmpCopy" title="Copy the original (file on disk)">Copy</button>
+          </div>
+          <!-- @codemirror/merge mounts here (js/compare.js): your editable text on the left with
+               diff bars, the file on disk read-only on the right, scrolling locked together. -->
+          <div id="cmp"></div>
+        </section>
+      </main>
+    </div>
 
     <footer class="status"><div class="status-in">
       <span id="stats">0 words</span>
@@ -233,6 +242,7 @@ struct GreetingView: View {
   <script src="js/cursor.js" defer></script>
   <script src="js/compare.js" defer></script>
   <script src="js/theme.js" defer></script>
+  <script src="js/project.js" defer></script>
   <script src="app.js" defer></script>
 </body>
 </html>
