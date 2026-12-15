@@ -65,6 +65,8 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks
       # Build unsigned macOS application
+      - name: Add Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Build Sturdy Editor
         shell: bash
         run: |
@@ -160,4 +162,4 @@ jobs:
           gh release upload "$TAG" "$DMG_PATH" --clobber
 
           echo "Release published:"
-          gh release view "$TAG" --web
+          gh release view "$TAG"
