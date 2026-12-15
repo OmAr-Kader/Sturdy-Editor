@@ -22,7 +22,7 @@ env:
 jobs:
   release:
     name: Build and Publish DMG
-    runs-on: xcode-27
+    runs-on: macos-27
 
     steps:
       - name: Checkout
