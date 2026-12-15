@@ -1,4 +1,6 @@
-/* Markdown rendering: code blocks (coloured by the Rust helper via /api/hl/blocks), media, block-diffed preview.
+// static/js/preview.js
+
+/* Markdown rendering: Rust returns per-block HTML (code blocks already coloured), media, block-diffed preview.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
 'use strict';
 
@@ -17,95 +19,23 @@ const ALIASES = {
 };
 const LABELS = { markup: 'html', plain: 'text', '': 'text' };
 
-// Kept for the colouring diagnostics/statistics of preview code blocks (was in highlight.js).
-const hlBlockStat = { asked: 0, coloured: 0, plain: 0, failed: 0, cached: 0 };
-
 function escapeHtml(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-// Memo cache limited by entry count AND total characters (key + value). A count alone is not
-// enough: a few huge code blocks would pin megabytes. The newest entry always stays, so one
-// oversized block is still found again by the repaint that follows the edit.
-function sizedCache(maxEntries, maxChars) {
-  const m = new Map();
-  let chars = 0;
-  return {
-    get: (k) => m.get(k),
-    set(k, v) {
-      m.set(k, v);
-      chars += k.length + v.length;
-      while (m.size > 1 && (m.size > maxEntries || chars > maxChars)) {
-        const [oldK, oldV] = m.entries().next().value;   // oldest first
-        m.delete(oldK);
-        chars -= oldK.length + oldV.length;
-      }
-      return v;
-    },
-  };
-}
-
-// Code blocks are coloured by the Rust helper (src/highlight.rs). A block shows as plain code first and is coloured as
-// soon as the answer arrives; all blocks of one render go in a single request, and a block seen before is
-// taken from this cache without any request.
-const hlCache = sizedCache(400, 1000000);
-let blockQueue = [];
-let blockTimer = 0;
-
-function queueBlock(item) {
-  blockQueue.push(item);
-  if (!blockTimer) blockTimer = setTimeout(flushBlocks, 0);
-}
-
-async function flushBlocks() {
-  blockTimer = 0;
-  const batch = blockQueue;
-  blockQueue = [];
-  if (!batch.length) return;
-  const keys = [], items = [];
-  batch.forEach((it) => {
-    if (!keys.includes(it.key)) { keys.push(it.key); items.push({ mode: 'code', lang: it.raw, text: it.source }); }
-  });
-  let results = null;
-  hlBlockStat.asked += items.length;
-  try {
-    results = (await api('/api/hl/blocks', { items }, 20000)).results;
-  } catch (err) {
-    hlBlockStat.failed++;
-    // helper busy or restarting: try once more shortly, then leave the plain code as it is
-    const again = batch.filter((it) => (it.tries = (it.tries || 0) + 1) < 3);
-    again.forEach((it) => blockQueue.push(it));
-    if (again.length && !blockTimer) blockTimer = setTimeout(flushBlocks, 1500);
-    return;
-  }
-  batch.forEach((it) => {
-    const r = results[keys.indexOf(it.key)];
-    if (!r) return;
-    if (r.ok) {
-      hlBlockStat.coloured++;
-      let html = hlCache.get(it.key);
-      if (html === undefined) html = hlCache.set(it.key, r.lines.join('\n'));
-      it.code.innerHTML = html;
-      it.code.className = 'language-' + it.lang;
-      it.pre.className = 'language-' + it.lang;
-    } else {
-      hlBlockStat.plain++;
-      it.wrap.dataset.lang = 'text';                 // no colouring for this language
-    }
-  });
-}
-
+// Fallback wrapper for a raw <pre><code> that did not come from the Rust renderer. Highlighting is
+// done in Rust now; this only keeps the .codeblock/.codehead/.copy contract for any leftover markup.
 function enhanceCodeBlocks(root) {
   root.querySelectorAll('pre > code').forEach((code) => {
     const pre = code.parentElement;
+    if (pre.closest('.codeblock')) return;
     const match = /(?:^|\s)language-([^\s]+)/.exec(code.className);
     const raw = match ? match[1].toLowerCase() : '';
     const lang = ALIASES[raw] || raw;
-    const source = code.textContent.replace(/\n$/, '');
 
     const wrap = document.createElement('div');
     wrap.className = 'codeblock';
-    wrap.dataset.lang = lang && lang !== 'plain' ? lang : 'text';   // corrected when the helper says it has no colouring
+    wrap.dataset.lang = lang && lang !== 'plain' ? lang : 'text';
 
     const head = document.createElement('div');
     head.className = 'codehead';
@@ -116,19 +46,7 @@ function enhanceCodeBlocks(root) {
 
     pre.replaceWith(wrap);
     wrap.append(head, pre);
-
-    if (!lang || lang === 'plain') { code.textContent = source; return; }
-    const key = raw + '\u0000' + source;
-    const hit = hlCache.get(key);
-    if (hit !== undefined) {
-      hlBlockStat.cached++;
-      code.innerHTML = hit;
-      code.className = 'language-' + lang;
-      pre.className = 'language-' + lang;
-      return;
-    }
-    code.textContent = source;
-    queueBlock({ code, pre, wrap, key, raw, lang, source });
+    code.textContent = code.textContent.replace(/\n$/, '');
   });
 }
 
@@ -218,6 +136,7 @@ function enhanceMedia(root) {
       node = document.createElement('img');
       node.dataset.msrc = info.show; // real src is set once attached (activateMedia)
       node.alt = alt;
+      node.setAttribute('decoding', 'async');
     }
     node.draggable = false;
     wrap.append(node);
@@ -310,39 +229,135 @@ function openPreviewLink(href) {
 function setMediaContext(dir, on) {
   if (dir === mediaBase && on === mediaOn) return;
   mediaBase = dir; mediaOn = on;
-  previewItems = null;      // cached blocks hold URLs for the old folder
+  previewBlocks = [];       // cached block nodes hold URLs for the old folder
+  preview.replaceChildren();
+  clearPreviewEdges();
   scheduleRender();
 }
 
 /* Preview is parsed by the Rust core. Keeping the parser outside WebKit avoids another large JS
   dependency and keeps unsafe raw HTML out of the document. */
-let previewItems = null;
+let previewBlocks = [];   // [{ h, nodes }] from the last render, in document order
+let previewStale = false;
+const previewClient = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2);
+
+function blockNodes(html) {
+  const t = document.createElement('template');
+  t.innerHTML = html;
+  return Array.from(t.content.childNodes);
+}
+
+// Replaces only the middle range whose hashes differ. Images/GIFs/videos in unchanged blocks keep
+// playing because their DOM nodes are never rebuilt.
+function applyPreviewBlocks(blocks) {
+  const prev = previewBlocks;
+  let start = 0;
+  while (start < prev.length && start < blocks.length && prev[start].h === blocks[start].h) start++;
+  let oldEnd = prev.length;
+  let newEnd = blocks.length;
+  while (oldEnd > start && newEnd > start && prev[oldEnd - 1].h === blocks[newEnd - 1].h) {
+    oldEnd--;
+    newEnd--;
+  }
+
+  const anchor = oldEnd < prev.length ? prev[oldEnd].nodes[0] || null : null;
+  const frag = document.createDocumentFragment();
+  const added = [];
+  for (let i = start; i < newEnd; i++) {
+    const nodes = blockNodes(blocks[i].html);
+    nodes.forEach((n) => frag.appendChild(n));
+    added.push({ h: blocks[i].h, nodes });
+  }
+
+  for (let i = start; i < oldEnd; i++) prev[i].nodes.forEach((n) => n.remove());
+  enhance(frag);                 // wrap code/media before the nodes become visible
+  if (anchor) preview.insertBefore(frag, anchor);
+  else if (previewEdgeBottom) preview.insertBefore(frag, previewEdgeBottom);
+  else preview.appendChild(frag);
+  activateMedia(preview);        // start loads only once attached (WebKit drops earlier ones)
+  previewBlocks = prev.slice(0, start).concat(added, prev.slice(oldEnd));
+}
+
+/* The quiet "…" markers shown when a large document's preview is windowed around the caret. */
+let previewEdgeTop = null, previewEdgeBottom = null;
+function previewEdge(which) {
+  const edge = document.createElement('div');
+  edge.className = 'preview-edge';
+  edge.textContent = '…';
+  edge.title = which === 'top'
+    ? 'Earlier content is not shown while the preview follows the caret'
+    : 'Later content is not shown while the preview follows the caret';
+  return edge;
+}
+function setPreviewEdges(top, bottom) {
+  if (top && !previewEdgeTop) {
+    previewEdgeTop = previewEdge('top');
+    preview.prepend(previewEdgeTop);
+  } else if (!top && previewEdgeTop) {
+    previewEdgeTop.remove();
+    previewEdgeTop = null;
+  }
+  if (bottom && !previewEdgeBottom) {
+    previewEdgeBottom = previewEdge('bottom');
+    preview.appendChild(previewEdgeBottom);
+  } else if (!bottom && previewEdgeBottom) {
+    previewEdgeBottom.remove();
+    previewEdgeBottom = null;
+  }
+}
+function clearPreviewEdges() {
+  previewEdgeTop = null;
+  previewEdgeBottom = null;   // the nodes themselves are gone with the pane's content
+}
 
 let previewSeq = 0;
-async function renderPreview(src) {
-  if (bigMode) return;
+async function renderPreview() {
   const seq = ++previewSeq;
   try {
-    const r = await api('/api/render', { text: src }, 20000);
-    if (seq !== previewSeq || bigMode) return;
-    preview.innerHTML = r.html || '';
-    enhance(preview);
-    activateMedia(preview);
+    let r;
+    if (serverRoot && docSession) {
+      // rendered on the helper, from the mirror: no document text crosses the wire. `around`
+      // is the caret, so a large document renders the window around it. `rc` is a per-loads
+      // render id: the stale map must restart with the page, like /api/render's client does.
+      const view = cursorView();
+      const around = view ? view.state.selection.main.head : 0;
+      r = await api('/api/doc/render', { client: clientId(), rc: previewClient, seq, around }, 20000);
+    } else {
+      // no session yet (a fresh document opens its session at the first edit) or no helper:
+      // render the text directly, exactly like before.
+      r = await api('/api/render', { text: ed.view.state.doc.toString(), client: previewClient, seq }, 20000);
+    }
+    if (seq !== previewSeq || r.stale) return;
+    previewStale = false;
+    if (!Array.isArray(r.blocks)) {
+      preview.innerHTML = r.html || '';
+      previewBlocks = [];
+      clearPreviewEdges();
+      enhance(preview);
+      activateMedia(preview);
+      return;
+    }
+    setPreviewEdges(!!r.moreTop, !!r.moreBottom);
+    applyPreviewBlocks(r.blocks);
   } catch (err) {
     if (seq === previewSeq) setStatus(`Preview failed: ${err.message}`, true);
   }
 }
 
 function render() {
-  // the preview only (the editor colours itself with CodeMirror now)
-  if (!codeLang) {
-    renderPreview(ed.getValue());
-  }
-  updateStats();
+  if (!previewVisible()) { previewStale = true; return; }
+  renderPreview();
+}
+
+function previewVisible() {
+  return !codeLang && (app.dataset.view === 'split' || app.dataset.view === 'preview');
 }
 
 let renderTimer = 0;
 function scheduleRender() {
+  previewStale = true;
   clearTimeout(renderTimer);
-  renderTimer = setTimeout(render, 70);
+  const size = ed && ed.view ? ed.view.state.doc.length : 0;
+  const delay = 70 + Math.round(230 * Math.min(1, size / BIG_LIMIT));
+  renderTimer = setTimeout(render, delay);
 }

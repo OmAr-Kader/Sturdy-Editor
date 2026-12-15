@@ -30,6 +30,7 @@ fancy-regex = "0.14"
 # For ``log and `.log` files and output formatting
 tailspin = { version = "7.0", default-features = false }
 ansi-to-html = "0.2"
+ropey = "1.6.1"
 
 [dev-dependencies]
 # #[tokio::test] for the API smoke tests (tests/bigfile_api.rs)

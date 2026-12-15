@@ -80,8 +80,12 @@ Rust tests (no Xcode needed): `cargo test`.
 
 ## API (all JSON; POSTs need `X-MD-Editor: 1`; the page reaches it only through the app)
 `GET /api/hello` (api 5) · `GET /api/ping` · `POST /api/stats` · `/api/export` · `/api/resolve` ·
-`/api/pick` · `/api/picksave` · `/api/allow` · `/api/open` · `/api/last` · `/api/fileicon` ·
-`/api/read` · `/api/ls` · `/api/diff` · `/api/save` · `/api/saveas` · `GET /media/{path}` (Range supported)
+`/api/pick` · `/api/picksave` · `/api/allow` · `/api/open` · `/api/last` · `/api/getcursor` ·
+`/api/setcursor` · `/api/fileicon` · `/api/read` · `/api/ls` · `/api/diff` · `/api/save` · `/api/saveas` ·
+`GET /media/{path}` (Range supported)
+
+The helper keeps the last caret/selection per linked file (`/api/getcursor`, `/api/setcursor`). The page
+restores it and focuses the editor when a tab is created or resumed; unlinked documents are never cached.
 
 ## Large files
 

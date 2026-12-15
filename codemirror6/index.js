@@ -1,4 +1,6 @@
-import { StreamLanguage, LanguageSupport, syntaxHighlighting, HighlightStyle, foldGutter, foldKeymap, indentOnInput, bracketMatching, defaultHighlightStyle } from "@codemirror/language";
+// codemirror6/index.js
+
+import { StreamLanguage, LanguageSupport, syntaxHighlighting, HighlightStyle, foldGutter, foldKeymap, indentOnInput, bracketMatching, defaultHighlightStyle, syntaxTree } from "@codemirror/language";
 import { Tag, tags as t } from "@lezer/highlight";
 import { javascript } from "@codemirror/lang-javascript";
 import { html } from "@codemirror/lang-html";
@@ -32,7 +34,7 @@ import { protobuf } from "@codemirror/legacy-modes/mode/protobuf";
 import { cmake } from "@codemirror/legacy-modes/mode/cmake";
 import { EditorState, Compartment, Annotation, Prec } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, highlightActiveLineGutter, highlightSpecialChars, drawSelection, dropCursor, rectangularSelection, crosshairCursor, highlightActiveLine, placeholder } from "@codemirror/view";
-import { defaultKeymap, history, historyKeymap, insertTab, indentLess, undo, redo } from "@codemirror/commands";
+import { defaultKeymap, history, historyField, historyKeymap, insertTab, indentLess, undo, redo, undoDepth, redoDepth } from "@codemirror/commands";
 import {
   search,
   highlightSelectionMatches,
@@ -48,7 +50,7 @@ import {
   setSearchQuery,
   SearchQuery,
 } from "@codemirror/search";
-import { MergeView } from "@codemirror/merge";
+import { MergeView, Change, diff as mergeDiff } from "@codemirror/merge";
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
 import { oneDark, oneDarkTheme } from "@codemirror/theme-one-dark";
 
@@ -465,11 +467,36 @@ function countSearchMatches(viewOrState) {
   try {
     const cursor = query.getCursor(state);
     // eslint-disable-next-line no-unused-vars
-    for (const _ of cursor) count++;
+    for (const _ of cursor) {
+      // A huge document with a common query must not freeze the UI. 1001 is the "1000+" sentinel.
+      if (++count > 1000) return 1001;
+    }
   } catch (e) {
     return 0;
   }
   return count;
+}
+
+/**
+ * True when `pos` (or the main selection head) sits inside a Markdown fenced/indented code block.
+ * Accepts an EditorView, an EditorState, or the wrapper editor object. The answer comes from the
+ * syntax tree, so no text is scanned in the web-content process.
+ */
+function isInFencedCode(viewOrState, pos = null) {
+  const view = viewOrState && viewOrState.view ? viewOrState.view : viewOrState;
+  const state = view && view.state ? view.state : viewOrState;
+  if (!state || !state.doc) return false;
+  const at = pos == null ? state.selection.main.head : pos;
+  try {
+    let node = syntaxTree(state).resolveInner(at, -1);
+    while (node) {
+      if (node.name === "FencedCode" || node.name === "CodeBlock") return true;
+      node = node.parent;
+    }
+  } catch (e) {
+    // A tree that has not been parsed this far cannot answer; treat it as plain text.
+  }
+  return false;
 }
 
 /**
@@ -574,6 +601,7 @@ class CountingSearchPanel {
       class: "cm-search-count",
       style: "margin:0 .6em; font-size:90%; color:inherit; opacity:.8;",
     }, "0 matches");
+    this.countTimer = 0;
 
     const button = (name, onclick, content) =>
       cmElt("button", { class: "cm-button", name, onclick, type: "button" }, content);
@@ -603,7 +631,7 @@ class CountingSearchPanel {
       }, ["×"]),
     ]);
 
-    this.updateCount();
+    this.scheduleCount();
   }
 
   phrase(text) {
@@ -627,7 +655,7 @@ class CountingSearchPanel {
       this.query = query;
       this.view.dispatch({ effects: setSearchQuery.of(query) });
     }
-    this.updateCount();
+    this.scheduleCount();
   }
 
   keydown(e) {
@@ -661,7 +689,7 @@ class CountingSearchPanel {
         queryChanged = true;
       }
     } catch (e) {}
-    if (update.docChanged || queryChanged) this.updateCount();
+    if (update.docChanged || queryChanged) this.scheduleCount();
   }
 
   setQuery(query) {
@@ -688,10 +716,57 @@ class CountingSearchPanel {
         ? "0 matches"
         : count === 1
         ? "1 match"
+        : count > 1000
+        ? "1000+ matches"
         : `${count} matches`;
     this.countField.textContent = text;
   }
+
+  scheduleCount() {
+    clearTimeout(this.countTimer);
+    this.countTimer = setTimeout(() => this.updateCount(), 150);
+  }
 }
+
+/**
+ * WebKit (Safari 26 / the app's WKWebView) scrolls the content to the caret
+ * asynchronously when the editor regains focus. CodeMirror's focusPreventScroll
+ * restores the scroll position synchronously, so a click far away from the old
+ * caret still makes the viewport snap back to that old position afterwards.
+ *
+ * Capture the scroll position before CodeMirror focuses the editor, then put it
+ * back over the next few frames when the browser moved it. A small move is left
+ * alone: that is CodeMirror's own (legitimate) adjustment for the click.
+ */
+const keepScrollOnFocus = EditorView.domEventObservers({
+  mousedown(event, view) {
+    if (view.hasFocus || event.button !== 0) return;
+    const scroller = view.scrollDOM;
+    const before = scroller.scrollTop;
+    let frames = 0;
+    let cancelled = false;
+
+    // A real user scroll during the check wins over the restore.
+    const cleanup = () => {
+      scroller.removeEventListener("wheel", cancel);
+      scroller.removeEventListener("touchmove", cancel);
+    };
+    const cancel = () => { cancelled = true; cleanup(); };
+    scroller.addEventListener("wheel", cancel, { passive: true });
+    scroller.addEventListener("touchmove", cancel, { passive: true });
+
+    const check = () => {
+      if (cancelled) return;
+      if (Math.abs(scroller.scrollTop - before) > scroller.clientHeight / 2) {
+        scroller.scrollTop = before;
+      }
+      // WebKit's scroll-to-caret can land a frame or two after the focus.
+      if (++frames < 4) requestAnimationFrame(check);
+      else cleanup();
+    };
+    requestAnimationFrame(check);
+  },
+});
 
 /**
  * Builds the common CodeMirror extension set.
@@ -710,6 +785,7 @@ function buildEditorExtensions(options = {}, compartments = null) {
     syntaxHighlighting: colorize = true,
     theme = "oneDark",
     lineWrapping = false,
+    lean = false,
 
     folding = true,
     bracketMatching: enableBracketMatching = true,
@@ -742,6 +818,14 @@ function buildEditorExtensions(options = {}, compartments = null) {
     diffColors = {},
   } = options;
 
+  const leanMode = Boolean(lean);
+  const enableFolding = Boolean(folding) && !leanMode;
+  const showActiveLine = Boolean(activeLine) && !leanMode;
+  const showSelectionMatches = Boolean(selectionMatches) && !leanMode;
+  const showRectangularSelection = Boolean(enableRectangularSelection) && !leanMode;
+  const showCrosshairCursor = Boolean(enableCrosshairCursor) && !leanMode;
+  const wrapLines = Boolean(lineWrapping) && !leanMode;
+
   const searchEnabled = searchOption !== false;
   const searchConfig =
     typeof searchOption === "object" && searchOption !== null
@@ -762,7 +846,7 @@ function buildEditorExtensions(options = {}, compartments = null) {
     ...defaultKeymap,
     ...(searchEnabled ? searchKeymap : []),
     ...(enableHistory ? historyKeymap : []),
-    ...(folding ? foldKeymap : []),
+    ...(enableFolding ? foldKeymap : []),
     ...(enableAutocompletion ? completionKeymap : []),
     {
       key: "Tab",
@@ -774,10 +858,10 @@ function buildEditorExtensions(options = {}, compartments = null) {
     return [
     slot(
       "gutter",
-      showLineNumbers ? gutterExt(activeLineGutter) : [],
+      showLineNumbers ? gutterExt(activeLineGutter && !leanMode) : [],
     ),
 
-    folding ? foldGutter() : [],
+    enableFolding ? foldGutter() : [],
 
     highlightSpecialChars(),
 
@@ -786,6 +870,10 @@ function buildEditorExtensions(options = {}, compartments = null) {
     drawSelection(),
     dropCursor(),
 
+    // Keep the viewport where the user scrolled it when a click focuses the editor
+    // (WebKit scrolls to the old caret asynchronously; see keepScrollOnFocus).
+    keepScrollOnFocus,
+
     EditorState.allowMultipleSelections.of(true),
 
     indentOnInput(),
@@ -793,11 +881,11 @@ function buildEditorExtensions(options = {}, compartments = null) {
     // macOS / browser native spell check + autocorrect.
     // Shared by the single editor and both comparison panes.
     EditorView.contentAttributes.of({
-      spellcheck: "true",
-      autocorrect: "on",
+      spellcheck: leanMode ? "false" : "true",
+      autocorrect: leanMode ? "off" : "on",
       autocapitalize: "off",
       autocomplete: "on",
-      writingsuggestions: "true", // macOS inline predictive text (same attribute the old textarea had)
+      writingsuggestions: leanMode ? "false" : "true", // macOS inline predictive text (same attribute the old textarea had)
     }),
 
     slot(
@@ -807,15 +895,15 @@ function buildEditorExtensions(options = {}, compartments = null) {
         : [],
     ),
 
-    enableBracketMatching ? bracketMatching() : [],
-    enableCloseBrackets ? closeBrackets() : [],
+    enableBracketMatching && !leanMode ? bracketMatching() : [],
+    enableCloseBrackets && !leanMode ? closeBrackets() : [],
     enableAutocompletion ? autocompletion() : [],
 
-    enableRectangularSelection ? rectangularSelection() : [],
-    enableCrosshairCursor ? crosshairCursor() : [],
+    showRectangularSelection ? rectangularSelection() : [],
+    showCrosshairCursor ? crosshairCursor() : [],
 
-    activeLine ? highlightActiveLine() : [],
-    selectionMatches ? highlightSelectionMatches() : [],
+    showActiveLine ? highlightActiveLine() : [],
+    showSelectionMatches ? highlightSelectionMatches() : [],
     searchEnabled ? searchExtensionFactory() : [],
 
     Prec.high(keymap.of(keybindings)),
@@ -832,7 +920,7 @@ function buildEditorExtensions(options = {}, compartments = null) {
 
     slot(
       "wrapping",
-      lineWrapping ? EditorView.lineWrapping : [],
+      wrapLines ? EditorView.lineWrapping : [],
     ),
 
     slot(
@@ -903,6 +991,7 @@ export function createEditor({
   syntaxHighlighting: initialSyntaxHighlighting = true,
   theme = "oneDark",
   lineWrapping: initialLineWrapping = false,
+  lean: initialLean = false,
   placeholder: initialPlaceholder = "",   // MD Editor addition
 
   extensions = [],
@@ -918,6 +1007,7 @@ export function createEditor({
   let currentSyntaxHighlighting = Boolean(initialSyntaxHighlighting);
   let currentTheme = theme;
   let currentLineWrapping = Boolean(initialLineWrapping);
+  let currentLean = Boolean(initialLean);
   let currentPlaceholder = initialPlaceholder;   // MD Editor addition
 
   const compartments = createCompartments();
@@ -930,6 +1020,7 @@ export function createEditor({
     syntaxHighlighting: currentSyntaxHighlighting,
     theme: currentTheme,
     lineWrapping: currentLineWrapping,
+    lean: currentLean,
     placeholder: currentPlaceholder,   // MD Editor addition
     extensions,
   });
@@ -1008,14 +1099,14 @@ export function createEditor({
     view.dispatch({
       effects: compartments.gutter.reconfigure(
         currentLineNumbers
-          ? gutterExt(featureOptions.activeLineGutter ?? true)
+          ? gutterExt(!currentLean && (featureOptions.activeLineGutter ?? true))
           : [],
       ),
     });
   }
 
   function setLineWrapping(enabled) {
-    currentLineWrapping = Boolean(enabled);
+    currentLineWrapping = Boolean(enabled) && !currentLean;
 
     view.dispatch({
       effects: compartments.wrapping.reconfigure(
@@ -1076,10 +1167,37 @@ export function createEditor({
       }
     },
 
+    // Serializes document + selection + undo/redo history. Returns null when there is nothing to
+    // undo or redo. MD Editor.app caches this with the tab's draft so unloading a tab (Max loaded
+    // tabs) can restore its history later.
+    getStateJSON() {
+      if (undoDepth(view.state) === 0 && redoDepth(view.state) === 0) return null;
+      return JSON.stringify(view.state.toJSON({ history: historyField }));
+    },
+
+    // Restores a state produced by getStateJSON(). Extension configuration (theme, language,
+    // compartments) stays local, so the current settings still apply.
+    setStateJSON(json) {
+      view.setState(
+        EditorState.fromJSON(
+          JSON.parse(json),
+          { extensions: buildEditorExtensions(getConfig(), compartments) },
+          { history: historyField },
+        ),
+      );
+    },
+
     // Opens a different document: fresh state, fresh undo history, language re-detected from the
     // filename, and NO onChange call (use this for tab switches / opening files / boot restore).
-    loadDocument(text, newFilename = "") {
-      currentLanguage = language || detectLanguage(newFilename);
+    // `options` may override lean mode, language, syntax highlighting and wrapping for this document.
+    loadDocument(text, newFilename = "", options = {}) {
+      if (options.lean !== undefined) currentLean = Boolean(options.lean);
+      if (options.syntaxHighlighting !== undefined) currentSyntaxHighlighting = Boolean(options.syntaxHighlighting);
+      if (options.lineWrapping !== undefined) currentLineWrapping = Boolean(options.lineWrapping);
+      const explicitLanguage = Object.prototype.hasOwnProperty.call(options, "language");
+      currentLanguage = explicitLanguage
+        ? (options.language || "text")
+        : (language || detectLanguage(newFilename));
       view.setState(
         EditorState.create({
           doc: String(text),
@@ -1110,6 +1228,184 @@ export function createEditor({
   };
 }
 
+// Base URL of this bundle. The test build is an ES module, but the production
+// bundle is a classic IIFE, where `import.meta` is empty -- fall back to the
+// script element that is currently executing so the worker resolves next to
+// the bundle in both builds.
+const bundleUrl = (() => {
+  try {
+    if (import.meta.url) return import.meta.url;
+  } catch (error) {
+    // `import.meta` is not available in classic scripts.
+  }
+  if (typeof document !== "undefined" && document.currentScript) {
+    return document.currentScript.src;
+  }
+  if (typeof location !== "undefined") return location.href;
+  return "";
+})();
+
+let pendingDiff = null;
+
+function cancelPendingDiff() {
+  const pending = pendingDiff;
+  if (!pending) return;
+  pendingDiff = null;
+  pending.cancel();
+}
+
+/**
+ * Cancel the in-flight `computeDiff()` call, if there is one. Its promise is
+ * rejected with a `DOMException` named `"AbortError"`.
+ */
+export function cancelDiff() {
+  cancelPendingDiff();
+}
+
+/**
+ * Build `Change` instances from plain `[fromA, toA, fromB, toB]` quadruples — the shape the
+ * MD Editor helper's /api/doc/diff returns — for `createCompareView({ changes })`.
+ * MD Editor addition.
+ */
+export function diffChanges(pairs) {
+  return (pairs || []).map(([fromA, toA, fromB, toB]) => new Change(fromA, toA, fromB, toB));
+}
+
+/**
+ * Compute a diff between two documents in a Web Worker.
+ *
+ * Only the most recent call is kept. Starting a new call, or calling
+ * `cancelDiff()`, terminates the previous worker and rejects its promise
+ * with a `DOMException` named `"AbortError"`.
+ *
+ * @param {string} original
+ * @param {string} modified
+ * @param {{ scanLimit?: number, timeoutMs?: number }} [options]
+ * @returns {Promise<Change[]>}
+ */
+export function computeDiff(
+  original,
+  modified,
+  { scanLimit = 500, timeoutMs = 60000 } = {},
+) {
+  cancelPendingDiff();
+
+  const a = String(original);
+  const b = String(modified);
+
+  return new Promise((resolve, reject) => {
+    let worker = null;
+    let blobUrl = "";
+    let blobTried = false;
+    let settled = false;
+    let timer = 0;
+
+    const cleanupWorker = () => {
+      if (worker) {
+        try { worker.terminate(); } catch (e) { /* already gone */ }
+        worker = null;
+      }
+      if (blobUrl) {
+        URL.revokeObjectURL(blobUrl);
+        blobUrl = "";
+      }
+    };
+
+    const pending = {
+      cancel() {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupWorker();
+        reject(new DOMException("Diff cancelled", "AbortError"));
+      },
+    };
+
+    const finish = (settle, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupWorker();
+      if (pendingDiff === pending) pendingDiff = null;
+      settle(value);
+    };
+
+    const onMessage = (event) => {
+      const data = event.data;
+      if (!data || typeof data !== "object") {
+        finish(reject, new Error("Invalid diff worker response"));
+        return;
+      }
+      if (data.error != null) {
+        finish(reject, new Error(String(data.error)));
+        return;
+      }
+      try {
+        const changes = (data.changes || []).map(
+          ([fromA, toA, fromB, toB]) => new Change(fromA, toA, fromB, toB),
+        );
+        finish(resolve, changes);
+      } catch (error) {
+        finish(reject, error);
+      }
+    };
+
+    const attach = (next) => {
+      if (settled) {
+        try { next.terminate(); } catch (e) { /* ignore */ }
+        return;
+      }
+      worker = next;
+      worker.onmessage = onMessage;
+      worker.onerror = () => {
+        if (settled) return;
+        // A Worker URL on the app's custom scheme can be refused by WebKit. Retry once from a
+        // Blob URL built from the same worker source; if that fails too, report the error.
+        if (!blobTried) {
+          blobTried = true;
+          startBlob();
+          return;
+        }
+        finish(reject, new Error("Diff worker error"));
+      };
+      try {
+        worker.postMessage({ a, b, scanLimit });
+      } catch (error) {
+        finish(reject, error);
+      }
+    };
+
+    const startBlob = () => {
+      cleanupWorker();
+      const url = new URL("cm-diff-worker.js", bundleUrl);
+      fetch(url)
+        .then((r) => {
+          if (!r.ok) throw new Error(`Diff worker ${r.status}`);
+          return r.text();
+        })
+        .then((source) => {
+          if (settled) return;
+          blobUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+          attach(new Worker(blobUrl));
+        })
+        .catch((error) => finish(reject, error));
+    };
+
+    pendingDiff = pending;
+
+    timer = setTimeout(() => {
+      finish(reject, new Error("DIFF_TIMEOUT"));
+    }, timeoutMs);
+
+    try {
+      attach(new Worker(new URL("cm-diff-worker.js", bundleUrl)));
+    } catch (error) {
+      blobTried = true;
+      startBlob();
+    }
+  });
+}
+
 /**
  * Creates a real side-by-side diff view.
  *
@@ -1118,6 +1414,12 @@ export function createEditor({
  *
  * Syntax highlighting and editing features are disabled by default
  * to keep comparison mode focused on the diff.
+ *
+ * Pass `changes` (from `computeDiff(original, modified)`) to reuse a diff
+ * computed in a worker instead of running the initial diff synchronously.
+ * If `diffConfig.override` is also supplied, the precomputed `changes` still
+ * win for the initial build; keeping them consistent with that override is
+ * the caller's responsibility.
  */
 export function createCompareView({
   parent,
@@ -1149,6 +1451,7 @@ export function createCompareView({
   gutter = true,
   collapseUnchanged = { margin: 3, minSize: 4 },
   diffConfig = { scanLimit: 500 },
+  changes,
 
   diffOverlay = true,
   diffColors = {},
@@ -1196,6 +1499,56 @@ export function createCompareView({
   let currentDiffOverlay = Boolean(diffOverlay);
   let currentDiffColors = diffColors;
 
+  const primedOriginal = String(original);
+  const primedModified = String(modified);
+
+  // Optional precomputed diff. Only this path adds the one-shot override and
+  // the 50 ms fallback timeout; without `changes`, diff behavior is unchanged.
+  let compareDiffConfig = {
+    scanLimit: 500,
+    ...(diffConfig || {}),
+  };
+
+  if (changes != null) {
+    const mergedDiffConfig = {
+      scanLimit: 500,
+      timeout: 50,
+      ...(diffConfig || {}),
+    };
+    const userOverride = mergedDiffConfig.override;
+    let primed = true;
+
+    const override = (a, b) => {
+      if (
+        primed &&
+        a.length === primedOriginal.length &&
+        b.length === primedModified.length &&
+        a === primedOriginal &&
+        b === primedModified
+      ) {
+        primed = false;
+        // MergeView's presentable-diff pass mutates the array it receives,
+        // so hand it a copy to keep the caller's precomputed diff intact.
+        return changes.slice();
+      }
+
+      if (a.length + b.length > 200000) {
+        console.warn(
+          `[compare] synchronous diff on ${a.length + b.length} chars`,
+        );
+      }
+
+      if (typeof userOverride === "function") return userOverride(a, b);
+
+      return mergeDiff(a, b, {
+        scanLimit: mergedDiffConfig.scanLimit,
+        timeout: mergedDiffConfig.timeout,
+      });
+    };
+
+    compareDiffConfig = { ...mergedDiffConfig, override };
+  }
+
   // FIX 2: track the full merge configuration so reconfigure() always
   // forwards every option. `diffConfig` is intentionally omitted here,
   // so toggle changes never rebuild the underlying diff.
@@ -1235,7 +1588,7 @@ export function createCompareView({
 
   const view = new MergeView({
     a: {
-      doc: String(original),
+      doc: primedOriginal,
       extensions: buildEditorExtensions(
         {
           ...paneOptions,
@@ -1250,7 +1603,7 @@ export function createCompareView({
     },
 
     b: {
-      doc: String(modified),
+      doc: primedModified,
       extensions: buildEditorExtensions(
         {
           ...paneOptions,
@@ -1272,10 +1625,7 @@ export function createCompareView({
     highlightChanges: currentMergeConfig.highlightChanges,
     gutter: currentMergeConfig.gutter,
     collapseUnchanged: currentMergeConfig.collapseUnchanged,
-    diffConfig: {
-      scanLimit: 500,
-      ...(diffConfig || {}),
-    },
+    diffConfig: compareDiffConfig,
   });
 
   view.dom.classList.add("cm-custom-compare-view");
@@ -1457,6 +1807,13 @@ export function createCompareView({
       return countSearchMatches(view.b);
     },
 
+    /**
+     * Replace the original document.
+     *
+     * Note: replacing a large document triggers a synchronous full diff.
+     * For large reloads, rebuild the view via `computeDiff()` and
+     * `createCompareView({ changes })` instead.
+     */
     setOriginalValue(text) {
       view.a.dispatch({
         changes: {
@@ -1468,6 +1825,13 @@ export function createCompareView({
       });
     },
 
+    /**
+     * Replace the modified document.
+     *
+     * Note: replacing a large document triggers a synchronous full diff.
+     * For large reloads, rebuild the view via `computeDiff()` and
+     * `createCompareView({ changes })` instead.
+     */
     setModifiedValue(text) {
       view.b.dispatch({
         changes: {
@@ -1535,6 +1899,7 @@ export {
   languageExtension,
   logLanguage,
   countSearchMatches,
+  isInFencedCode,
 };
 
 export const languageNames = () => Object.keys(LANGUAGES);

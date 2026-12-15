@@ -317,6 +317,27 @@ final class ServerManager {
         return abs
     }
 
+    /// Registers a project folder chosen by the user in the native Open panel. The helper only
+    /// accepts this with the app's private native token (the web page cannot approve folders).
+    func registerProject(_ path: String) async throws -> String {
+        let body = try JSONSerialization.data(withJSONObject: ["path": path])
+        let reply = try await helper.send(
+            method: "POST",
+            target: "/api/project/open",
+            headers: [
+                "X-MD-Editor": "1",
+                "Content-Type": "application/json",
+                "X-MD-Native": nativeToken,
+            ],
+            body: body
+        )
+        let json = try? JSONSerialization.jsonObject(with: reply.body) as? [String: Any]
+        guard reply.status == 200, json?["ok"] as? Bool == true, let abs = json?["path"] as? String else {
+            throw ServerError.rejected((json?["error"] as? String) ?? "Unexpected response from the helper")
+        }
+        return abs
+    }
+
     /// File-type icon from the helper's `devicons` crate. Nil on any failure (helper busy or
     /// restarting): the tab then shows its plain document symbol.
     func fileIcon(name: String, dark: Bool) async -> FileIconInfo? {

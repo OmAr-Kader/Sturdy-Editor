@@ -1,9 +1,11 @@
 import SwiftUI
 import WebKit
+import AppKit
 
 struct ContentView: View {
 
     @Binding var viewModel: BrowserViewModel
+    let settings: SettingsManager
 
     @State private var windowWidth: CGFloat = 900          // matches minWidth, avoids a 0-width first frame
     private let otherToolbarItemsWidth: CGFloat = 200   // was 260: now also covers the spacer + button
@@ -28,6 +30,7 @@ struct ContentView: View {
                                 .webViewLinkPreviews(.disabled)
                                 .webViewElementFullscreenBehavior(.disabled)
                                 .scrollBounceBehavior(.basedOnSize)
+                                .background(WebViewFocusBridge(page: page, isLoading: tab.isLoading))
                         }
 
                         // A file is being dragged over the page: catch it natively (real path).
@@ -56,11 +59,25 @@ struct ContentView: View {
             }.background(WindowToolbarInstaller(viewModel: $viewModel))
         }
         .frame(minWidth: 900, minHeight: 600)
+        .onAppear {
+            NSApplication.shared.appearance = settings.theme.appearance
+            viewModel.maxLoadedTabs = settings.maxLoadedTabs
+            viewModel.theme = settings.theme
+        }
+        .onChange(of: settings.maxLoadedTabs) { _, newValue in
+            viewModel.maxLoadedTabs = newValue
+        }
+        .onChange(of: settings.theme) { _, newValue in
+            viewModel.theme = newValue
+        }
         .task {
             // A file from Finder/Terminal may be about to create the first tab; wait a moment
             // before falling back to a blank one.
             try? await Task.sleep(for: .milliseconds(400))
             viewModel.ensureAtLeastOneTab()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            viewModel.refreshSelectedProjectTree()
         }
         .onReceive(NotificationCenter.default.publisher(for: .newTabRequested)) { _ in
             viewModel.addTab()
@@ -84,9 +101,79 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .reloadRequested)) { _ in
             viewModel.selectedTab?.reload()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .undoRequested)) { _ in
+            if !viewModel.undoInEditor() { NSApp.sendAction(Selector(("undo:")), to: nil, from: nil) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .redoRequested)) { _ in
+            if !viewModel.redoInEditor() { NSApp.sendAction(Selector(("redo:")), to: nil, from: nil) }
+        }
         /*.onReceive(NotificationCenter.default.publisher(for: .findRequested)) { _ in
             viewModel.selectedTab?.showFindBar()
         }*/
+    }
+}
+
+/// Gives keyboard focus to the newly mounted WKWebView when a tab is created, selected again or
+/// resumed. The page's own `editor.focus()` only moves DOM focus; the native web view must also be
+/// the window's first responder for typing to work without an extra click.
+private struct WebViewFocusBridge: NSViewRepresentable {
+
+    let page: WebPage
+    let isLoading: Bool
+
+    final class Coordinator {
+        var lastPage: WebPage?
+        var lastLoading = false
+        var attempts = 0
+    }
+
+    private final class FocusBridgeView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = FocusBridgeView()
+        view.isHidden = true
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        let pageChanged = context.coordinator.lastPage !== page
+        let loadFinished = context.coordinator.lastLoading && !isLoading
+        context.coordinator.lastPage = page
+        context.coordinator.lastLoading = isLoading
+        guard pageChanged || loadFinished else { return }
+        context.coordinator.attempts = 0
+        focusWhenReady(nsView, expected: page, coordinator: context.coordinator)
+    }
+
+    private func focusWhenReady(_ nsView: NSView, expected: WebPage, coordinator: Coordinator) {
+        DispatchQueue.main.async {
+            guard coordinator.lastPage === expected else { return }
+            if let window = nsView.window, let webView = Self.findWebView(in: window.contentView) {
+                if window.firstResponder !== webView {
+                    window.makeFirstResponder(webView)
+                }
+                return
+            }
+            coordinator.attempts += 1
+            if coordinator.attempts < 100 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    self.focusWhenReady(nsView, expected: expected, coordinator: coordinator)
+                }
+            }
+        }
+    }
+
+    private static func findWebView(in view: NSView?) -> WKWebView? {
+        guard let view else { return nil }
+        if let webView = view as? WKWebView { return webView }
+        for subview in view.subviews {
+            if let webView = findWebView(in: subview) { return webView }
+        }
+        return nil
     }
 }
 

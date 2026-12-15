@@ -1,3 +1,5 @@
+// static/js/compare.js
+
 /* View modes, Compare via @codemirror/merge, scroll sync.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html).
 
@@ -16,29 +18,53 @@
 const VIEWS_MD = ['edit', 'split', 'compare', 'preview'];
 const VIEWS_CODE = ['edit', 'compare'];
 const compareBtn = document.querySelector('.seg button[data-view="compare"]');
+const viewSeg = document.querySelector('.seg');
+const viewThumb = viewSeg ? viewSeg.querySelector('.thumb') : null;
+function placeViewThumb() {
+  if (!viewSeg || !viewThumb) return;
+  const active = viewSeg.querySelector('button[aria-pressed="true"]');
+  if (!active || !active.offsetWidth) {
+    viewThumb.style.width = '0px';
+    return;
+  }
+  viewThumb.style.width = active.offsetWidth + 'px';
+  viewThumb.style.transform = `translateX(${active.offsetLeft - 4}px)`;
+}
+if (viewThumb) {
+  window.addEventListener('resize', placeViewThumb);
+  if (window.ResizeObserver) new ResizeObserver(placeViewThumb).observe(viewSeg);
+  else window.addEventListener('load', placeViewThumb);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(placeViewThumb);
+  placeViewThumb();
+}
 const viewKey = () => KEYS.view + (codeLang ? '.code' : '');
 const defaultView = () => (codeLang || matchMedia('(max-width: 820px)').matches ? 'edit' : 'split');
 let wanted = '';          // the user's choice; kept while Compare is unavailable (e.g. before the link is restored)
 let baseline = null;      // the file as it is on disk (LF); null = not read yet
 let baselineMtime = null; // server tag for baseline
+let compareBuilt = null;  // { original, modified } the mounted compare view was built from
+let compareToken = 0;     // invalidates an async worker diff that resolved late
+let compareComputing = false;
+const LARGE_DIFF = 200000;   // combined characters above which the worker computes the diff
 
 const compareOk = () => !!(link && serverRoot);
 function validView(v) {
   if (!(codeLang ? VIEWS_CODE : VIEWS_MD).includes(v)) v = defaultView();
   if (v === 'compare' && !compareOk()) v = codeLang ? 'edit' : 'split';
-  if (bigMode && (v === 'split' || v === 'preview')) v = 'edit';   // same rule as the disabled buttons
   return v;
 }
 
 async function readDisk() {
-  if (bigMode && link) {
+  if (link) {
     // A large original is read with the same chunked /api/readrange reader the editor open uses.
     const meta = await api('/api/filemeta', { path: link.path }, 8000);
     if (meta.bytes > MAX_NATIVE_FILE_SIZE) {
       let offset = 0, pendingCr = '';
+      let readonly = !!meta.readonly, reason = meta.reason || '';
       const chunks = [];
       while (offset < meta.bytes) {
         const part = await api('/api/readrange', { path: link.path, offset, length: BIG_CHUNK }, 15000);
+        if (part.readonly) { readonly = true; reason ||= part.reason || ''; }
         let chunk = pendingCr + (part.content || '');
         pendingCr = !part.done && chunk.endsWith('\r') ? '\r' : '';
         if (pendingCr) chunk = chunk.slice(0, -1);
@@ -47,19 +73,28 @@ async function readDisk() {
         if (part.done) break;
         await new Promise((resolve) => requestAnimationFrame(resolve));
       }
-      return { text: lfText(chunks.join('')), mtime: meta.mtime || null };
+      return { text: lfText(chunks.join('')), mtime: meta.mtime || null, readonly, reason };
     }
   }
   const r = await api('/api/read', { path: link.path }, 8000);
-  return { text: lfText(r.content), mtime: r.mtime || null };
+  return {
+    text: lfText(r.content),
+    mtime: r.mtime || null,
+    readonly: !!r.readonly,
+    reason: r.reason || '',
+  };
 }
 
 async function ensureBaseline() {
   if (baseline !== null) return true;
   try {
+    // The session's flushed baseline must match the disk copy the panes are about to show
+    // (the server-side diff compares against it).
+    if (serverRoot) await resyncDocSession();
     const disk = await readDisk();
     baseline = disk.text;
     baselineMtime = disk.mtime;
+    if (disk.readonly) setDocReadonly(true, disk.reason);
     return true;
   } catch (err) { setStatus(`Compare: could not read the file on disk: ${err.message}`, true); return false; }
 }
@@ -69,20 +104,56 @@ function setBaseline(text, mtime = null) {
   if (app.dataset.view === 'compare') refreshCompare();
 }
 
-function applyView(v) {
+/* A Save writes the session mirror. syncSessionForSave() has already acked every edit, so the
+   editor holds exactly that text. Compare must take it as its new baseline directly: setting the
+   baseline to null made the save path re-read the file (reopening the session) and, when the
+   rebuild path ran, paint `baseline || ''` — an empty original pane.
+   Outside Compare the baseline stays unknown (null) and is read lazily when Compare is opened;
+   serializing a huge document for a view that is not visible is not worth it. */
+function captureSavedText() {
+  return app.dataset.view === 'compare' ? lfText(ed.getValue()) : null;
+}
+function installSavedBaseline(saved, mtime = null) {
+  // Compare may have been opened while the write was in flight: the current text is then the
+  // best copy of the mirror (a keystroke since the write is a new edit and shows as a diff).
+  baseline = saved !== null ? saved : (app.dataset.view === 'compare' ? lfText(ed.getValue()) : null);
+  baselineMtime = mtime;
+  if (app.dataset.view === 'compare') refreshCompare();
+}
+
+function applyView(v, syncCompare = true) {
   app.dataset.view = v;
   document.querySelectorAll('.seg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === v)));
+  placeViewThumb();
   if (v === 'compare') {
-    if (!cmp) mountCompare();
+    if (!cmp && !compareComputing) mountCompare();
     refreshCompare();
-    cmp.focusModified();       // the editable side takes over from the (hidden) main editor
+    if (cmp) {
+      const sel = ed.view.state.selection.main;
+      applyCursorToView(cmp.view.b, sel.head, sel.anchor);
+      cmp.focusModified();   // the editable side takes over from the (hidden) main editor
+    }
   } else {
-    if (cmp && cmp.getModifiedValue() !== ed.getValue()) ed.setValue(cmp.getModifiedValue());   // safety net; the mirror keeps them in step
+    // Safety net when leaving Compare: keep the main editor in step with edits made there.
+    // Skipped while a large file is loading (the editor already holds the new document, while
+    // the compare panes still hold the previous one).
+    const sel = cmp ? cmp.view.b.state.selection.main : null;
+    if (syncCompare && cmp && cmp.getModifiedValue() !== ed.getValue()) {
+      ed.setValue(cmp.getModifiedValue());
+      if (serverRoot && docSession) {
+        deltaBaseUnknown = true;
+        pumpDelta();
+      }
+    }
+    if (sel) applyCursorToView(ed.view, sel.head, sel.anchor);
     if (v === 'edit' || v === 'split') ed.focus();
+    // The preview was kept up to date only while visible; catch up once when it is shown again.
+    if ((v === 'split' || v === 'preview') && previewStale) render();
   }
 }
 async function setView(view, persist = true) {
   if (persist) { wanted = view; store.set(viewKey(), view); }
+  if (!docReady) return;   // boot/loading: wanted is remembered and applied once the document is in
   let v = validView(view);
   if (v === 'compare' && !(await ensureBaseline())) v = codeLang ? 'edit' : 'split';
   applyView(v);
@@ -94,6 +165,9 @@ function refreshView() {
     compareBtn.title = compareOk() ? 'Edits on the left, the file on disk on the right'
       : 'Compare needs a linked file (open or drop a file) and the md-editor server';
   }
+  // Never mount/switch views from a not-yet-loaded editor (Compare would mount empty panes and
+  // Preview would render the placeholder). The load paths call refreshView once docReady is true.
+  if (!docReady) return;
   if (validView(wanted) !== app.dataset.view) setView(wanted, false);
 }
 document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
@@ -119,13 +193,17 @@ async function reloadBaseline() {
   const prev = cmpLabel.textContent;
   cmpLabel.textContent = 'Reading disk…';
   try {
+    // Bring the session's flushed baseline in step with the disk as it is now, then re-read
+    // the text for the right pane.
+    if (serverRoot) await resyncDocSession();
     const disk = await readDisk();
+    if (disk.readonly) setDocReadonly(true, disk.reason);
     setBaseline(disk.text, disk.mtime);   // refreshes the panes and recomputes the label
     // Unsaved means "differs from the disk copy", and the disk copy just changed. Same formula as
     // documentEdited(), minus its big-mode shortcut: this runs once per click, like the save path.
     const d = link && baseline !== null ? lfText(ed.getValue()) !== baseline : true;
     if (d !== dirty) { dirty = d; showLink(); }
-    setStatus(`Reloaded from disk at ${clock()}`);
+    setStatus(disk.readonly ? disk.reason : `Reloaded from disk at ${clock()}`);
   } catch (err) {
     cmpLabel.textContent = prev;
     setStatus(`Compare: could not read the file on disk: ${err.message}`, true);
@@ -136,11 +214,21 @@ async function reloadBaseline() {
 cmpLabel.addEventListener('click', reloadBaseline);
 cmpLabel.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); reloadBaseline(); } });
 
-function mountCompare() {
-  cmp = CM6.createCompareView({
+// Tears down the mounted panes. The rebuild path calls this only once the replacement diff is
+// ready, so the old text stays on screen instead of blanking while a large diff is computed.
+function clearCompareView() {
+  if (cmp) { cmp.destroy(); cmp = null; }
+  cmpEl.replaceChildren();
+  compareBuilt = null;
+  compareLangName = null;
+}
+
+function buildCompareView(original, modified, changes) {
+  clearCompareView();   // replace the previous panes; the old view stayed up while the diff ran
+  const options = {
     parent: cmpEl,
-    original: baseline || '',
-    modified: ed.getValue(),
+    original,
+    modified,
     filename: editorFilename(),        // both sides colour like the document being edited
     // Line numbers follow the editor's own setting (default off); #btnLines toggles both panes live.
     lineNumbers: lineNumbersOn(),
@@ -162,9 +250,70 @@ function mountCompare() {
       { key: 'Mod-y', run: redoFromCompare },
     ],
     onModifiedChange: onCompareEdit,
-  });
+  };
+  if (changes) options.changes = changes;
+  // Fade the new panes in. The old view stayed visible until this point, so the swap is a short
+  // transition instead of a flash of empty space while a large diff is computed. The build can
+  // block the main thread for a while, so wait for the transparent state to be painted before
+  // starting the fade (double rAF); otherwise the transition finishes before the first frame.
+  cmpEl.classList.add('cmp-fade');
+  cmp = CM6.createCompareView(options);
+  requestAnimationFrame(() => requestAnimationFrame(() => cmpEl.classList.remove('cmp-fade')));
+  compareBuilt = { original, modified };
   // Undo/redo from the macOS Edit menu, same as the main editor.
   cmp.view.b.contentDOM.addEventListener('beforeinput', menuHistoryInput);
+  updateCompareLabel();
+}
+
+// The initial diff runs off the main thread for large documents; the merge view is only mounted
+// once the changes are known. With the helper, the diff is computed on the helper from the
+// session mirror vs its flushed baseline — neither string is shipped anywhere. Without it, the
+// Web Worker path computes it. A failure falls back to the synchronous path.
+async function mountCompare() {
+  const original = baseline || '';
+  const modified = ed.getValue();
+  const token = ++compareToken;
+  if (original.length + modified.length > LARGE_DIFF) {
+    compareComputing = true;
+    cmpLabel.textContent = 'Computing diff…';
+    let changes = null;
+    if (serverRoot) {
+      try {
+        // every pending edit must be acked first: the diff must describe exactly the
+        // document the page shows
+        await drainDelta();
+        const r = await api('/api/doc/diff', { client: clientId() }, 30000);
+        if (Array.isArray(r.changes) && typeof CM6.diffChanges === 'function') {
+          changes = CM6.diffChanges(r.changes);
+        }
+      } catch (err) { changes = null; }
+    } else if (typeof CM6.computeDiff === 'function') {
+      try { changes = await CM6.computeDiff(original, modified); }
+      catch (err) { changes = null; }
+    }
+    if (token !== compareToken) return;
+    if (app.dataset.view !== 'compare') {
+      // Left Compare while the diff ran: allow a fresh mount next time.
+      compareComputing = false;
+      if (!cmp) cmpLabel.textContent = 'On disk';
+      return;
+    }
+    // The disk copy or the edited text may have moved while the diff ran: start over.
+    if (original !== (baseline || '') || modified !== ed.getValue()) {
+      compareComputing = false;
+      mountCompare();
+      return;
+    }
+    compareComputing = false;
+    buildCompareView(original, modified, changes || undefined);
+  } else {
+    buildCompareView(original, modified);
+  }
+  if (app.dataset.view === 'compare') {
+    const sel = ed.view.state.selection.main;
+    applyCursorToView(cmp.view.b, sel.head, sel.anchor);
+    cmp.focusModified();
+  }
 }
 
 // macOS Edit menu undo/redo arrive as beforeinput events (CodeMirror does not handle these two).
@@ -176,13 +325,13 @@ function menuHistoryInput(ev) {
 function undoFromCompare() {
   if (!cmp) return false;
   if (ed.undo() && cmp.getModifiedValue() !== ed.getValue()) cmp.setModifiedValue(ed.getValue());
-  updateCompareLabel();
+  scheduleCompareLabel();
   return true;
 }
 function redoFromCompare() {
   if (!cmp) return false;
   if (ed.redo() && cmp.getModifiedValue() !== ed.getValue()) cmp.setModifiedValue(ed.getValue());
-  updateCompareLabel();
+  scheduleCompareLabel();
   return true;
 }
 
@@ -190,23 +339,48 @@ function redoFromCompare() {
 // runs the usual pipeline (autosave, stats, dirty, preview), and undo/redo keep working through the
 // main editor's history. Our own sync pushes arrive as programmatic and are not mirrored back.
 function onCompareEdit(info) {
-  if (info.programmatic) { updateCompareLabel(); return; }
+  if (info.programmatic) { scheduleCompareLabel(); return; }
   try {
     ed.view.dispatch({ changes: info.update.changes });
   } catch (err) {
     // The two documents drifted apart (must not happen): resync wholesale, the compare side wins.
     ed.setValue(cmp.getModifiedValue());
+    if (serverRoot && docSession) {
+      deltaBaseUnknown = true;
+      pumpDelta();
+    }
   }
-  updateCompareLabel();
+  scheduleCompareLabel();
 }
 
 // Brings both panes in step with the app state (entering Compare, a new document, a new baseline).
+let compareLangName = null;
 function refreshCompare() {
-  if (!cmp || app.dataset.view !== 'compare') return;
+  if (app.dataset.view !== 'compare') return;
+  if (!cmp) return;   // a large worker diff is still running; it rechecks the text when it lands
   const text = ed.getValue();
-  if (cmp.getModifiedValue() !== text) cmp.setModifiedValue(text);
+  const original = baseline || '';
+  if (original.length + text.length > LARGE_DIFF) {
+    if (!compareBuilt || compareBuilt.original !== original || compareBuilt.modified !== text) {
+      // Keep the old panes on screen while the new diff is computed; buildCompareView swaps them
+      // in once it is ready (with a short fade), so a large Save never blanks the view.
+      mountCompare();
+    } else {
+      updateCompareLabel();
+    }
+    return;
+  }
+  if (cmp.getModifiedValue() !== text) {
+    const sel = cmp.view.b.state.selection.main;
+    cmp.setModifiedValue(text);
+    applyCursorToView(cmp.view.b, sel.head, sel.anchor);
+  }
   if (baseline !== null && cmp.getOriginalValue() !== baseline) cmp.setOriginalValue(baseline);
-  cmp.setLanguage(null, editorFilename());
+  const langName = editorFilename();
+  if (langName !== compareLangName) {
+    cmp.setLanguage(null, langName);
+    compareLangName = langName;
+  }
   updateCompareLabel();
 }
 
@@ -223,6 +397,12 @@ function updateCompareLabel() {
     }
   } catch (e) { /* the diff is being recomputed: keep the last label */ }
   cmpLabel.textContent = add || del ? `On disk · +${add} −${del}` : 'On disk · no changes';
+}
+
+let compareLabelTimer = 0;
+function scheduleCompareLabel() {
+  clearTimeout(compareLabelTimer);
+  compareLabelTimer = setTimeout(updateCompareLabel, 150);
 }
 
 /* ---------- Scroll sync (proportional, both ways; split view) ---------- */

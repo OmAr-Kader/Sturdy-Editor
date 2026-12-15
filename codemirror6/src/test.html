@@ -45,6 +45,15 @@
   #merge .cm-scroller { font-family: ui-monospace, Menlo, Consolas, monospace; }
   #stats { padding: 4px 12px; color: #7f848e; font-size: 12px; border-top: 1px solid #181a1f; background: #232730; }
   #msg { padding: 12px; color: #e5c07b; }
+  #largeDiffTest:disabled { opacity: .45; cursor: default; }
+  #stress { position: fixed; inset: 0; z-index: 20; display: none; flex-direction: column; background: #21252b; }
+  #stress.open { display: flex; }
+  #stress-controls { display: flex; align-items: center; gap: 12px; padding: 8px 12px; background: #282c34; border-bottom: 1px solid #181a1f; }
+  #stress-controls .spacer { flex: 1; }
+  #stress-merge { flex: 1; min-height: 0; overflow: hidden; }
+  #stress-merge .cm-mergeView, #stress-merge .cm-mergeViewEditors, #stress-merge .cm-mergeView .cm-editor { height: 100%; }
+  #stress-merge .cm-scroller { font-family: ui-monospace, Menlo, Consolas, monospace; }
+  #stress-log { max-height: 32%; overflow: auto; margin: 0; padding: 8px 12px; background: #1b1d23; border-top: 1px solid #181a1f; color: #abb2bf; font: 12px ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; }
 </style>
 </head>
 <body>
@@ -54,6 +63,7 @@
   <span class="dirty" id="dirty" title="Buffer differs from disk"></span>
   <button id="toggleMode">Compare with disk</button>
   <button id="toggleNumbers">Hide line numbers</button>
+  <button id="largeDiffTest">Large diff test</button>
 </header>
 <main>
   <aside>
@@ -98,10 +108,22 @@
   </div>
 </main>
 
-<script src="../vendor/codemirror6.js"></script>
-<script>
+<div id="stress">
+  <div id="stress-controls">
+    <strong>Large diff worker test</strong>
+    <span id="stress-status"></span>
+    <span class="spacer"></span>
+    <button id="stressClose">Close</button>
+  </div>
+  <div id="stress-merge"></div>
+  <pre id="stress-log"></pre>
+</div>
+
+<script type="module">
+import * as CodeMirror6 from "../vendor/codemirror6.js";
+
 const $ = (id) => document.getElementById(id);
-const { createEditor, createCompareView } = CodeMirror6;
+const { createEditor, createCompareView, computeDiff, cancelDiff } = CodeMirror6;
 
 let files = [];
 let active = null;
@@ -110,6 +132,9 @@ let comparisonMode = false;
 let mergeView = null;
 let diskContent = "";
 let statsTimer = 0;
+let stressView = null;
+let stressRun = 0;
+let stressActive = false;
 
 /* ---------- single editor ---------- */
 
@@ -307,6 +332,223 @@ $("optEditable").onchange  = () => {
   const editable = $("optEditable").checked;
   mergeView?.setReadOnly("original", !editable); // left pane only; right stays read-only
 };
+
+/* ---------- manual large-diff worker test ---------- */
+
+function stressLog(message) {
+  const line = `[stress] ${message}`;
+  console.log(line);
+  const log = $("stress-log");
+  log.textContent += (log.textContent ? "\n" : "") + line;
+  log.scrollTop = log.scrollHeight;
+}
+
+function setStressStatus(text) {
+  $("stress-status").textContent = text;
+}
+
+function makeLargeDocuments(lineCount = 50000) {
+  const changed = new Array(lineCount).fill(false);
+
+  // Recursively change the outer quarters and leave the second quarter of
+  // each segment untouched. With four levels this changes ~31.6% of lines
+  // while leaving large unchanged regions for the incremental re-diff.
+  const mark = (start, end, depth) => {
+    if (depth === 0 || end - start < 16) {
+      for (let i = start; i < end; i++) changed[i] = true;
+      return;
+    }
+    const len = end - start;
+    const q1 = start + Math.floor(len / 4);
+    const q2 = start + Math.floor(len / 2);
+    mark(start, q1, depth - 1);
+    mark(q2, end, depth - 1);
+  };
+  mark(0, lineCount, 4);
+
+  const originalLines = new Array(lineCount);
+  const modifiedLines = new Array(lineCount);
+
+  for (let i = 0; i < lineCount; i++) {
+    // Fixed-width lines keep the unchanged quarters aligned by character
+    // offset, which lets the merge diff find them without falling back.
+    const line =
+      `line ${String(i).padStart(5, "0")}: ` +
+      "the quick brown fox jumps over the lazy dog";
+    originalLines[i] = line;
+    modifiedLines[i] = changed[i]
+      ? line.replace("quick brown", "slowx green")
+      : line;
+  }
+
+  const cleanLine = Math.floor(lineCount * 3 / 8);
+
+  return {
+    original: originalLines.join("\n"),
+    modified: modifiedLines.join("\n"),
+    cleanPosition: originalLines.slice(0, cleanLine).join("\n").length,
+    changedLines: changed.filter(Boolean).length,
+  };
+}
+
+function closeStressTest() {
+  stressRun++;
+  cancelDiff();
+  if (stressView) {
+    stressView.destroy();
+    stressView = null;
+  }
+  $("stress").classList.remove("open");
+  $("stress-merge").innerHTML = "";
+  setStressStatus("");
+  if (!stressActive) $("largeDiffTest").disabled = false;
+}
+
+async function runLargeDiffTest() {
+  closeStressTest();
+  const run = ++stressRun;
+  stressActive = true;
+
+  $("stress").classList.add("open");
+  $("stress-log").textContent = "";
+  setStressStatus("Generating 50,000 lines…");
+  $("largeDiffTest").disabled = true;
+
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => {
+    const text = args.map((arg) => String(arg)).join(" ");
+    if (text.includes("[compare] synchronous diff")) warnings.push(text);
+    originalWarn.apply(console, args);
+  };
+
+  try {
+    const { original, modified, cleanPosition, changedLines } =
+      makeLargeDocuments();
+    const chars = original.length + modified.length;
+    stressLog(
+      `documents: 50,000 lines (${changedLines} changed), ${chars.toLocaleString()} chars combined`,
+    );
+    stressLog("running computeDiff() in a worker…");
+
+    let ticks = 0;
+    const ticker = setInterval(() => {
+      ticks++;
+      setStressStatus(`computeDiff running… main-thread ticks: ${ticks}`);
+    }, 10);
+
+    let changes;
+    let elapsed;
+    try {
+      const started = performance.now();
+      changes = await computeDiff(original, modified);
+      elapsed = performance.now() - started;
+    } finally {
+      clearInterval(ticker);
+    }
+
+    if (run !== stressRun) return;
+
+    stressLog(`worker diff: ${changes.length} change(s) in ${elapsed.toFixed(0)} ms`);
+    stressLog(`main-thread timer ticks during diff: ${ticks}`);
+
+    if (elapsed > 100 && ticks === 0) {
+      stressLog("FAIL: main thread appears to have been blocked");
+    } else {
+      stressLog("PASS: page stayed responsive during computeDiff()");
+    }
+
+    setStressStatus("Creating compare view from precomputed changes…");
+
+    stressView = createCompareView({
+      parent: $("stress-merge"),
+      original,
+      modified,
+      filename: "large-worker-test.txt",
+      changes,
+      readOnlyOriginal: true,
+      readOnlyModified: false,
+      highlightChanges: true,
+      gutter: true,
+      syntaxHighlighting: false,
+      history: true,
+    });
+
+    // Let MergeView finish its initial layout / any deferred work.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    if (run !== stressRun) return;
+
+    stressLog(
+      `PASS: view built from precomputed diff (${stressView.chunks.length} chunk(s))`,
+    );
+
+    const initialWarnings = warnings.filter((text) =>
+      text.includes("[compare] synchronous diff"),
+    );
+    if (initialWarnings.length) {
+      stressLog(
+        `FAIL: synchronous diff during initial build: ${initialWarnings.join(" | ")}`,
+      );
+    } else {
+      stressLog(
+        "PASS: no [compare] synchronous diff warning during initial build",
+      );
+    }
+
+    // Type in pane B, in a large unchanged region, and check that the chunks
+    // update without a large synchronous fallback diff.
+    const bView = stressView.view.b;
+    const insertPos = cleanPosition;
+    const insert = " [typed in pane B]";
+
+    bView.dispatch({
+      changes: { from: insertPos, insert },
+      userEvent: "input.type",
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (run !== stressRun) return;
+
+    const typedChange = stressView.chunks.some(
+      (chunk) => chunk.fromB <= insertPos && chunk.toB > insertPos,
+    );
+
+    if (typedChange) {
+      stressLog("PASS: typing in pane B updated the diff chunks");
+    } else {
+      stressLog("FAIL: typing in pane B did not produce a covering chunk");
+    }
+
+    const typingWarnings = warnings.slice(initialWarnings.length);
+    if (typingWarnings.length) {
+      stressLog(
+        `FAIL: synchronous diff while typing: ${typingWarnings.join(" | ")}`,
+      );
+    } else {
+      stressLog(
+        "PASS: typing stayed incremental (no [compare] synchronous diff warning)",
+      );
+    }
+
+    setStressStatus("Done");
+  } catch (error) {
+    if (run === stressRun) {
+      if (error && error.name === "AbortError") {
+        stressLog("cancelled");
+      } else {
+        stressLog(`FAIL: ${error && error.message ? error.message : error}`);
+      }
+      setStressStatus("Failed");
+    }
+  } finally {
+    console.warn = originalWarn;
+    stressActive = false;
+    $("largeDiffTest").disabled = false;
+  }
+}
+
+$("largeDiffTest").onclick = runLargeDiffTest;
+$("stressClose").onclick = closeStressTest;
 
 /* ---------- bootstrap ---------- */
 

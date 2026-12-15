@@ -1,3 +1,5 @@
+// static/js/files.js
+
 /* Save, export, open and drag & drop.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
 'use strict';
@@ -5,25 +7,42 @@
 const withEol = (text) => (crlf ? text.replace(/\n/g, '\r\n') : text);
 
 function markSaved() {
-  dirty = bigMode ? false : lfText(ed.getValue()) !== baseline;   // text typed during the save stays Unsaved
+  // With the helper, the flush wrote the mirror; anything typed since stays Unsaved (the
+  // debounced doc/dirty check corrects the chip within a second).
+  dirty = serverRoot ? false : (hugeMode ? false : lfText(ed.getValue()) !== baseline);
   showLink();
-  const where = link ? fullPath(link.path) : '';
-  setStatus(`Saved to ${where} at ${clock()}`);
+  setStatus('');
+  scheduleDirtyCheck();
 }
 
-async function writeLinked(text) {
+async function writeLinked() {
+  // Capture the text the flush is about to write, before the request goes out: a keystroke
+  // during the save is a new edit and must still show as a diff in Compare.
+  const saved = captureSavedText();
   let data = null;
-  try { data = await api('/api/save', { path: link.path, content: text }); }
+  try { data = await api('/api/doc/flush', { client: clientId(), path: link.path }); }
   catch (err) {
-    if (err.data && err.data.outside) { askAllow(link.path, () => writeLinked(text)); return; }
-    throw err;
+    if (err.data && err.data.outside) { askAllow(link.path, () => writeLinked()); return; }
+    if (err.data && err.data.changed) {
+      if (!(await askYesNo(
+        'File changed on disk',
+        `${fullPath(link.path)} was modified outside Sturdy Editor. Overwrite it with your version?`,
+        'Overwrite'
+      ))) {
+        setStatus('Not saved: file changed on disk', true);
+        return;
+      }
+      data = await api('/api/doc/flush', { client: clientId(), path: link.path, force: true });
+    } else {
+      throw err;
+    }
   }
-  if (bigMode) { baseline = null; baselineMtime = data.mtime || null; }
-  else setBaseline(lfText(text), data.mtime || null);
+  // The file on disk now holds the mirror; hand Compare that text instead of making it re-read.
+  installSavedBaseline(saved, data.mtime || null);
   markSaved();
 }
 
-async function saveAsServer(text) {
+async function saveAsServer() {
   let wanted, overwrite = false;
   if (dialogOpen) return;
   dialogOpen = true;
@@ -39,68 +58,105 @@ async function saveAsServer(text) {
     return;
   } finally { dialogOpen = false; }
   let data;
+  // The saveas writes the mirror; capture it before the request (a keystroke during the save is
+  // a new edit and must still show as a diff in Compare).
+  const saved = captureSavedText();
   try {
-    data = await api('/api/saveas', { path: wanted, content: text, overwrite });
+    data = await api('/api/doc/saveas', { client: clientId(), path: wanted, overwrite });
   } catch (err) {
     if (err.status !== 409) throw err;
     if (!(await askYesNo('Overwrite file?', `${err.data.path} already exists. Overwrite it?`, 'Overwrite'))) return;
-    data = await api('/api/saveas', { path: wanted, content: text, overwrite: true });
+    data = await api('/api/doc/saveas', { client: clientId(), path: wanted, overwrite: true });
   }
   link = { kind: 'server', path: data.path, name: baseName(data.path) };
   setDocExt(extOf(link.name)); render();
   nameInput.value = stripExt(link.name);
   fitName();
   store.set(KEYS.name, nameInput.value);
-  if (bigMode) { baseline = null; baselineMtime = data.mtime || null; }
-  else setBaseline(lfText(text), data.mtime || null);
+  resetRenameState();
+  // The session was re-keyed to the new path on the helper side; follow it here.
+  if (docSession) docSession.path = data.path;
+  installSavedBaseline(saved, data.mtime || null);
+  setDocReadonly(false);   // the new file holds this text, so it is editable
   markSaved();
 }
 
+// Files the helper flagged (binary, UTF-16, malformed UTF-8) open read-only: typing and Save are
+// off, Save as… still writes a new file. `docReadonly` also survives the busy read-only state an
+// open sets while it works.
+let docReadonly = false;
+function setDocReadonly(on, reason = '') {
+  docReadonly = !!on;
+  if (ed) ed.setReadOnly(docReadonly);
+  const btn = $('#btnSave');
+  if (btn) btn.disabled = docReadonly;
+  if (docReadonly) setStatus(reason || 'This file opens read-only.', true);
+}
+
+let saving = false;
 async function saveMd(saveAs = false) {
-  const text = withEol(ed.getValue());
-  try {
-    if (link && !saveAs) return await writeLinked(text);
-    if (serverRoot) return await saveAsServer(text);
-  } catch (err) {
-    console.error('Save failed:', err);
-    setStatus(`Could not save: ${err.message || err}`, true);
-    return; // never fall back to a silent download after a real error
+  if (saving) return;   // one save at a time; a second request would overwrite the first one's state
+  if (!docReady) { setStatus('The document is still loading', true); return; }
+  if (docReadonly && !saveAs) {
+    setStatus('This file opens read-only — Save as… writes a new file instead.', true);
+    return;
   }
-  download(safeName() + '.' + docExt, text, codeLang ? 'text/plain;charset=utf-8' : 'text/markdown;charset=utf-8');
-  setStatus(
-    'Not linked to a file, so a copy was downloaded. Click the "Not linked" chip to see how to enable Save in place.',
-    true
-  );
-  openDiag(false);
+  saving = true;
+  try {
+    try {
+      if (link && !saveAs) {
+        // the flush serializes the helper's mirror: every edit must be in it first
+        await syncSessionForSave();
+        return await writeLinked();
+      }
+      if (serverRoot) {
+        await syncSessionForSave();
+        return await saveAsServer();
+      }
+    } catch (err) {
+      console.error('Save failed:', err);
+      setStatus(`Could not save: ${err.message || err}`, true);
+      return; // never fall back to a silent download after a real error
+    }
+    const text = withEol(ed.getValue());
+    download(safeName() + '.' + docExt, text, codeLang ? 'text/plain;charset=utf-8' : 'text/markdown;charset=utf-8');
+    setStatus(
+      'Not linked to a file, so a copy was downloaded. Click the "Not linked" chip to see how to enable Save in place.',
+      true
+    );
+    openDiag(false);
+  } finally {
+    saving = false;
+  }
 }
 
 const EXPORT_CSS = `
-:root{color-scheme:light}
-body{margin:0;background:#fff;color:#1b2230}
-.prose{max-width:74ch;margin:0 auto;padding:40px 24px 80px;font:17px/1.75 Charter,"Iowan Old Style","Palatino Linotype",Georgia,serif;overflow-wrap:anywhere}
-.prose h1,.prose h2,.prose h3,.prose h4{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;line-height:1.25;margin:1.8em 0 .6em}
-.prose h1{font-size:2em}.prose h2{font-size:1.45em;padding-bottom:.3em;border-bottom:1px solid #dde1e8}.prose h3{font-size:1.15em}
+:root{color-scheme:light;--text:#1c2433;--muted:#5c6779;--t-comment:#8590a3;--t-punct:#5c6779;--t-prop:#0c7c8c;--t-num:#a85f0a;--t-str:#2a7d46;--t-op:#2f6fd1;--t-kw:#2f5fc4;--t-fn:#0c7c8c;--t-var:#a85f0a;--t-meta:#9a5a08;--t-ins:#2a7d46;--t-del:#b4534b}
+body{margin:0;background:#fafbfd;color:#1c2433}
+.prose{max-width:68ch;margin:0 auto;padding:40px 24px 80px;font:16px/1.7 "New York",Charter,"Iowan Old Style","Palatino Linotype",Georgia,serif;overflow-wrap:anywhere}
+.prose h1,.prose h2,.prose h3,.prose h4{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;line-height:1.25;margin:1.6em 0 .5em}
+.prose h1{font-size:28px;line-height:1.2;letter-spacing:-.02em;margin:0 0 .6em}.prose h2{font-size:19px;font-weight:650}.prose h3{font-size:1.15em}
 .prose p,.prose ul,.prose ol,.prose blockquote,.prose table,.codeblock{margin:0 0 1.1em}
 .prose ul,.prose ol{padding-left:1.5em}
-.prose a{color:#1f5fd6}.prose img{max-width:100%}
-.prose blockquote{padding:.1em 1.1em;color:#667085;border-left:3px solid #1f5fd6}
-.prose table{border-collapse:collapse;display:block;overflow-x:auto;font:15px/1.5 system-ui,sans-serif}
-.prose th,.prose td{border:1px solid #dde1e8;padding:7px 12px;text-align:left;overflow-wrap:break-word}.prose th{background:#eceff5;white-space:nowrap}
-.prose :not(pre)>code{font:.86em ui-monospace,"SF Mono",Menlo,Consolas,monospace;background:#eceff5;padding:.14em .4em;border-radius:5px}
-.codeblock{border:1px solid #dde1e8;border-radius:10px;overflow:hidden;background:#f3f5f9;font-family:system-ui,sans-serif}
-.codehead{padding:5px 12px;background:#e9edf4;border-bottom:1px solid #dde1e8;font:12px ui-monospace,Menlo,Consolas,monospace;color:#667085}
-.codeblock pre{margin:0;padding:14px 16px;overflow-x:auto;font:13.5px/1.65 ui-monospace,"SF Mono",Menlo,Consolas,monospace;tab-size:2}
+.prose a{color:#2f6fd1}.prose img{max-width:100%}
+.prose blockquote{padding:.1em 1.1em;color:#5c6779;border-left:3px solid #2f6fd1;background:#f1f5fc;border-radius:0 16px 16px 0}
+.prose table{border-collapse:separate;border-spacing:0;display:block;overflow-x:auto;font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;border:1px solid rgba(25,45,85,.10);border-radius:16px}
+.prose th,.prose td{border:0;border-bottom:1px solid rgba(25,45,85,.10);padding:8px 14px;text-align:left;overflow-wrap:break-word}.prose th{background:#dbe7fb;color:#15335f;font-weight:600;white-space:nowrap}.prose tr:last-child td{border-bottom:0}
+.prose :not(pre)>code{font:.86em ui-monospace,"SF Mono",Menlo,Consolas,monospace;background:#edf2f9;padding:.14em .4em;border-radius:5px}
+.codeblock{border:0;border-radius:16px;overflow:hidden;background:#f1f4f8;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif}
+.codehead{padding:6px 14px;background:transparent;border-bottom:0;font:12px ui-monospace,"SF Mono",Menlo,Consolas,monospace;color:#5c6779}
+.codeblock pre{margin:0;padding:6px 16px 14px;overflow-x:auto;font:13px/1.65 ui-monospace,"SF Mono",Menlo,Consolas,monospace;tab-size:2}
 .codeblock pre code{font:inherit;background:none;padding:0}
-.token.comment,.token.prolog,.token.doctype,.token.cdata{color:#7a8497;font-style:italic}
-.token.punctuation{color:#5b6577}
-.token.property,.token.tag,.token.constant,.token.symbol{color:#0a7c7c}
-.token.boolean,.token.number{color:#b35900}
-.token.selector,.token.attr-name,.token.string,.token.char,.token.builtin,.token.inserted{color:#1a7f37}
-.token.operator,.token.entity,.token.url{color:#3b6ea5}
-.token.atrule,.token.attr-value,.token.keyword{color:#8250df}
-.token.function,.token.class-name{color:#0b61c4}
-.token.regex,.token.important,.token.variable,.token.deleted{color:#c4302b}
-.token.macro,.token.attribute,.token.annotation,.token.lifetime-annotation,.token.label{color:#946a00}
+.token.comment,.token.prolog,.token.doctype,.token.cdata{color:#8590a3;font-style:italic}
+.token.punctuation{color:#5c6779}
+.token.property,.token.tag,.token.constant,.token.symbol{color:#0c7c8c}
+.token.boolean,.token.number{color:#a85f0a}
+.token.selector,.token.attr-name,.token.string,.token.char,.token.builtin,.token.inserted{color:#2a7d46}
+.token.operator,.token.entity,.token.url{color:#2f6fd1}
+.token.atrule,.token.attr-value,.token.keyword{color:#2f5fc4}
+.token.function,.token.class-name{color:#0c7c8c}
+.token.regex,.token.important,.token.variable,.token.deleted{color:#a85f0a}
+.token.macro,.token.attribute,.token.annotation,.token.lifetime-annotation,.token.label{color:#9a5a08}
 .token.important,.token.bold{font-weight:700}`;
 
 let exportFrame = null;
@@ -205,10 +261,6 @@ function setDocExt(ext) {
   saveBtn.textContent = codeLang ? 'Save' : 'Save .md';
   ed.setPlaceholder(codeLang ? '' : 'Write Markdown here…');
   ed.view.contentDOM.setAttribute('aria-label', codeLang ? 'Source code' : 'Markdown source');
-  hintEl.innerHTML = codeLang
-    ? 'Ctrl/Cmd: <b>S</b> save · <b>Shift+S</b> save as · Tab indents'
-    : MD_HINT;
-  hintEl.title = hintEl.textContent;
   ed.setLanguage(null, editorFilename());   // CodeMirror re-detects the language from the file name
   store.set(KEYS.ext, docExt);
   updateTitle();
@@ -217,44 +269,148 @@ function setDocExt(ext) {
 }
 
 // One place that puts a document into the editor and links it to its file (when known).
-function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded = false, openedCrlf = false) {
-  link = newLink;
-  baseline = newLink && !alreadyLoaded && original.length < BIG_LIMIT ? lfText(original) : null;
-  baselineMtime = mtime;
-  setDocExt(extOf(fileName));
-  crlf = alreadyLoaded ? openedCrlf : /\r\n/.test(original);
-  dirty = false;
-  // Fresh document: fresh undo history (the wrapper's loadDocument), language re-detected from the name.
-  // For the big path, `original` is the text the chunked reader assembled.
-  ed.loadDocument(original.replace(/^\uFEFF/, ''), fileName);
-  setBigMode(ed.getValue().length >= BIG_LIMIT);
-  nameInput.value = stripExt(fileName);
-  fitName();
-  resetScroll();
-  render();
-  scheduleSave();
-  showLink();
-  if (newLink) {
-    closePanel();
-    setStatus(`Linked to ${newLink.kind === 'server' ? fullPath(newLink.path) : newLink.name} — Save overwrites it`);
+const LONG_LINE = 16 * 1024;
+
+// Lean mode is decided before the document reaches CodeMirror: byte size and the longest line.
+function longestLine(text) {
+  let max = 0, start = 0;
+  for (let i = 0; i <= text.length; i++) {
+    if (i === text.length || text.charCodeAt(i) === 10) {
+      if (i - start > max) max = i - start;
+      start = i + 1;
+    }
   }
-  // Already in Compare: refreshView() sees no view change, so repaint against the new baseline here
-  if (app.dataset.view === 'compare') refreshCompare();
+  return max;
 }
 
-async function openDocument(path) {
-  const meta = await api('/api/filemeta', { path }, 8000);
+function loadOptionsFor(meta, text) {
+  const bytes = meta && typeof meta.bytes === 'number' ? meta.bytes : text.length;
+  const maxLine = meta && typeof meta.max_line === 'number' ? meta.max_line : longestLine(text);
+  const longLine = maxLine > LONG_LINE;
+  const options = {
+    lean: bytes >= BIG_LIMIT,
+    syntaxHighlighting: true,   // colour at every size; CM6 only highlights the viewport
+  };
+  // Only override these when the file needs it; otherwise keep the user's current wrapping/language.
+  if (longLine) {
+    options.language = 'text';   // one enormous line: parsing it is the stall, not the size
+    options.lineWrapping = false;
+  }
+  return options;
+}
+
+async function applyDocument(original, fileName, newLink, mtime = null, alreadyLoaded = false, openedCrlf = false, meta = null, flags = null) {
+  pauseCursorTracking();
+  docReady = false;
+  link = newLink;
+  // The session mirror is already LF-normalized; with the helper, `meta.dirty` says whether the
+  // journal resumed unflushed edits (baseline unknown until Compare reads the disk copy).
+  baseline = serverRoot
+    ? (meta && meta.dirty ? null : lfText(original))
+    : (newLink && !alreadyLoaded && original.length < BIG_LIMIT ? lfText(original) : null);
+  baselineMtime = mtime;
+  setDocExt(extOf(fileName));
+  crlf = serverRoot ? !!(meta && meta.crlf) : (alreadyLoaded ? openedCrlf : /\r\n/.test(original));
+  dirty = !!(meta && meta.dirty);
+  // Fresh document: fresh undo history (the wrapper's loadDocument), language re-detected from the name.
+  // For the big path, `original` is the text the chunked reader assembled. Drop any cached history
+  // from the previous document so a reload cannot bring it back.
+  ed.loadDocument(original.replace(/^\uFEFF/, ''), fileName, loadOptionsFor(meta, original));
+  store.set(KEYS.state, '');
+  setHugeMode(ed.view.state.doc.length >= BIG_LIMIT);
+  docReady = true;
+  setDocReadonly(!!(flags && flags.readonly), (flags && flags.reason) || '');
+  nameInput.value = stripExt(fileName);
+  fitName();
+  resetRenameState();
+  resetScroll();
+  render();
+  updateStats();
+  scheduleSave();
+  showLink();
+  if (newLink && !docReadonly) closePanel();
+  // Already in Compare: refreshView() sees no view change, so repaint against the new baseline here.
+  // A large document has no baseline yet; read it now so the original side is the new file, not the
+  // previous one.
+  if (app.dataset.view === 'compare') {
+    if (baseline === null) await ensureBaseline();
+    refreshCompare();
+  }
+  await restoreCursorPosition();
+}
+
+let openToken = 0;
+
+// Opens a file through this tab's document session: doc/open builds (or resumes) the mirror on
+// the helper, then the text comes back in chunks through /api/doc/text. The previous document's
+// session is kept until the new one exists, so a failed open never loses the old draft.
+async function openDocument(path, opts = {}) {
+  const token = ++openToken;
+  clearTimeout(restoreRetryTimer);   // a pending boot-restore retry must not fight this open
+  restoreToken++;
+  app.dataset.busy = 'false';
+  sessionBusy = true;
+  const prevLink = link;
+  const prevReady = docReady;
+  const prevSession = docSession;
+  const prevPath = prevSession ? prevSession.path : null;   // canonical form (what doc/open echoed)
+  const pendingLink = { kind: 'server', path: fullPath(path), name: baseName(path) };
+  // Commit the link before the first await: if the tab is suspended while the file is still
+  // loading, the next boot restores this file instead of falling back to an old/blank tab.
+  link = pendingLink;
+  docReady = false;
+  store.set(KEYS.state, '');
+  persistLink();
+  let meta;
+  try {
+    // Reopening a path resumes its journal (the draft is never silently discarded); the
+    // same-file case is short-circuited in openHandedOver before this can run.
+    meta = await requestDocOpenWithRetry(path, opts, 3, () => token !== openToken);
+  } catch (err) {
+    sessionBusy = false;
+    if (token !== openToken) return;
+    link = prevLink;
+    docReady = prevReady;
+    persistLink();
+    showLink();
+    throw err;
+  }
+  sessionBusy = false;
+  if (token !== openToken) return;
   const newLink = { kind: 'server', path: meta.path, name: meta.name };
+  link = newLink;
+  persistLink();
+  // Close the previous document's session/journal before installing the new one (including an
+  // unlinked draft whose path was null).
+  if (prevSession && (prevPath === null || fullPath(prevPath) !== fullPath(meta.path))) {
+    closeDocSession(prevPath);
+  }
+  adoptDocSession(meta);
+  deltaPending = null;                          // bursts of the previous document are void
   if (meta.bytes >= BIG_LIMIT) {
     // Establish the real file mode before any source is shown: .log opens as log, never as the
     // previous tab's Markdown mode while progressive loading is under way.
-    link = newLink;
     setDocExt(extOf(meta.name));
-    const loaded = await readDocumentIncrementally(path, meta);   // chunked /api/readrange
-    applyDocument(loaded.text, meta.name, newLink, meta.mtime || null, true, loaded.crlf);
+    app.dataset.busy = 'true';
+    ed.setReadOnly(true);
+    applyView('edit', false);   // the old document (read-only) stays visible; Compare cannot be typed into meanwhile
+    try {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      const text = await readSessionTextWithRetry(meta, meta.bytes);   // chunked /api/doc/text
+      if (token !== openToken) return;
+      // One frame with the finished text ready, then a single loadDocument swap.
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      await applyDocument(text, meta.name, newLink, meta.mtime || null, true, meta.crlf, meta, meta);
+    } finally {
+      if (token === openToken) {
+        app.dataset.busy = 'false';
+        ed.setReadOnly(docReadonly);
+      }
+    }
   } else {
-    const original = (await api('/api/read', { path }, 8000)).content;
-    applyDocument(original, meta.name, newLink, meta.mtime || null);
+    const text = await readSessionTextWithRetry(meta, meta.bytes);
+    if (token !== openToken) return;
+    await applyDocument(text, meta.name, newLink, meta.mtime || null, true, meta.crlf, meta, meta);
   }
 }
 
@@ -262,7 +418,7 @@ async function openDocument(path) {
 // The server remembers the answer, so this is asked once per file.
 function askAllow(p, then) {
   panel('Allow access to this file?',
-    [`${fullPath(p)}\nis outside ${serverRoot || 'your home folder'}. Allow Markdown Editor to read it and save changes to it? You will not be asked again for this file.`],
+    [`${fullPath(p)}\nis outside ${serverRoot || 'your home folder'}. Allow Sturdy Editor to read it and save changes to it? You will not be asked again for this file.`],
     [
       ['Allow', async () => {
         try { await api('/api/allow', { path: p }, 8000); closePanel(); await then(); }
@@ -286,7 +442,7 @@ window.addEventListener('beforeunload', (ev) => {
   if (dirty && link) { ev.preventDefault(); ev.returnValue = ''; }
 });
 
-// Files are opened by MD Editor.app (toolbar, ⌘O, drop). If one still reaches the page, WebKit would navigate to it
+// Files are opened by Sturdy Editor.app (toolbar, ⌘O, drop). If one still reaches the page, WebKit would navigate to it
 // (or paste its path into the text), replacing the editor. Swallow it.
 const hasFiles = (ev) => ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files');
 window.addEventListener('dragover', (ev) => { if (hasFiles(ev)) ev.preventDefault(); });

@@ -99,7 +99,7 @@ pub async fn serve(State(st): State<Arc<AppState>>, req: Request) -> Response {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             return fail(
                 StatusCode::FORBIDDEN,
-                "The operating system blocked access. On macOS: System Settings > Privacy & Security > Files and Folders (or Full Disk Access), then allow MD Editor",
+                "The operating system blocked access. On macOS: System Settings > Privacy & Security > Files and Folders (or Full Disk Access), then allow Sturdy Editor",
             )
         }
         Err(_) => return fail(StatusCode::NOT_FOUND, "File not found"),

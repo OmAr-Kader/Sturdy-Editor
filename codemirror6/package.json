@@ -5,8 +5,8 @@
   "type": "module",
   "description": "CodeMirror 6 wrapper bundle for MD Editor. Build: npm run build -> static/vendor/codemirror6.js",
   "scripts": {
-    "build_test": "esbuild index.js --bundle --format=iife --global-name=CodeMirror6 --target=es2020 --minify --legal-comments=none --outfile=vendor/codemirror6.js",
-    "build": "esbuild index.js --bundle --format=esm --minify --outfile=../static/vendor/codemirror6.js",
+    "build_test": "esbuild index.js --bundle --format=esm --target=es2020 --minify --legal-comments=none --outfile=vendor/codemirror6.js && esbuild diff-worker.js --bundle --format=iife --target=es2020 --minify --legal-comments=none --outfile=vendor/cm-diff-worker.js",
+    "build": "esbuild index.js --bundle --format=iife --global-name=CodeMirror6 --target=es2020 --minify --legal-comments=none --outfile=../static/vendor/codemirror6.js && esbuild diff-worker.js --bundle --format=iife --target=es2020 --minify --legal-comments=none --outfile=../static/vendor/cm-diff-worker.js",
     "start": "node src/test.js"
   },
   "dependencies": {

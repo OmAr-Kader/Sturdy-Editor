@@ -1,69 +1,70 @@
-/* Large-file mode: progressive disk reads for WebKit.
+// static/js/bigfile.js
+/* Large-document support: chunked reads of the session mirror for WebKit.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html).
 
-   The editing surface is plain CodeMirror 6 now — it handles multi-megabyte documents natively (its
-   document is a rope, and it only mounts the visible lines in the DOM), so the old virtualized
-   renderer, line index and windowed colouring are gone. What remains is the chunked /api/readrange
-   reader (loading a large file without one huge request or string), and the flags that turn the
-   preview, autosave and the fence tool off while a document is large. */
+   There is no feature cutoff any more: every document below the helper's open limit (256 MB)
+   keeps preview (windowed), the fence tool, Split, Compare and the journal draft. What remains
+   here is the chunked /api/doc/text reader that loads a document without one huge request or
+   string, plus the huge-document flag that only guards memory-adjacent things (serializing undo
+   history, the no-server localStorage draft). */
+
 'use strict';
 
-const BIG_LIMIT = 512 * 1024;
-const BIG_CHUNK = 128 * 1024;
+const BIG_LIMIT = 512 * 1024;            // lean editor options and the huge-document flag kick in here
+const BIG_CHUNK = 1024 * 1024;           // /api/doc/text chunk size
 const MAX_NATIVE_FILE_SIZE = 10 * 1024 * 1024;   // /api/read refuses files above this (MAX_FILE in src/resolve.rs): read larger ones in chunks
-let bigMode = false;
-let bigTextLength = 0;   // kept in step by documentEdited() without an O(n) toString() per keystroke
+let hugeMode = false;                    // memory guard only — never a feature gate
 
-function setBigMode(on) {
-  on = !!on;
-  if (bigMode === on) return;
-  bigMode = on;
-  app.toggleAttribute('data-large', on);
-  fenceSelect.disabled = on;
-  // No preview for a large document (the rendered DOM would be huge); the editor spans the pane.
-  document.querySelectorAll('.seg button[data-view="split"], .seg button[data-view="preview"]').forEach((b) => { b.disabled = on; });
-  if (on) {
-    bigTextLength = ed.getValue().length;
-    applyView('edit');
-    preview.replaceChildren();
-    setStatus('Large-file mode — editing stays live, the Markdown preview is off');
-  } else {
-    refreshView();
-  }
+function setHugeMode(on) {
+  hugeMode = !!on;
 }
 
-/* Reads a large file in 128 KB chunks through /api/readrange, so no single request or string is ever
-   huge and the status line can show progress. CRLF pairs split across a chunk boundary are joined
-   again; the assembled text is loaded into the editor by the caller (applyDocument). */
-async function readDocumentIncrementally(path, meta) {
-  let offset = 0, sawCrlf = false, pendingCr = '';
+/* Reads the session mirror in chunks through /api/doc/text, so no single request or string is ever
+   huge and the status line can show progress. The mirror is already normalized exactly like the
+   editor's document (no BOM, LF line endings), so the chunks concatenate directly; the caller
+   loads the assembled text with one loadDocument swap. */
+async function readSessionText(meta, totalBytes) {
+  const name = meta && meta.name ? meta.name : 'document';
+  const quiet = !meta;   // a background reconcile read must not touch the status line
+  const sess = docSession;
   const parts = [];
-  setStatus(`Opening ${meta.name} — 0%`);
+  let offset = 0;
   try {
-    while (offset < meta.bytes) {
-      const r = await api('/api/readrange', { path, offset, length: BIG_CHUNK }, 15000);
-      if (r.offset !== offset || r.next <= offset) throw new Error('The helper returned an invalid file chunk');
-      let chunk = r.content || '';
-      if (offset === 0) chunk = chunk.replace(/^\uFEFF/, '');
-      chunk = pendingCr + chunk;
-      pendingCr = !r.done && chunk.endsWith('\r') ? '\r' : '';
-      if (pendingCr) chunk = chunk.slice(0, -1);
-      sawCrlf ||= chunk.includes('\r\n');
-      parts.push(chunk.replace(/\r\n/g, '\n'));
+    while (true) {
+      const r = await api('/api/doc/text', { client: clientId(), offset, length: BIG_CHUNK }, 15000);
+      if (typeof r.next !== 'number' || (r.next <= offset && !r.done)) {
+        throw new Error('The helper returned an invalid file chunk');
+      }
+      parts.push(r.content || '');
       offset = r.next;
-      setStatus(`Opening ${meta.name} — ${Math.min(100, Math.round(offset * 100 / meta.bytes))}%`);
       if (r.done) break;
       await new Promise((resolve) => requestAnimationFrame(resolve));
     }
-    return { text: parts.join(''), crlf: sawCrlf };
+    const text = parts.join('');
+    if (sess && docSession === sess) sess.mirrorLen = text.length;
+    return text;
   } catch (err) {
-    setStatus(`Opening ${meta.name} failed: ${err.message}`, true);
+    if (!quiet) setStatus(`Opening ${name} failed: ${err.message}`, true);
     throw err;
   }
 }
 
-// The Swift app's Find used to reveal the match in the virtualized textarea. CodeMirror keeps the
-// selection visible on its own; scrolling to it is all that is left to do here.
+// Chunked reads can hit a transient helper restart or timeout mid-document. Retry the read
+// instead of leaving the editor blank while the link is still valid.
+async function readSessionTextWithRetry(meta, totalBytes, attempts = 3) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try { return await readSessionText(meta, totalBytes); }
+    catch (err) {
+      lastErr = err;
+      if (i < attempts - 1) await sleep(300 * (i + 1));
+    }
+  }
+  throw lastErr;
+}
+
+// The Swift app's Find used to reveal the match in the virtualized textarea. CodeMirror keeps
+// the selection visible on its own; scrolling to it is all that is left to do here.
 window.mdEditorRevealFind = () => {
   try {
     const head = ed.view.state.selection.main.head;

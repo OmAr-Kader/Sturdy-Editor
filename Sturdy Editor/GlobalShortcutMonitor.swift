@@ -1,4 +1,22 @@
 import AppKit
+import WebKit
+
+/// True when the key window is the editor page (it hosts a WKWebView) and no AppKit text field
+/// (the Find bar, the Settings window) has the keys. ⌘Z / ⌘⇧Z are routed to the page's own history
+/// only in that case; everywhere else the standard responder action must handle them.
+func editorPageHasKeys() -> Bool {
+    guard let window = NSApp.keyWindow else { return false }
+    if let responder = window.firstResponder, responder is NSTextView || responder is NSTextField {
+        return false
+    }
+    guard let content = window.contentView else { return false }
+    return containsWebView(content)
+}
+
+private func containsWebView(_ view: NSView) -> Bool {
+    if view is WKWebView { return true }
+    return view.subviews.contains(where: containsWebView)
+}
 
 /// WKWebView intercepts many keyDown events internally (DOM key handling, form-field
 /// tab traversal, etc.) before they reach NSMenuItem's performKeyEquivalent matching —
@@ -30,6 +48,18 @@ final class GlobalShortcutMonitor {
     /// Returns true if the shortcut was recognized and handled (event should be swallowed).
     private static func handle(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+        // Undo / Redo. The standard Edit > Undo item is disabled (CodeMirror owns the history, so
+        // WebKit's stack is empty) yet macOS still swallows ⌘Z for it before the page sees the key.
+        // Route the key to the page's editor history instead.
+        if flags == [.command] || flags == [.command, .shift],
+           let chars = event.charactersIgnoringModifiers?.lowercased(),
+           chars == "z" || (chars == "y" && flags == [.command]) {
+            guard editorPageHasKeys() else { return false }
+            let redo = chars == "y" || flags == [.command, .shift]
+            NotificationCenter.default.post(name: redo ? .redoRequested : .undoRequested, object: nil)
+            return true
+        }
 
         // kVK_Tab == 48. Checked by keyCode, not characters, since Tab doesn't
         // reliably produce stable charactersIgnoringModifiers across layouts.

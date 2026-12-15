@@ -332,6 +332,287 @@ mod tests {
     }
 
     #[test]
+    fn path_exists_route() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("exists-check.md");
+        std::fs::write(&f, "x").unwrap();
+        let body = serde_json::json!({ "path": f }).to_string();
+        let (s, _, b) = call("POST", "/api/pathexists", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"exists\":true"), "{b}");
+        let missing = dir().join("exists-check-missing.md");
+        let body = serde_json::json!({ "path": missing }).to_string();
+        let (s, _, b) = call("POST", "/api/pathexists", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"exists\":false"), "{b}");
+        // same guard as every other route
+        assert_eq!(call("POST", "/api/pathexists", &[("Host", "app"), ("Content-Type", "application/json")], "{}").0, 403);
+    }
+
+    #[test]
+    fn project_tree_rename_and_clone_draft() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let proj = dir().join("project-tree-test");
+        let sub = proj.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let a = proj.join("a.md");
+        let b = sub.join("b.md");
+        std::fs::write(&a, "# a\n").unwrap();
+        std::fs::write(&b, "# b\n").unwrap();
+
+        // /api/ls lists folders and supported files with absolute paths.
+        let body = serde_json::json!({ "dir": proj }).to_string();
+        let (s, _, out) = call("POST", "/api/ls", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        assert!(out.contains("\"name\":\"sub\"") && out.contains("\"name\":\"a.md\""), "{out}");
+        assert!(out.contains(&a.to_string_lossy().to_string()), "{out}");
+
+        // Real rename of a file: old path disappears, new path exists.
+        let body = serde_json::json!({ "path": a, "newName": "renamed.md" }).to_string();
+        let (s, _, out) = call("POST", "/api/rename", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let renamed = proj.join("renamed.md");
+        assert!(renamed.is_file() && !a.exists(), "{out}");
+        // Renaming back works because the old name is gone.
+        let body = serde_json::json!({ "path": renamed, "newName": "a.md" }).to_string();
+        let (s, _, out) = call("POST", "/api/rename", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        assert!(a.is_file() && !renamed.exists(), "{out}");
+
+        // Rename a folder and its child follows.
+        let body = serde_json::json!({ "path": sub, "newName": "sub2" }).to_string();
+        let (s, _, out) = call("POST", "/api/rename", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        assert!(proj.join("sub2").join("b.md").is_file() && !sub.exists(), "{out}");
+
+        // Open a session, edit it, then clone the draft into another client.
+        let body = serde_json::json!({ "client": "clone-src", "path": a }).to_string();
+        let (s, _, out) = call("POST", "/api/doc/open", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let opened: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let rev = opened["rev"].as_u64().unwrap();
+        let delta = serde_json::json!({
+            "client": "clone-src",
+            "rev": rev,
+            "edits": [{ "from": 0, "to": 0, "insert": "unsaved " }],
+            "len": 12,
+        }).to_string();
+        let (s, _, out) = call("POST", "/api/doc/delta", &JSON, &delta);
+        assert_eq!(s, 200, "{out}");
+        let body = serde_json::json!({ "client": "clone-dst", "path": a, "cloneFrom": "clone-src" }).to_string();
+        let (s, _, out) = call("POST", "/api/doc/open", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let cloned: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(cloned["dirty"].as_bool(), Some(true), "{out}");
+        let body = serde_json::json!({ "client": "clone-dst", "offset": 0, "length": 4096 }).to_string();
+        let (s, _, out) = call("POST", "/api/doc/text", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        assert!(out.contains("unsaved # a"), "{out}");
+    }
+
+    #[test]
+    fn cursor_cache_roundtrip() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("cursor.md");
+        std::fs::write(&f, "# hi\n").unwrap();
+        // no cached position yet
+        let body = serde_json::json!({ "path": f }).to_string();
+        let (s, _, b) = call("POST", "/api/getcursor", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(!b.contains("\"pos\""), "{b}");
+        // store one, then read it back
+        let body = serde_json::json!({ "path": f, "pos": 7, "anchor": 3 }).to_string();
+        let (s, _, b) = call("POST", "/api/setcursor", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let body = serde_json::json!({ "path": f }).to_string();
+        let (s, _, b) = call("POST", "/api/getcursor", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"pos\":7") && b.contains("\"anchor\":3"), "{b}");
+        // files the editor cannot open are not cached either
+        let body = serde_json::json!({ "path": "/etc/hosts", "pos": 1 }).to_string();
+        assert_eq!(call("POST", "/api/setcursor", &JSON, &body).0, 400);
+    }
+
+    #[test]
+    fn render_blocks_are_stable_and_stale_renders_are_skipped() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let md = "# Title\n\n```rust\nfn main() {}\n```\n\nA paragraph.\n";
+        let body = serde_json::json!({ "text": md, "client": "tab-render", "seq": 10 }).to_string();
+        let (s, _, b) = call("POST", "/api/render", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let first: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let html = first["html"].as_str().unwrap();
+        // the code block keeps the classes style.css and the copy button rely on
+        assert!(html.contains("class=\"codeblock\""), "{html}");
+        assert!(html.contains("class=\"codehead\"") && html.contains("class=\"copy\""), "{html}");
+        assert!(html.contains("language-"), "{html}");
+        assert!(!html.contains("<script"), "{html}");
+        let blocks = first["blocks"].as_array().unwrap();
+        assert!(blocks.len() >= 3, "{b}");
+        let hashes: Vec<&str> = blocks.iter().map(|x| x["h"].as_str().unwrap()).collect();
+
+        // the same document hashes the same for a different tab and seq
+        let body = serde_json::json!({ "text": md, "client": "tab-render-other", "seq": 1 }).to_string();
+        let (s, _, b) = call("POST", "/api/render", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let second: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let again: Vec<&str> = second["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["h"].as_str().unwrap())
+            .collect();
+        assert_eq!(hashes, again);
+
+        // an older seq for the same tab is skipped, a newer one is rendered
+        let body = serde_json::json!({ "text": "# older", "client": "tab-render", "seq": 9 }).to_string();
+        let (s, _, b) = call("POST", "/api/render", &JSON, &body);
+        assert_eq!((s, b.contains("\"stale\":true")), (200, true), "{b}");
+        let body = serde_json::json!({ "text": "# newer", "client": "tab-render", "seq": 11 }).to_string();
+        let (s, _, b) = call("POST", "/api/render", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(!b.contains("\"stale\":true"), "{b}");
+        assert!(b.contains("newer"), "{b}");
+    }
+
+    #[test]
+    fn flagged_files_open_read_only_and_refuse_saves() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("utf16.md", vec![0xFF, 0xFE, b'h', 0, b'i', 0]),
+            ("nul.md", b"ab\0cd".to_vec()),
+            ("bad.md", vec![0x80, 0x81, 0x82]),
+        ];
+        for (name, bytes) in cases {
+            let f = dir().join(name);
+            std::fs::write(&f, &bytes).unwrap();
+            let body = serde_json::json!({ "path": f }).to_string();
+            let (s, _, b) = call("POST", "/api/filemeta", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            assert!(b.contains("\"readonly\":true") && b.contains("\"reason\":\""), "{b}");
+            let (s, _, b) = call("POST", "/api/read", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            assert!(b.contains("\"readonly\":true"), "{b}");
+            // a save would replace non-text bytes with text: refused, file untouched
+            let body = serde_json::json!({ "path": f, "content": "hello\n" }).to_string();
+            let (s, _, b) = call("POST", "/api/save", &JSON, &body);
+            assert_eq!(s, 409, "{b}");
+            assert_eq!(std::fs::read(&f).unwrap(), bytes, "{name} changed on disk");
+            // Save As to a new path is still allowed
+            let fresh = dir().join(format!("fresh-{name}"));
+            let body = serde_json::json!({ "path": fresh, "content": "hello\n" }).to_string();
+            let (s, _, b) = call("POST", "/api/saveas", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "hello\n");
+        }
+        // a UTF-8 file with a UTF-8 BOM (not UTF-16) stays editable
+        let bom = dir().join("bom.md");
+        std::fs::write(&bom, b"\xEF\xBB\xBF# hi\n").unwrap();
+        let body = serde_json::json!({ "path": bom }).to_string();
+        let (s, _, b) = call("POST", "/api/filemeta", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"readonly\":false"), "{b}");
+    }
+
+    #[test]
+    fn read_then_save_keeps_lf_and_crlf_bytes_identical() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        for (name, bytes) in [
+            ("lf.md", b"one\ntwo\n".to_vec()),
+            ("crlf.md", b"one\r\ntwo\r\n".to_vec()),
+        ] {
+            let f = dir().join(name);
+            std::fs::write(&f, &bytes).unwrap();
+            let body = serde_json::json!({ "path": f }).to_string();
+            let (s, _, b) = call("POST", "/api/read", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+            let content = v["content"].as_str().unwrap();
+            let body = serde_json::json!({ "path": f, "content": content }).to_string();
+            let (s, _, _) = call("POST", "/api/save", &JSON, &body);
+            assert_eq!(s, 200);
+            assert_eq!(std::fs::read(&f).unwrap(), bytes, "{name} bytes changed");
+        }
+    }
+
+    #[test]
+    fn concurrent_saves_serialize_and_backups_are_created_and_pruned() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("race.md");
+        std::fs::write(&f, "# old\n").unwrap();
+        let a = serde_json::json!({ "path": f, "content": "# a\n" }).to_string();
+        let b = serde_json::json!({ "path": f, "content": "# b\n" }).to_string();
+        let fa = f.clone();
+        std::thread::scope(|scope| {
+            let ha = scope.spawn(|| call("POST", "/api/save", &JSON, &a));
+            let hb = scope.spawn(|| call("POST", "/api/save", &JSON, &b));
+            let sa = ha.join().unwrap();
+            let sb = hb.join().unwrap();
+            assert_eq!((sa.0, sb.0), (200, 200), "{sa:?} {sb:?}");
+            let _ = fa;
+        });
+        let final_text = std::fs::read_to_string(&f).unwrap();
+        assert!(final_text == "# a\n" || final_text == "# b\n", "{final_text:?}");
+
+        // one more save: the previous bytes are copied aside first
+        let body = serde_json::json!({ "path": f, "content": "# final\n" }).to_string();
+        let (s, _, out) = call("POST", "/api/save", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let backups = dir().join(".sturdy-editor-backups");
+        let mut found_previous = false;
+        for e in std::fs::read_dir(&backups).unwrap() {
+            let p = e.unwrap().path();
+            if std::fs::read_to_string(&p).unwrap_or_default() == final_text {
+                found_previous = true;
+            }
+        }
+        assert!(found_previous, "no backup holds the previous bytes");
+
+        // the newest ~50 backups are kept
+        for n in 0..55 {
+            let p = dir().join(format!("prune-{n}.md"));
+            std::fs::write(&p, b"before\n").unwrap();
+            let body = serde_json::json!({ "path": p, "content": "after\n" }).to_string();
+            let (s, _, body_out) = call("POST", "/api/save", &JSON, &body);
+            assert_eq!(s, 200, "{body_out}");
+        }
+        let count = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().extension().and_then(|x| x.to_str()) == Some("bak"))
+            .count();
+        assert!(count <= 50, "{count} backups kept");
+        assert!(count >= 1);
+    }
+
+    #[test]
+    fn fileinfo_policy_and_reveal_refusals() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("info.md");
+        std::fs::write(&f, b"hello\n").unwrap();
+        let body = serde_json::json!({ "path": f }).to_string();
+        let (s, _, b) = call("POST", "/api/fileinfo", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"bytes\":6") && b.contains("\"mtime\":\""), "{b}");
+        // missing file: 404 for both routes (reveal refuses before it ever shells out)
+        let missing = serde_json::json!({ "path": dir().join("nope.md") }).to_string();
+        assert_eq!(call("POST", "/api/fileinfo", &JSON, &missing).0, 404);
+        assert_eq!(call("POST", "/api/reveal", &JSON, &missing).0, 404);
+        // outside the root and unapproved: the outside error shape
+        let outside = serde_json::json!({ "path": "/etc/hosts" }).to_string();
+        let (s, _, b) = call("POST", "/api/fileinfo", &JSON, &outside);
+        assert_eq!((s, b.contains("\"outside\":true")), (403, true), "{b}");
+        assert_eq!(call("POST", "/api/reveal", &JSON, &outside).0, 403);
+    }
+
+    #[test]
     fn range_requests_and_bad_input() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();
@@ -346,5 +627,541 @@ mod tests {
         let mut out = MdResponse { status: 0, headers: MdBuf::EMPTY, body: MdBuf::EMPTY };
         assert_eq!(md_request(b"nope".as_ptr(), 4, std::ptr::null(), 0, &mut out), MD_ERR_BAD_INPUT);
         md_response_free(&mut out);
+    }
+
+    /* ---------- document sessions (docsession.rs) ---------- */
+
+    fn doc_open(client: &str, path: Option<&std::path::Path>) -> serde_json::Value {
+        let body = serde_json::json!({ "client": client, "path": path.map(|p| p.to_string_lossy().into_owned()) }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/open", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        serde_json::from_str(&b).unwrap()
+    }
+
+    fn doc_delta(client: &str, rev: u64, edits: serde_json::Value, len: usize) -> serde_json::Value {
+        let body = serde_json::json!({ "client": client, "rev": rev, "edits": edits, "len": len }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/delta", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        serde_json::from_str(&b).unwrap()
+    }
+
+    /// A delta that must be acked (never a silent resync).
+    fn doc_delta_ok(client: &str, rev: u64, edits: serde_json::Value, len: usize) -> u64 {
+        let v = doc_delta(client, rev, edits, len);
+        let r = v["rev"].as_u64().unwrap_or_else(|| panic!("delta was not acked: {v}"));
+        assert_eq!(r, rev + 1, "{v}");
+        r
+    }
+
+    fn doc_text_all(client: &str) -> String {
+        let mut out = String::new();
+        let mut offset = 0u64;
+        loop {
+            let body = serde_json::json!({ "client": client, "offset": offset, "length": 4096 }).to_string();
+            let (s, _, b) = call("POST", "/api/doc/text", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+            out.push_str(v["content"].as_str().unwrap());
+            offset = v["next"].as_u64().unwrap();
+            if v["done"].as_bool().unwrap() {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Pushes the target session out of the LRU cap (8) by opening dummies, the way a busy
+    /// helper evicts idle tabs. The journal on disk is unaffected.
+    fn evict_session(target: &str) {
+        for i in 0..9 {
+            let body = serde_json::json!({ "client": format!("dummy-{target}-{i}") }).to_string();
+            let (s, _, b) = call("POST", "/api/doc/open", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+        }
+    }
+
+    #[test]
+    fn doc_session_roundtrip_and_journal_recovery() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("sess.md");
+        std::fs::write(&f, "hello world\n").unwrap();
+
+        let v = doc_open("sess-1", Some(&f));
+        assert_eq!((v["rev"].as_u64(), v["resumed"].as_bool(), v["readonly"].as_bool()), (Some(0), Some(false), Some(false)), "{v}");
+        assert_eq!((v["len"].as_u64(), v["bytes"].as_u64()), (Some(12), Some(12)), "{v}");
+
+        // one keystroke: "!" before the newline
+        doc_delta_ok("sess-1", 0, serde_json::json!([{ "from": 11, "to": 11, "insert": "!" }]), 13);
+        assert_eq!(doc_text_all("sess-1"), "hello world!\n");
+
+        // helper restart / eviction: the journal recovers every acked edit
+        evict_session("sess-1");
+        let v = doc_open("sess-1", Some(&f));
+        assert_eq!((v["rev"].as_u64(), v["resumed"].as_bool()), (Some(1), Some(true)), "{v}");
+        assert_eq!(doc_text_all("sess-1"), "hello world!\n");
+
+        // a second burst composes onto the recovered rev
+        doc_delta_ok("sess-1", 1, serde_json::json!([{ "from": 0, "to": 0, "insert": ">> " }]), 16);
+        assert_eq!(doc_text_all("sess-1"), ">> hello world!\n");
+    }
+
+    #[test]
+    fn doc_session_astral_plane_edits() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("emoji.md");
+        std::fs::write(&f, "a\u{1F600}b\n").unwrap();   // UTF-16: a=0, emoji=1..2, b=3, \n=4
+        doc_open("emoji-1", Some(&f));
+
+        // insert after the 4-byte char (UTF-16 offset 3)
+        let v = doc_delta("emoji-1", 0, serde_json::json!([{ "from": 3, "to": 3, "insert": "X" }]), 6);
+        assert_eq!(v["rev"].as_u64(), Some(1), "{v}");
+        assert_eq!(doc_text_all("emoji-1"), "a\u{1F600}Xb\n");
+        // insert before it (UTF-16 offset 1)
+        let v = doc_delta("emoji-1", 1, serde_json::json!([{ "from": 1, "to": 1, "insert": "Y" }]), 7);
+        assert_eq!(v["rev"].as_u64(), Some(2), "{v}");
+        assert_eq!(doc_text_all("emoji-1"), "aY\u{1F600}Xb\n");
+        // replace across it: UTF-16 [1,5) = Y + emoji + X, b stays
+        let v = doc_delta("emoji-1", 2, serde_json::json!([{ "from": 1, "to": 5, "insert": "\u{1F680}" }]), 5);
+        assert_eq!(v["rev"].as_u64(), Some(3), "{v}");
+        assert_eq!(doc_text_all("emoji-1"), "a\u{1F680}b\n");
+
+        // recovery keeps the astral offsets right
+        evict_session("emoji-1");
+        doc_open("emoji-1", Some(&f));
+        assert_eq!(doc_text_all("emoji-1"), "a\u{1F680}b\n");
+    }
+
+    #[test]
+    fn doc_session_stale_rev_and_len_mismatch_resync_without_touching_the_mirror() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("stale.md");
+        std::fs::write(&f, "base\n").unwrap();
+        doc_open("stale-1", Some(&f));
+        doc_delta_ok("stale-1", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "x" }]), 6);
+        assert_eq!(doc_text_all("stale-1"), "xbase\n");
+
+        // stale rev: rejected, mirror unchanged
+        let v = doc_delta("stale-1", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "BAD" }]), 9);
+        assert_eq!(v.get("resync").and_then(|x| x.as_bool()), Some(true), "{v}");
+        assert_eq!(doc_text_all("stale-1"), "xbase\n");
+
+        // post-change UTF-16 length mismatch: rejected, mirror unchanged
+        let v = doc_delta("stale-1", 1, serde_json::json!([{ "from": 0, "to": 0, "insert": "y" }]), 99);
+        assert_eq!(v.get("resync").and_then(|x| x.as_bool()), Some(true), "{v}");
+        assert_eq!(doc_text_all("stale-1"), "xbase\n");
+
+        // unknown client: resync
+        let v = doc_delta("stale-nobody", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "z" }]), 1);
+        assert_eq!(v.get("resync").and_then(|x| x.as_bool()), Some(true), "{v}");
+    }
+
+    #[test]
+    fn doc_session_two_clients_same_file_are_independent() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("shared.md");
+        std::fs::write(&f, "shared\n").unwrap();
+        doc_open("shared-a", Some(&f));
+        doc_open("shared-b", Some(&f));
+        doc_delta_ok("shared-a", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "A" }]), 8);
+        doc_delta_ok("shared-b", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "B" }]), 8);
+        assert_eq!(doc_text_all("shared-a"), "Ashared\n");
+        assert_eq!(doc_text_all("shared-b"), "Bshared\n");
+        // each recovers its own journal
+        evict_session("shared");
+        doc_open("shared-a", Some(&f));
+        doc_open("shared-b", Some(&f));
+        assert_eq!(doc_text_all("shared-a"), "Ashared\n");
+        assert_eq!(doc_text_all("shared-b"), "Bshared\n");
+    }
+
+    #[test]
+    fn doc_session_unlinked_draft_survives_reopen() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let v = doc_open("unlinked-1", None);
+        assert_eq!(v["rev"].as_u64(), Some(0), "{v}");
+        // first edit of an unlinked document carries the current text (full replace)
+        doc_delta_ok("unlinked-1", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "draft text\n" }]), 11);
+        evict_session("unlinked-1");
+        let v = doc_open("unlinked-1", None);
+        assert_eq!(v["resumed"].as_bool(), Some(true), "{v}");
+        assert_eq!(doc_text_all("unlinked-1"), "draft text\n");
+    }
+
+    #[test]
+    fn doc_session_crlf_file_reports_crlf_and_holds_lf() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("crlf-sess.md");
+        std::fs::write(&f, "one\r\ntwo\r\n").unwrap();
+        let v = doc_open("crlf-sess", Some(&f));
+        assert_eq!(v["crlf"].as_bool(), Some(true), "{v}");
+        assert_eq!(doc_text_all("crlf-sess"), "one\ntwo\n");
+        // a BOM is stripped and never comes back
+        let f2 = dir().join("bom-sess.md");
+        std::fs::write(&f2, b"\xEF\xBB\xBFhi\n").unwrap();
+        doc_open("bom-sess", Some(&f2));
+        assert_eq!(doc_text_all("bom-sess"), "hi\n");
+    }
+
+    #[test]
+    fn doc_session_snapshot_wins_over_externally_changed_file() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("ext-a.md");
+        std::fs::write(&f, "v1\n").unwrap();
+        doc_open("ext-a", Some(&f));
+        doc_delta_ok("ext-a", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "edited " }]), 10);
+        // tab suspension: the whole version is cached in the journal
+        let body = serde_json::json!({ "client": "ext-a" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/snapshot", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        // another app rewrites the file while the tab is gone
+        std::fs::write(&f, "COMPLETELY DIFFERENT AND LONGER\n").unwrap();
+        evict_session("ext-a");
+        let v = doc_open("ext-a", Some(&f));
+        assert_eq!((v["resumed"].as_bool(), v["dirty"].as_bool()), (Some(true), Some(true)), "{v}");
+        // the cached whole version (the user's text) is what comes back, never mangled
+        assert_eq!(doc_text_all("ext-a"), "edited v1\n");
+
+        // without a snapshot there is nothing safe to replay onto foreign content:
+        // the file wins and the entries are dropped
+        let f2 = dir().join("ext-b.md");
+        std::fs::write(&f2, "v1\n").unwrap();
+        doc_open("ext-b", Some(&f2));
+        doc_delta("ext-b", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "edited " }]), 10);
+        std::fs::write(&f2, "EXTERNAL CONTENT\n").unwrap();
+        evict_session("ext-b");
+        let v = doc_open("ext-b", Some(&f2));
+        assert_eq!(v["resumed"].as_bool(), Some(false), "{v}");
+        assert_eq!(doc_text_all("ext-b"), "EXTERNAL CONTENT\n");
+    }
+
+    #[test]
+    fn doc_session_reopen_identical_content_is_clean_after_external_touch() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("identical-reopen.md");
+        std::fs::write(&f, "same\n").unwrap();
+        doc_open("identical-1", Some(&f));
+        // edit then undo back to the file content, then cache the whole version
+        doc_delta_ok("identical-1", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "x" }]), 6);
+        doc_delta_ok("identical-1", 1, serde_json::json!([{ "from": 0, "to": 1, "insert": "" }]), 5);
+        let body = serde_json::json!({ "client": "identical-1" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/snapshot", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        // another app rewrites the same bytes (new mtime)
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(&f, "same\n").unwrap();
+        evict_session("identical-1");
+        let v = doc_open("identical-1", Some(&f));
+        assert_eq!((v["resumed"].as_bool(), v["dirty"].as_bool()), (Some(false), Some(false)), "{v}");
+        let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body);
+        assert_eq!((s, b.contains("\"dirty\":false")), (200, true), "{b}");
+    }
+
+    #[test]
+    fn doc_session_dirty_snapshot_resumes_when_file_unchanged() {
+        // The tab-suspension case: a dirty tab snapshots, the helper restarts, the file is
+        // untouched — the cached whole version must come back, not be treated as a clean cache.
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("snap-resume.md");
+        std::fs::write(&f, "base\n").unwrap();
+        doc_open("snap-resume", Some(&f));
+        doc_delta_ok("snap-resume", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "x" }]), 6);
+        let body = serde_json::json!({ "client": "snap-resume" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/snapshot", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        evict_session("snap-resume");
+        let v = doc_open("snap-resume", Some(&f));
+        assert_eq!((v["rev"].as_u64(), v["resumed"].as_bool(), v["dirty"].as_bool()), (Some(1), Some(true), Some(true)), "{v}");
+        assert_eq!(doc_text_all("snap-resume"), "xbase\n");
+        // typing continues from the recovered rev
+        doc_delta_ok("snap-resume", 1, serde_json::json!([{ "from": 6, "to": 6, "insert": "!" }]), 7);
+        assert_eq!(doc_text_all("snap-resume"), "xbase\n!");
+    }
+
+    #[test]
+    fn doc_session_clean_journal_is_cleared_and_close_ends_a_session() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("clean.md");
+        std::fs::write(&f, "clean\n").unwrap();
+        doc_open("clean-1", Some(&f));
+        // a snapshot of a clean session holds nothing beyond the file
+        let body = serde_json::json!({ "client": "clean-1" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/snapshot", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        evict_session("clean-1");
+        let v = doc_open("clean-1", Some(&f));
+        assert_eq!((v["rev"].as_u64(), v["resumed"].as_bool()), (Some(0), Some(false)), "{v}");
+        assert_eq!(doc_text_all("clean-1"), "clean\n");
+
+        // close drops the session and its journal; the next delta asks for a resync
+        doc_delta_ok("clean-1", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "x" }]), 7);
+        let body = serde_json::json!({ "client": "clean-1" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/close", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v = doc_delta("clean-1", 1, serde_json::json!([{ "from": 0, "to": 0, "insert": "y" }]), 8);
+        assert_eq!(v.get("resync").and_then(|x| x.as_bool()), Some(true), "{v}");
+        // reopening starts from the file, not from the closed tab's journal
+        let v = doc_open("clean-1", Some(&f));
+        assert_eq!(v["resumed"].as_bool(), Some(false), "{v}");
+        assert_eq!(doc_text_all("clean-1"), "clean\n");
+    }
+
+    #[test]
+    fn doc_session_stats_dirty_render_and_diff() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("views.md");
+        let md = "# Title\n\nA paragraph with words.\n\n```rust\nfn main() {}\n```\n\nTail.\n";
+        std::fs::write(&f, md).unwrap();
+        doc_open("views-1", Some(&f));
+
+        // stats match text_stats on the same content
+        let body = serde_json::json!({ "client": "views-1" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/stats", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let body = serde_json::json!({ "text": md }).to_string();
+        let (_, _, b2) = call("POST", "/api/stats", &JSON, &body);
+        let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
+        assert_eq!(v["words"], v2["words"], "{v} vs {v2}");
+        assert_eq!(v["chars"], v2["chars"], "{v} vs {v2}");
+        assert_eq!(v["lines"], v2["lines"], "{v} vs {v2}");
+
+        // dirty: clean now, flips on delta, content-compared (undoing back clears it)
+        let body = serde_json::json!({ "client": "views-1" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body);
+        assert_eq!((s, b.contains("\"dirty\":false")), (200, true), "{b}");
+        doc_delta_ok("views-1", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "x" }]), md.len() + 1);
+        let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body);
+        assert_eq!((s, b.contains("\"dirty\":true")), (200, true), "{b}");
+
+        // diff answers the CM6 Change shape (the replay property is tested below)
+        let body = serde_json::json!({ "client": "views-1" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/diff", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let dv: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let changes = dv["changes"].as_array().unwrap();
+        assert!(!changes.is_empty(), "{dv}");
+        for ch in changes {
+            let c = ch.as_array().unwrap();
+            assert_eq!(c.len(), 4, "{ch}");
+            assert!(c[0].as_u64() <= c[1].as_u64() && c[2].as_u64() <= c[3].as_u64(), "{ch}");
+        }
+
+        // undoing back to the original clears dirty (content-compared, not rev-compared)
+        doc_delta_ok("views-1", 1, serde_json::json!([{ "from": 0, "to": 1, "insert": "" }]), md.len());
+        let body = serde_json::json!({ "client": "views-1" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body);
+        assert_eq!((s, b.contains("\"dirty\":false")), (200, true), "undoing back to the original must clear dirty: {b}");
+        let (_, _, b) = call("POST", "/api/doc/diff", &JSON, &body);
+        let dv: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(dv["changes"].as_array().unwrap().len(), 0, "diff of identical ropes must be empty: {dv}");
+
+        // render: same block hashes as /api/render for the same text, and the DOM contract holds
+        let body = serde_json::json!({ "client": "views-1", "seq": 1 }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/render", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let rv: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(rv["windowed"].as_bool(), Some(false), "{rv}");
+        let body = serde_json::json!({ "text": md, "client": "views-render-other", "seq": 1 }).to_string();
+        let (_, _, b2) = call("POST", "/api/render", &JSON, &body);
+        let rv2: serde_json::Value = serde_json::from_str(&b2).unwrap();
+        let h1: Vec<&str> = rv["blocks"].as_array().unwrap().iter().map(|x| x["h"].as_str().unwrap()).collect();
+        let h2: Vec<&str> = rv2["blocks"].as_array().unwrap().iter().map(|x| x["h"].as_str().unwrap()).collect();
+        assert_eq!(h1, h2, "doc/render hashes must equal /api/render hashes");
+        let html: String = rv["blocks"].as_array().unwrap().iter().map(|x| x["html"].as_str().unwrap()).collect();
+        assert!(html.contains("class=\"codeblock\"") && html.contains("class=\"copy\""), "{html}");
+
+        // stale seq skipping works on the session route too
+        let body = serde_json::json!({ "client": "views-1", "seq": 1 }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/render", &JSON, &body);
+        assert_eq!((s, b.contains("\"stale\":true")), (200, true), "{b}");
+    }
+
+    #[test]
+    fn doc_diff_replay_property_and_windowed_render() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        // a document large enough to window (well over RENDER_WHOLE), paragraphs of unique lines
+        let mut md = String::new();
+        for i in 0..6000 {
+            md.push_str(&format!("Paragraph {} — alpha beta gamma delta epsilon zeta.\n\n", i));
+        }
+        let f = dir().join("bigview.md");
+        std::fs::write(&f, &md).unwrap();
+        doc_open("bigview-1", Some(&f));
+
+        // edits scattered through the document (positions are UTF-16, like CM6's)
+        let utf16 = |s: &str, byte: usize| s[..byte].encode_utf16().count();
+        let mut rev = 0u64;
+        let mut len = md.encode_utf16().count();
+        for i in [5usize, 300, 700] {
+            let pos = utf16(&md, md.find(&format!("Paragraph {} —", i)).unwrap());
+            doc_delta_ok("bigview-1", rev, serde_json::json!([{ "from": pos, "to": pos, "insert": ">> " }]), len + 3);
+            rev += 1;
+            len += 3;
+        }
+
+        // diff property: replaying the changes onto the baseline rope yields the mirror rope
+        let (s, _, b) = call("POST", "/api/doc/diff", &JSON, &serde_json::json!({ "client": "bigview-1" }).to_string());
+        assert_eq!(s, 200, "{b}");
+        let dv: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let changes = dv["changes"].as_array().unwrap();
+        let baseline = ropey::Rope::from_str(&md);
+        let (_, _, b) = call("POST", "/api/doc/text", &JSON, &serde_json::json!({ "client": "bigview-1", "offset": 0, "length": 1048576 }).to_string());
+        let tv: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let mirror = ropey::Rope::from_str(tv["content"].as_str().unwrap());
+        let mut replay = baseline.clone();
+        for ch in changes.iter().rev() {
+            let c: [usize; 4] = serde_json::from_value(ch.clone()).unwrap();
+            let from = replay.utf16_cu_to_char(c[0]);
+            let to = replay.utf16_cu_to_char(c[1]);
+            let ins: ropey::Rope = mirror.byte_slice(
+                mirror.char_to_byte(mirror.utf16_cu_to_char(c[2]))..mirror.char_to_byte(mirror.utf16_cu_to_char(c[3])),
+            ).into();
+            replay.remove(from..to);
+            replay.insert(from, &ins.to_string());
+        }
+        assert_eq!(replay, mirror, "replaying the diff onto the baseline must yield the mirror");
+
+        // windowed render: contains the block holding `around` and both edges are cut
+        let around = md[..md.find("Paragraph 3000 —").unwrap() + 10].encode_utf16().count();
+        let body = serde_json::json!({ "client": "bigview-1", "seq": 2, "around": around }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/render", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let rv: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(rv["windowed"].as_bool(), Some(true), "{rv}");
+        assert_eq!(rv["moreTop"].as_bool(), Some(true), "{rv}");
+        assert_eq!(rv["moreBottom"].as_bool(), Some(true), "{rv}");
+        let html: String = rv["blocks"].as_array().unwrap().iter().map(|x| x["html"].as_str().unwrap()).collect();
+        assert!(html.contains("Paragraph 3000"), "the window must contain the block around the caret");
+        assert!(!html.contains("Paragraph 5 —"), "the window must not contain the first paragraph");
+        assert!(!html.contains("Paragraph 5999"), "the window must not contain the last paragraph");
+    }
+
+    #[test]
+    fn doc_flush_is_byte_identical_to_read_then_save() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        for (name, bytes) in [
+            ("lf-flush.md", b"one\ntwo\n".to_vec()),
+            ("crlf-flush.md", b"one\r\ntwo\r\n".to_vec()),
+        ] {
+            let f = dir().join(name);
+            std::fs::write(&f, &bytes).unwrap();
+
+            // today's path: read -> save the same content back
+            let body = serde_json::json!({ "path": f }).to_string();
+            let (s, _, b) = call("POST", "/api/read", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+            let body = serde_json::json!({ "path": f, "content": v["content"] }).to_string();
+            let (s, _, sb) = call("POST", "/api/save", &JSON, &body);
+            assert_eq!(s, 200, "{sb}");
+            let expected = std::fs::read(&f).unwrap();
+
+            // the session path: open -> edit -> flush must give the same bytes
+            std::fs::write(&f, &bytes).unwrap();   // start over from the original bytes
+            let client = format!("flush-1-{}", name);
+            let v = doc_open(&client, Some(&f));
+            let crlf = v["crlf"].as_bool().unwrap();
+            // an edit that touches the first line (len is the post-change UTF-16 length)
+            doc_delta_ok(&client, 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "# " }]), 10);
+            let body = serde_json::json!({ "client": client }).to_string();
+            let (s, _, b) = call("POST", "/api/doc/flush", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            let got = std::fs::read(&f).unwrap();
+            let want = if crlf { b"# one\r\ntwo\r\n".to_vec() } else { b"# one\ntwo\n".to_vec() };
+            assert_eq!(got, want, "{name}: flush bytes");
+            assert_ne!(got, expected, "{name}: sanity: the edit must have changed something");
+
+            // after the flush the session is clean, and the journal is a flush marker
+            let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body);
+            assert_eq!((s, b.contains("\"dirty\":false")), (200, true), "{b}");
+            // a later delta is unflushed again
+            doc_delta_ok(&client, 1, serde_json::json!([{ "from": 0, "to": 0, "insert": "!" }]), 11);
+            let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body);
+            assert_eq!((s, b.contains("\"dirty\":true")), (200, true), "{b}");
+            // recovery after the flush: the file matches the marker, so the mirror is file + the
+            // one unflushed entry — nothing acked is lost
+            evict_session(&client);
+            let v = doc_open(&client, Some(&f));
+            assert_eq!((v["resumed"].as_bool(), v["rev"].as_u64()), (Some(true), Some(2)), "{v}");
+            assert_eq!(doc_text_all(&client), "!# one\ntwo\n");
+        }
+    }
+
+    #[test]
+    fn doc_flush_refuses_non_utf8_on_disk_and_saveas_rekeys() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        // the file turns binary on disk: the flush is refused like save_impl, bytes untouched
+        let f = dir().join("binary-flush.md");
+        std::fs::write(&f, "text\n").unwrap();
+        doc_open("flush-2", Some(&f));
+        doc_delta_ok("flush-2", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "x" }]), 6);
+        let binary = vec![0x80, 0x81, 0x82, 0x00];
+        std::fs::write(&f, &binary).unwrap();
+        let body = serde_json::json!({ "client": "flush-2" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/flush", &JSON, &body);
+        assert_eq!(s, 409, "{b}");
+        assert_eq!(std::fs::read(&f).unwrap(), binary, "the file must be untouched");
+
+        // saveas re-keys the session: a later flush writes the new path
+        let f2 = dir().join("rekeyed.md");
+        let body = serde_json::json!({ "client": "flush-2", "path": f2, "overwrite": true }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/saveas", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "xtext\n");
+        // overwrite refusal keeps the 409 shape the page's Overwrite dialog expects
+        let body = serde_json::json!({ "client": "flush-2", "path": f2, "overwrite": false }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/saveas", &JSON, &body);
+        assert_eq!((s, b.contains("\"exists\":true")), (409, true), "{b}");
+        // more edits, then flush: they land in the NEW file
+        doc_delta_ok("flush-2", 1, serde_json::json!([{ "from": 6, "to": 6, "insert": "!" }]), 7);
+        let body = serde_json::json!({ "client": "flush-2" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/flush", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "xtext\n!");
+        assert_eq!(std::fs::read(&f).unwrap(), binary, "the old path must be untouched");
+    }
+
+    #[test]
+    fn doc_concurrent_flushes_do_not_interleave() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("race-flush.md");
+        std::fs::write(&f, "# old\n").unwrap();
+        doc_open("flush-race-a", Some(&f));
+        doc_open("flush-race-b", Some(&f));
+        doc_delta_ok("flush-race-a", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "A" }]), 7);
+        doc_delta_ok("flush-race-b", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "B" }]), 7);
+        let a = serde_json::json!({ "client": "flush-race-a" }).to_string();
+        let b = serde_json::json!({ "client": "flush-race-b" }).to_string();
+        std::thread::scope(|scope| {
+            let ha = scope.spawn(|| call("POST", "/api/doc/flush", &JSON, &a));
+            let hb = scope.spawn(|| call("POST", "/api/doc/flush", &JSON, &b));
+            let sa = ha.join().unwrap();
+            let sb = hb.join().unwrap();
+            assert_eq!((sa.0, sb.0), (200, 200), "{sa:?} {sb:?}");
+        });
+        let final_text = std::fs::read_to_string(&f).unwrap();
+        assert!(final_text == "A# old\n" || final_text == "B# old\n", "{final_text:?}");
+        // the backup holds the previous bytes
+        let backups = dir().join(".sturdy-editor-backups");
+        let found = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+            .any(|t| t == "# old\n" || t == "A# old\n" || t == "B# old\n");
+        assert!(found, "no backup holds the previous bytes");
     }
 }

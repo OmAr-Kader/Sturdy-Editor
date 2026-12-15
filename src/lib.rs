@@ -1,6 +1,6 @@
-//! Markdown Editor - in-process server core.
+//! Sturdy Editor - in-process server core.
 //!
-//! MD Editor.app talks to this code through an XPC service (`MDEditorHelper.xpc`). There is no
+//! Sturdy Editor.app talks to this code through an XPC service (`MDEditorHelper.xpc`). There is no
 //! TCP port, no Unix socket and no child process: the axum `Router` is built once and each
 //! request the app forwards is run through it directly (`tower::ServiceExt::oneshot`). The XPC
 //! service links this crate as a static library and calls the C functions in [`ffi`].
@@ -10,6 +10,7 @@
 //! page's own Host/Origin (`mdeditor://app`).
 mod api;
 mod assets;
+pub mod docsession;
 mod highlight;
 #[allow(dead_code)]
 mod logs;
@@ -22,7 +23,7 @@ use axum::extract::{Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -32,8 +33,16 @@ pub struct AppState {
     pub approved: Mutex<HashSet<PathBuf>>,
     /// More folders (e.g. /Volumes for external drives).
     pub extra_roots: Vec<PathBuf>,
-    /// Last file handed over by MD Editor.app (Finder: Open With / drop on the icon). Persisted.
+    /// Last file handed over by Sturdy Editor.app (Finder: Open With / drop on the icon). Persisted.
     pub last_open: Mutex<Option<PathBuf>>,
+    /// Last caret/selection per linked file (absolute path). Persisted, so a tab resumes where it was.
+    pub cursors: Mutex<HashMap<String, api::CursorPos>>,
+    /// Newest render sequence seen per page. An older render that arrives late is skipped.
+    pub render_seq: Mutex<HashMap<String, u64>>,
+    /// One asynchronous write lock per file path, so two Saves can never interleave.
+    pub save_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// Live document sessions (one per tab): a rope mirror + journal, keyed by client id.
+    pub sessions: Mutex<docsession::SessionMap>,
     /// Secret the app presents when it reports the result of a native file dialog. Never sent to
     /// the web page. Empty = dialogs disabled.
     pub native_token: String,
@@ -59,14 +68,33 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/api/allow", post(api::allow))
         .route("/api/open", post(api::open_file))
         .route("/api/last", post(api::last_open))
+        .route("/api/getcursor", post(api::get_cursor))
+        .route("/api/setcursor", post(api::set_cursor))
         .route("/api/fileicon", post(api::file_icon))
         .route("/api/read", post(api::read))
         .route("/api/filemeta", post(api::file_meta))
         .route("/api/readrange", post(api::read_range))
+        .route("/api/fileinfo", post(api::file_info))
+        .route("/api/pathexists", post(api::path_exists))
+        .route("/api/reveal", post(api::reveal))
         .route("/api/ls", post(api::ls))
+        .route("/api/project/open", post(api::project_open))
+        .route("/api/rename", post(api::rename_path))
+        .route("/api/trash", post(api::trash_path))
         .route("/api/hl/blocks", post(api::hl_blocks))
         .route("/api/save", post(api::save))
         .route("/api/saveas", post(api::save_as))
+        .route("/api/doc/open", post(api::doc_open))
+        .route("/api/doc/delta", post(api::doc_delta))
+        .route("/api/doc/text", post(api::doc_text))
+        .route("/api/doc/stats", post(api::doc_stats))
+        .route("/api/doc/dirty", post(api::doc_dirty))
+        .route("/api/doc/render", post(api::doc_render))
+        .route("/api/doc/diff", post(api::doc_diff))
+        .route("/api/doc/flush", post(api::doc_flush))
+        .route("/api/doc/saveas", post(api::doc_saveas))
+        .route("/api/doc/snapshot", post(api::doc_snapshot))
+        .route("/api/doc/close", post(api::doc_close))
         .route_layer(axum::middleware::from_fn(api::guard_mw));
     Router::new()
         .route("/api/hello", get(api::hello))
@@ -84,6 +112,10 @@ pub(crate) fn make_state(root: PathBuf, extra_roots: Vec<PathBuf>, native_token:
         approved: Mutex::new(api::load_allowed()),
         extra_roots,
         last_open: Mutex::new(api::load_last()),
+        cursors: Mutex::new(api::load_cursors()),
+        render_seq: Mutex::new(HashMap::new()),
+        save_locks: Mutex::new(HashMap::new()),
+        sessions: Mutex::new(Default::default()),
         native_token,
     })
 }

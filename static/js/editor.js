@@ -1,3 +1,5 @@
+// static/js/editor.js
+
 /* The CodeMirror 6 editor: creation, stats, autosave, editing helpers, keyboard, line numbers.
    Classic script: top-level names are shared with the other files in static/js (load order is in index.html). */
 'use strict';
@@ -30,67 +32,118 @@ preview.addEventListener('click', (e) => {
 });
 
 /* ---------- Stats & autosave ---------- */
-let statsSeq = 0, statsCtl = null;
+let statsSeq = 0, statsCtl = null, statsTimer = 0;
 function paintStats(words, chars, lines) {
-  statsEl.textContent = `${words.toLocaleString()} words · ${chars.toLocaleString()} chars · ${lines.toLocaleString()} lines`;
+  statsEl.innerHTML = `<span><b>${words.toLocaleString()}</b> words</span><span class="sep" aria-hidden="true"></span><span><b>${chars.toLocaleString()}</b> chars</span><span class="sep" aria-hidden="true"></span><span><b>${lines.toLocaleString()}</b> lines</span>`;
 }
-function localStats(text) {
-  return {
-    words: text.trim() ? text.trim().split(/\s+/).length : 0,
-    chars: text.length,
-    lines: text ? text.split('\n').length : 0,
-  };
+function localWords() {
+  const text = ed.view.state.doc.toString();
+  return text.trim() ? text.trim().split(/\s+/).length : 0;
+}
+function scheduleStats() {
+  clearTimeout(statsTimer);
+  statsTimer = setTimeout(updateStats, 1000);
 }
 async function updateStats() {
-  if (bigMode) {
-    statsEl.textContent = `${bigTextLength.toLocaleString()} chars · ${ed.view.state.doc.lines.toLocaleString()} lines · large-file mode`;
+  if (!ed) return;
+  const doc = ed.view.state.doc;
+  const chars = doc.length;
+  const lines = doc.lines;
+  if (hugeMode && !serverRoot) {
+    // counting words locally would serialize the whole document; the helper does it when present
+    statsEl.innerHTML = `<span><b>${chars.toLocaleString()}</b> chars</span><span class="sep" aria-hidden="true"></span><span><b>${lines.toLocaleString()}</b> lines</span>`;
     return;
   }
-  const text = ed.getValue();
-  if (!serverRoot) {
-    const s = localStats(text);
-    paintStats(s.words, s.chars, s.lines);
+  if (!serverRoot || !docSession) {
+    // no helper, or no session yet (a fresh document opens its session at the first edit)
+    paintStats(localWords(), chars, lines);
     return;
   }
   const seq = ++statsSeq;
   if (statsCtl) statsCtl.abort();
   const ctl = statsCtl = new AbortController();
   try {
-    const r = await api('/api/stats', { text }, 5000, ctl);
-    if (seq === statsSeq) paintStats(r.words, r.chars, r.lines);
+    // counted on the helper, from the mirror — no doc.toString() on the main thread
+    const r = await api('/api/doc/stats', { client: clientId() }, 5000, ctl);
+    if (seq === statsSeq) paintStats(r.words, chars, lines);
   } catch (err) {
     // A transient helper failure must never blank the status line; count locally for this tick.
-    if (seq === statsSeq) {
-      const s = localStats(text);
-      paintStats(s.words, s.chars, s.lines);
-    }
+    if (seq === statsSeq) paintStats(localWords(), chars, lines);
   } finally {
     if (statsCtl === ctl) statsCtl = null;
   }
 }
 
 let saveTimer = 0;
+let cacheChaseTimer = 0;
+// The chip chase is a short "the cache write just happened" flash, not a typing animation:
+// continuous typing keeps resetting saveTimer, so it only shows once the debounced write runs.
+const CACHE_CHASE_MS = 500;
 function scheduleSave() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    // localStorage synchronously copies strings into WebKit's storage process. Avoid that multi-MB
-    // copy after every edit; linked large files remain recoverable from disk and keep dirty state.
-    const docOk = bigMode ? store.set(KEYS.doc, '') : store.set(KEYS.doc, ed.getValue());
-    const ok = docOk && store.set(KEYS.name, nameInput.value) && store.set(KEYS.docOf, linkId());
-    cacheMsg = ok ? 'cached ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'cache unavailable';
+    // With the helper, the journal on the helper side IS the draft (durable per keystroke):
+    // only the tiny keys are cached here. localStorage synchronously copies strings into
+    // WebKit's storage process, so a multi-MB document must never go through it.
+    let docOk = true;
+    if (serverMode()) {
+      store.set(KEYS.doc, '');
+      store.set(KEYS.docOf, '');
+    } else if (docReady) {
+      docOk = hugeMode ? store.set(KEYS.doc, '') : store.set(KEYS.doc, ed.getValue());
+      docOk = docOk && store.set(KEYS.docOf, linkId());
+    }
+    const ok = docOk && store.set(KEYS.name, nameInput.value);
+    cacheMsg = ok ? 'Cached ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Cache unavailable';
     renderStatus();
-  }, 400);
+    if (ok) {
+      setLinkChase(true);
+      clearTimeout(cacheChaseTimer);
+      cacheChaseTimer = setTimeout(() => setLinkChase(false), CACHE_CHASE_MS);
+    }
+  }, 1500);
+}
+
+let dirtyCheckTimer = 0;
+function scheduleDirtyCheck() {
+  clearTimeout(dirtyCheckTimer);
+  dirtyCheckTimer = setTimeout(async () => {
+    if (!serverRoot) {
+      // Unsaved = differs from the file on disk (baseline); without a known disk copy any edit counts.
+      const d = hugeMode ? true : (link && baseline !== null ? lfText(ed.getValue()) !== baseline : true);
+      if (d !== dirty) { dirty = d; showLink(); }
+      return;
+    }
+    try {
+      // Unsaved = the mirror differs from the flushed baseline — content-compared on the helper,
+      // so undoing back to the original clears it. No whole-document work on the main thread.
+      if (!docSession) return;   // a fresh document has no session until the first edit
+      const r = await api('/api/doc/dirty', { client: clientId() }, 5000);
+      if (typeof r.dirty === 'boolean' && r.dirty !== dirty) { dirty = r.dirty; showLink(); }
+    } catch (err) { /* keep the current state */ }
+  }, 1000);
 }
 
 // One pipeline for every document change, wherever it was typed (the editor or the editable side of
 // Compare — the mirror in compare.js replays compare edits through the main editor's onChange).
 function documentEdited(info) {
-  if (info && typeof info.documentLength === 'number') bigTextLength = info.documentLength;
+  // Never feed edits from a placeholder/old document into a session that is still loading the
+  // real one (the load replaces the editor content anyway).
+  if (!docReady) return;
+  // Typing must not wait on a full-document comparison: mark Unsaved now and do the exact
+  // "back to clean" check once the user pauses.
+  if (!dirty) { dirty = true; showLink(); }
+  // Durability is immediate: the delta goes out now (composed with anything still waiting),
+  // and the helper fsyncs it to the journal before acking. No timer sits between a keystroke
+  // and durable storage.
+  if (serverMode() && info && info.update && info.update.changes) {
+    sendDelta(info.update.changes, info.documentLength);
+  }
   scheduleRender();
   scheduleSave();
-  // Unsaved = differs from the file on disk (baseline); without a known disk copy any edit counts
-  const d = bigMode ? true : (link && baseline !== null ? lfText(ed.getValue()) !== baseline : true);
-  if (d !== dirty) { dirty = d; showLink(); }
+  scheduleStats();
+  scheduleCursorSave();
+  scheduleDirtyCheck();
 }
 
 const fitName = () => { nameInput.style.width = Math.max(6, nameInput.value.length + 1) + 'ch'; };
@@ -109,12 +162,19 @@ nameInput.addEventListener('input', () => {
   fitName();
   updateTitle();
   scheduleSave();
-  // only a real rename unlinks (browsers can fire a spurious input event when restoring a reloaded page)
-  if (link && nameInput.value !== stripExt(link.name)) {
-    link = null;
-    showLink();
-    setStatus('Renamed — the next Save asks where to put the file');
-  }
+  // Live ✓ / ✗ state. Typing NEVER unlinks the document: the link only moves when the user
+  // presses the green check (see commitRename in link.js).
+  scheduleRenameCheck();
+});
+nameInput.addEventListener('focus', () => {
+  // Keep the baseline from the first edit: clicking outside no longer cancels, so refocusing a
+  // changed field must not treat the typed name as the new "original".
+  if (!renameChanged()) renameOriginal = nameInput.value;
+  scheduleRenameCheck();
+});
+nameInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); commitRename(); }
+  else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
 });
 
 /* ---------- The CodeMirror 6 editor ----------
@@ -156,6 +216,15 @@ function createEditorNow() {
   ed.view.contentDOM.addEventListener('beforeinput', (ev) => {
     if (ev.inputType === 'historyUndo') { ev.preventDefault(); ed.undo(); }
     else if (ev.inputType === 'historyRedo') { ev.preventDefault(); ed.redo(); }
+  });
+  // Clicking the Edit pane outside the CodeMirror content (padding/empty area) should still put
+  // the caret in the editor so the user can type right away.
+  const editPane = document.querySelector('.pane-edit');
+  if (editPane) editPane.addEventListener('mousedown', (ev) => {
+    if (app.dataset.view === 'compare' || app.dataset.view === 'preview') return;
+    if (ev.target instanceof Element && ev.target.closest('.cm-editor')) return;
+    ev.preventDefault();
+    ed.focus();
   });
   setLineNumbers(lineNumbersOn(), false);   // restore the per-tab choice at boot
   return true;
@@ -253,10 +322,10 @@ function indentSelection(view, outdent) {
   if (changes.length) view.dispatch({ changes, scrollIntoView: true });
 }
 
-function insideFence(doc, pos) {
-  const before = doc.sliceString(0, pos);
-  const fences = before.match(/^ {0,3}(`{3,}|~{3,})/gm);
-  return !!fences && fences.length % 2 === 1;
+function insideFence(stateOrView, pos) {
+  if (codeLang) return false;   // code files have no Markdown fences to find
+  if (!window.CM6 || typeof CM6.isInFencedCode !== 'function') return false;
+  return CM6.isInFencedCode(stateOrView, pos);
 }
 
 // Enter continues a Markdown list; returns false (default newline) everywhere else.
@@ -266,7 +335,7 @@ function continueList(view) {
   if (sel.ranges.length > 1 || !sel.main.empty) return false;
   const doc = view.state.doc;
   const pos = sel.main.head;
-  if (insideFence(doc, pos)) return false;
+  if (insideFence(view.state, pos)) return false;
   const line = doc.lineAt(pos);
   if (pos !== line.to) return false; // only when the caret is at the end of the line
 
@@ -304,6 +373,29 @@ function editorKeybindings() {
     { key: 'Enter', run: continueList },
   ];
 }
+
+/* ---------- Undo/Redo requested by Sturdy Editor.app ----------
+   WebKit's own undo stack stays empty because CodeMirror applies every edit itself. macOS still
+   swallows ⌘Z for the (disabled) Edit > Undo item before the page ever sees it, so the editor's
+   keymap never runs until the page has been clicked. The app therefore routes ⌘Z / ⌘⇧Z (and the
+   Edit menu) here, where the editor's own history is the one that counts. */
+window.mdEditorUndo = () => {
+  const ae = document.activeElement;
+  // The file-name field keeps its own (native) undo history.
+  if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) {
+    try { return document.execCommand('undo'); } catch (e) { return false; }
+  }
+  if (app.dataset.view === 'compare' && cmp) return undoFromCompare();
+  return !!(ed && ed.undo());
+};
+window.mdEditorRedo = () => {
+  const ae = document.activeElement;
+  if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) {
+    try { return document.execCommand('redo'); } catch (e) { return false; }
+  }
+  if (app.dataset.view === 'compare' && cmp) return redoFromCompare();
+  return !!(ed && ed.redo());
+};
 
 fenceSelect.addEventListener('change', () => {
   if (fenceSelect.value) insertFence(fenceSelect.value);
