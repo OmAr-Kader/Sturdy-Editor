@@ -5,8 +5,8 @@
    There is no feature cutoff any more: every document below the helper's open limit (256 MB)
    keeps preview (windowed), the fence tool, Split, Compare and the journal draft. What remains
    here is the chunked /api/doc/text reader that loads a document without one huge request or
-   string, with progress in the status line, plus the huge-document flag that only guards
-   memory-adjacent things (serializing undo history, the no-server localStorage draft). */
+   string, plus the huge-document flag that only guards memory-adjacent things (serializing undo
+   history, the no-server localStorage draft). */
 
 'use strict';
 
@@ -25,12 +25,10 @@ function setHugeMode(on) {
    loads the assembled text with one loadDocument swap. */
 async function readSessionText(meta, totalBytes) {
   const name = meta && meta.name ? meta.name : 'document';
-  const total = totalBytes || (meta && meta.bytes) || 0;
   const quiet = !meta;   // a background reconcile read must not touch the status line
   const sess = docSession;
   const parts = [];
   let offset = 0;
-  if (total && !quiet) setStatus(`Opening ${name} — 0%`);
   try {
     while (true) {
       const r = await api('/api/doc/text', { client: clientId(), offset, length: BIG_CHUNK }, 15000);
@@ -39,7 +37,6 @@ async function readSessionText(meta, totalBytes) {
       }
       parts.push(r.content || '');
       offset = r.next;
-      if (total && !quiet) setStatus(`Opening ${name} — ${Math.min(100, Math.round(offset * 100 / total))}%`);
       if (r.done) break;
       await new Promise((resolve) => requestAnimationFrame(resolve));
     }

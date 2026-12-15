@@ -60,10 +60,15 @@ struct ContentView: View {
         }
         .frame(minWidth: 900, minHeight: 600)
         .onAppear {
+            NSApplication.shared.appearance = settings.theme.appearance
             viewModel.maxLoadedTabs = settings.maxLoadedTabs
+            viewModel.theme = settings.theme
         }
         .onChange(of: settings.maxLoadedTabs) { _, newValue in
             viewModel.maxLoadedTabs = newValue
+        }
+        .onChange(of: settings.theme) { _, newValue in
+            viewModel.theme = newValue
         }
         .task {
             // A file from Finder/Terminal may be about to create the first tab; wait a moment

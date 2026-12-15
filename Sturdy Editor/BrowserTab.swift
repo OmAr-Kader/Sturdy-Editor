@@ -273,6 +273,9 @@ final class BrowserTab: NSObject, Identifiable {
                 for try await _ in page.load(URLRequest(url: url)) {
                     if Task.isCancelled { return }
                 }
+                if !Task.isCancelled {
+                    self.applyTheme(self.viewModel?.theme ?? .system)
+                }
             } catch WebPage.NavigationError.pageClosed {
                 // Tab closed mid-navigation.
             } catch {
@@ -289,6 +292,7 @@ final class BrowserTab: NSObject, Identifiable {
 
     private func makeURL() -> URL? {
         var s = "\(ServerManager.scheme)://\(ServerManager.host)/?tab=\(uuid)&session=\(Self.editorSessionID)"
+        s += "&theme=\((viewModel?.theme ?? .system).rawValue)"
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         func encode(_ value: String) -> String {
             value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
@@ -310,6 +314,20 @@ final class BrowserTab: NSObject, Identifiable {
             s += "&reveal=\(encode(reveal))"
         }
         return URL(string: s)
+    }
+
+    /// Pushes the current Theme setting into the live page without reloading it.
+    /// `NSApp.appearance` already reflects the chosen theme (or the system appearance for
+    /// "System"), so `effectiveAppearance` is the single resolved light/dark value.
+    func applyTheme(_ theme: AppTheme) {
+        guard let page, !page.isLoading else { return }
+        let isDark = NSApplication.shared.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        Task { [weak page] in
+            _ = try? await page?.callJavaScript(
+                "if (window.mdEditorSetTheme) window.mdEditorSetTheme(theme, isDark); return true",
+                arguments: ["theme": theme.rawValue, "isDark": isDark]
+            )
+        }
     }
 
     func reload() {

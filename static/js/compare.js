@@ -18,6 +18,25 @@
 const VIEWS_MD = ['edit', 'split', 'compare', 'preview'];
 const VIEWS_CODE = ['edit', 'compare'];
 const compareBtn = document.querySelector('.seg button[data-view="compare"]');
+const viewSeg = document.querySelector('.seg');
+const viewThumb = viewSeg ? viewSeg.querySelector('.thumb') : null;
+function placeViewThumb() {
+  if (!viewSeg || !viewThumb) return;
+  const active = viewSeg.querySelector('button[aria-pressed="true"]');
+  if (!active || !active.offsetWidth) {
+    viewThumb.style.width = '0px';
+    return;
+  }
+  viewThumb.style.width = active.offsetWidth + 'px';
+  viewThumb.style.transform = `translateX(${active.offsetLeft - 4}px)`;
+}
+if (viewThumb) {
+  window.addEventListener('resize', placeViewThumb);
+  if (window.ResizeObserver) new ResizeObserver(placeViewThumb).observe(viewSeg);
+  else window.addEventListener('load', placeViewThumb);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(placeViewThumb);
+  placeViewThumb();
+}
 const viewKey = () => KEYS.view + (codeLang ? '.code' : '');
 const defaultView = () => (codeLang || matchMedia('(max-width: 820px)').matches ? 'edit' : 'split');
 let wanted = '';          // the user's choice; kept while Compare is unavailable (e.g. before the link is restored)
@@ -105,6 +124,7 @@ function installSavedBaseline(saved, mtime = null) {
 function applyView(v, syncCompare = true) {
   app.dataset.view = v;
   document.querySelectorAll('.seg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === v)));
+  placeViewThumb();
   if (v === 'compare') {
     if (!cmp && !compareComputing) mountCompare();
     refreshCompare();

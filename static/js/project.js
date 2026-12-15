@@ -8,6 +8,14 @@ const projectBtn = $('#btnProject');
 const projectSidebar = $('#projectSidebar');
 const projectHead = $('#projectHead');
 const projectTreeEl = $('#projectTree');
+const workspaceEl = $('#workspace');
+const projectGrip = $('#projectGrip');
+
+const SIDEBAR_MIN = 180;
+const SIDEBAR_MAX = 420;
+const SIDEBAR_DEFAULT = 240;
+let projectSidebarWidth = SIDEBAR_DEFAULT;
+let sidebarDragging = false;
 
 let projectRoot = null;
 let projectSidebarOpen = false;
@@ -49,10 +57,35 @@ function postToApp(msg) {
   } catch (e) { /* plain browser: no native app bridge */ }
 }
 
+function sidebarMaxWidth() {
+  return Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, Math.round(window.innerWidth * 0.45)));
+}
+function renderSidebarWidth() {
+  if (!workspaceEl) return;
+  const shown = Math.max(SIDEBAR_MIN, Math.min(sidebarMaxWidth(), projectSidebarWidth));
+  workspaceEl.style.setProperty('--sw', shown + 'px');
+}
+function setSidebarWidth(width, persist = true) {
+  const n = Number(width);
+  if (!Number.isFinite(n)) return;
+  projectSidebarWidth = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, Math.round(n)));
+  renderSidebarWidth();
+  if (persist) store.set(KEYS.sidebarWidth, String(projectSidebarWidth));
+}
+function loadSidebarWidth() {
+  const stored = parseInt(store.get(KEYS.sidebarWidth) || '', 10);
+  projectSidebarWidth = Number.isFinite(stored)
+    ? Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, stored))
+    : SIDEBAR_DEFAULT;
+  renderSidebarWidth();
+}
+
 function updateProjectUI() {
   const show = !!projectRoot && !!serverRoot;
+  const visible = show && projectSidebarOpen;
   projectBtn.hidden = !show;
-  projectSidebar.hidden = !show || !projectSidebarOpen;
+  projectSidebar.hidden = !visible;
+  if (projectGrip) projectGrip.hidden = !visible;
   projectBtn.setAttribute('aria-pressed', String(!!projectSidebarOpen));
   projectHead.textContent = projectRoot ? projectName(projectRoot) : '';
 }
@@ -83,6 +116,7 @@ function clearProject() {
   projectHead.textContent = '';
   projectBtn.hidden = true;
   projectSidebar.hidden = true;
+  if (projectGrip) projectGrip.hidden = true;
 }
 
 /* ---------- Tree loading & rendering ---------- */
@@ -771,6 +805,7 @@ async function restoreProject() {
   } else {
     projectBtn.hidden = true;
     projectSidebar.hidden = true;
+    if (projectGrip) projectGrip.hidden = true;
   }
 }
 
@@ -804,6 +839,41 @@ projectBtn.addEventListener('click', () => {
   if (!projectRoot) return;
   setSidebarOpen(!projectSidebarOpen);
 });
+
+loadSidebarWidth();
+if (projectGrip && workspaceEl) {
+  projectGrip.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== undefined && ev.button !== 0) return;
+    sidebarDragging = true;
+    workspaceEl.classList.add('dragging');
+    if (projectGrip.setPointerCapture) {
+      try { projectGrip.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+    }
+  });
+  window.addEventListener('pointermove', (ev) => {
+    if (!sidebarDragging) return;
+    const rect = workspaceEl.getBoundingClientRect();
+    setSidebarWidth(ev.clientX - rect.left);
+  });
+  const endSidebarDrag = (ev) => {
+    if (!sidebarDragging) return;
+    sidebarDragging = false;
+    workspaceEl.classList.remove('dragging');
+    if (ev && ev.pointerId !== undefined && projectGrip.hasPointerCapture &&
+        projectGrip.hasPointerCapture(ev.pointerId)) {
+      try { projectGrip.releasePointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+    }
+  };
+  window.addEventListener('pointerup', endSidebarDrag);
+  window.addEventListener('pointercancel', endSidebarDrag);
+  projectGrip.addEventListener('dblclick', () => setSidebarWidth(SIDEBAR_DEFAULT));
+  projectGrip.addEventListener('keydown', (ev) => {
+    if (ev.key === 'ArrowLeft') { ev.preventDefault(); setSidebarWidth(projectSidebarWidth - 16); }
+    else if (ev.key === 'ArrowRight') { ev.preventDefault(); setSidebarWidth(projectSidebarWidth + 16); }
+    else if (ev.key === 'Home') { ev.preventDefault(); setSidebarWidth(SIDEBAR_DEFAULT); }
+  });
+  window.addEventListener('resize', renderSidebarWidth);
+}
 
 document.addEventListener('click', () => hideContextMenu());
 document.addEventListener('keydown', (ev) => {

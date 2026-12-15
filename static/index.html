@@ -7,24 +7,22 @@
   <title>Sturdy Editor</title>
   <meta name="color-scheme" content="light dark">
   <!-- First paint: a correct background before style.css arrives, and the theme resolved before anything draws.
-       Rules: stored choice (light/dark) > ?scheme= hint from Sturdy Editor.app > the system appearance. -->
+       The theme comes from Settings via ?theme=system|dark|light (default System follows macOS). -->
   <style>
-    html { background: #f5f6f8; }
-    html[data-theme="dark"] { background: #0f1218; }
-    @media (prefers-color-scheme: dark) { html:not([data-theme]) { background: #0f1218; } }
+    html { background: #e9eef7; }
+    html[data-theme="dark"] { background: #12161d; }
+    @media (prefers-color-scheme: dark) { html:not([data-theme]) { background: #12161d; } }
   </style>
   <script>
     (function () {
-      var hint = new URLSearchParams(location.search).get('scheme');
-      if (hint !== 'dark' && hint !== 'light') hint = 'dark';
-      var pref = null;
-      try { pref = localStorage.getItem('sturdyEditor.theme'); } catch (e) {}
-      if (pref !== 'light' && pref !== 'dark') pref = 'system';
-      var dark = pref === 'system' ? (hint ? hint === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches) : pref === 'dark';
+      var theme = new URLSearchParams(location.search).get('theme');
+      if (theme !== 'dark' && theme !== 'light') theme = 'system';
+      var dark = theme === 'system'
+        ? matchMedia('(prefers-color-scheme: dark)').matches
+        : theme === 'dark';
       var root = document.documentElement;
-      root.dataset.themePref = pref;
+      root.dataset.themePref = theme;
       root.dataset.theme = dark ? 'dark' : 'light';
-      window.__mdSchemeHint = hint;   // theme.js trusts it until the web view reports its own appearance
     })();
   </script>
   <link rel="stylesheet" href="style.css">
@@ -46,10 +44,10 @@
             <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M6 6l12 12M18 6 6 18"/></svg>
           </button>
         </span>
-        <span id="link" class="link off" role="button" tabindex="0">Not linked</span>
       </div>
 
       <div class="seg" role="group" aria-label="View mode">
+        <span class="thumb" aria-hidden="true"></span>
         <button type="button" data-view="edit" aria-pressed="false">Edit</button>
         <button type="button" data-view="split" aria-pressed="true">Split</button>
         <button type="button" data-view="compare" aria-pressed="false" title="Edits on the left, the file on disk on the right">Compare</button>
@@ -87,11 +85,6 @@
         </button>
         <button type="button" id="btnSave" class="primary" title="Overwrites the file you opened (Ctrl/Cmd+S)">Save .md</button>
         <button type="button" id="btnExport" title="Download a standalone, highlighted HTML file">Export HTML</button>
-        <button type="button" id="btnTheme" aria-label="Change theme" title="Change theme">
-          <svg class="i-system" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm0 2a7 7 0 0 1 0 14V5Z"/></svg>
-          <svg class="i-light" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Zm0-5h0a1 1 0 0 1 1 1v1.5a1 1 0 0 1-2 0V3a1 1 0 0 1 1-1Zm0 18a1 1 0 0 1 1 1v1a1 1 0 0 1-2 0v-1a1 1 0 0 1 1-1ZM4.2 4.2a1 1 0 0 1 1.4 0l1 1A1 1 0 0 1 5.2 6.6l-1-1a1 1 0 0 1 0-1.4Zm13.2 13.2a1 1 0 0 1 1.4 0l1 1a1 1 0 0 1-1.4 1.4l-1-1a1 1 0 0 1 0-1.4ZM2 12a1 1 0 0 1 1-1h1.5a1 1 0 0 1 0 2H3a1 1 0 0 1-1-1Zm17.5 0a1 1 0 0 1 1-1H22a1 1 0 0 1 0 2h-1.5a1 1 0 0 1-1-1ZM4.2 19.8a1 1 0 0 1 0-1.4l1-1a1 1 0 0 1 1.4 1.4l-1 1a1 1 0 0 1-1.4 0ZM17.4 6.6a1 1 0 0 1 0-1.4l1-1a1 1 0 0 1 1.4 1.4l-1 1a1 1 0 0 1-1.4 0Z"/></svg>
-          <svg class="i-dark" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.4 5.4 0 0 1-4.4 2.26 5.4 5.4 0 0 1-5.4-5.4c0-1.81.89-3.42 2.26-4.4A9.1 9.1 0 0 0 12 3Z"/></svg>
-        </button>
       </div>
     </header>
 
@@ -100,6 +93,7 @@
         <div class="project-head" id="projectHead"></div>
         <div class="project-tree" id="projectTree" role="tree"></div>
       </aside>
+      <div class="grip" id="projectGrip" role="separator" aria-orientation="vertical" aria-label="Resize project tree" tabindex="0" hidden></div>
       <main class="panes" id="panes">
         <section class="pane pane-edit" aria-label="Markdown source">
           <!-- CodeMirror 6 mounts here (js/editor.js). Its own .cm-scroller owns the scrollbars;
@@ -127,9 +121,11 @@
     </div>
 
     <footer class="status"><div class="status-in">
-      <span id="stats">0 words</span>
-      <span class="hint">Ctrl/Cmd: <b>B</b> bold · <b>I</b> italic · <b>K</b> link · <b>E</b> inline code · <b>S</b> save · <b>Shift+S</b> save as · Tab indents</span>
-      <span id="saved" role="status">Autosave on</span>
+      <span id="stats"><span><b>0</b> words</span><span class="sep" aria-hidden="true"></span><span><b>0</b> chars</span><span class="sep" aria-hidden="true"></span><span><b>0</b> lines</span></span>
+      <span class="sep" aria-hidden="true"></span>
+      <span id="link" class="link off" role="button" tabindex="0">Not linked</span>
+      <span class="sep" aria-hidden="true"></span>
+      <span id="saved" role="status"></span>
     </div></footer>
 
     <section class="diag" id="diag" hidden aria-live="polite"></section>

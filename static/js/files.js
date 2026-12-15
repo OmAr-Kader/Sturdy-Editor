@@ -11,8 +11,7 @@ function markSaved() {
   // debounced doc/dirty check corrects the chip within a second).
   dirty = serverRoot ? false : (hugeMode ? false : lfText(ed.getValue()) !== baseline);
   showLink();
-  const where = link ? fullPath(link.path) : '';
-  setStatus(`Saved to ${where} at ${clock()}`);
+  setStatus('');
   scheduleDirtyCheck();
 }
 
@@ -132,32 +131,32 @@ async function saveMd(saveAs = false) {
 }
 
 const EXPORT_CSS = `
-:root{color-scheme:light}
-body{margin:0;background:#fff;color:#1b2230}
-.prose{max-width:74ch;margin:0 auto;padding:40px 24px 80px;font:17px/1.75 Charter,"Iowan Old Style","Palatino Linotype",Georgia,serif;overflow-wrap:anywhere}
-.prose h1,.prose h2,.prose h3,.prose h4{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;line-height:1.25;margin:1.8em 0 .6em}
-.prose h1{font-size:2em}.prose h2{font-size:1.45em;padding-bottom:.3em;border-bottom:1px solid #dde1e8}.prose h3{font-size:1.15em}
+:root{color-scheme:light;--text:#1c2433;--muted:#5c6779;--t-comment:#8590a3;--t-punct:#5c6779;--t-prop:#0c7c8c;--t-num:#a85f0a;--t-str:#2a7d46;--t-op:#2f6fd1;--t-kw:#2f5fc4;--t-fn:#0c7c8c;--t-var:#a85f0a;--t-meta:#9a5a08;--t-ins:#2a7d46;--t-del:#b4534b}
+body{margin:0;background:#fafbfd;color:#1c2433}
+.prose{max-width:68ch;margin:0 auto;padding:40px 24px 80px;font:16px/1.7 "New York",Charter,"Iowan Old Style","Palatino Linotype",Georgia,serif;overflow-wrap:anywhere}
+.prose h1,.prose h2,.prose h3,.prose h4{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;line-height:1.25;margin:1.6em 0 .5em}
+.prose h1{font-size:28px;line-height:1.2;letter-spacing:-.02em;margin:0 0 .6em}.prose h2{font-size:19px;font-weight:650}.prose h3{font-size:1.15em}
 .prose p,.prose ul,.prose ol,.prose blockquote,.prose table,.codeblock{margin:0 0 1.1em}
 .prose ul,.prose ol{padding-left:1.5em}
-.prose a{color:#1f5fd6}.prose img{max-width:100%}
-.prose blockquote{padding:.1em 1.1em;color:#667085;border-left:3px solid #1f5fd6}
-.prose table{border-collapse:collapse;display:block;overflow-x:auto;font:15px/1.5 system-ui,sans-serif}
-.prose th,.prose td{border:1px solid #dde1e8;padding:7px 12px;text-align:left;overflow-wrap:break-word}.prose th{background:#eceff5;white-space:nowrap}
-.prose :not(pre)>code{font:.86em ui-monospace,"SF Mono",Menlo,Consolas,monospace;background:#eceff5;padding:.14em .4em;border-radius:5px}
-.codeblock{border:1px solid #dde1e8;border-radius:10px;overflow:hidden;background:#f3f5f9;font-family:system-ui,sans-serif}
-.codehead{padding:5px 12px;background:#e9edf4;border-bottom:1px solid #dde1e8;font:12px ui-monospace,Menlo,Consolas,monospace;color:#667085}
-.codeblock pre{margin:0;padding:14px 16px;overflow-x:auto;font:13.5px/1.65 ui-monospace,"SF Mono",Menlo,Consolas,monospace;tab-size:2}
+.prose a{color:#2f6fd1}.prose img{max-width:100%}
+.prose blockquote{padding:.1em 1.1em;color:#5c6779;border-left:3px solid #2f6fd1;background:#f1f5fc;border-radius:0 16px 16px 0}
+.prose table{border-collapse:separate;border-spacing:0;display:block;overflow-x:auto;font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;border:1px solid rgba(25,45,85,.10);border-radius:16px}
+.prose th,.prose td{border:0;border-bottom:1px solid rgba(25,45,85,.10);padding:8px 14px;text-align:left;overflow-wrap:break-word}.prose th{background:#dbe7fb;color:#15335f;font-weight:600;white-space:nowrap}.prose tr:last-child td{border-bottom:0}
+.prose :not(pre)>code{font:.86em ui-monospace,"SF Mono",Menlo,Consolas,monospace;background:#edf2f9;padding:.14em .4em;border-radius:5px}
+.codeblock{border:0;border-radius:16px;overflow:hidden;background:#f1f4f8;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif}
+.codehead{padding:6px 14px;background:transparent;border-bottom:0;font:12px ui-monospace,"SF Mono",Menlo,Consolas,monospace;color:#5c6779}
+.codeblock pre{margin:0;padding:6px 16px 14px;overflow-x:auto;font:13px/1.65 ui-monospace,"SF Mono",Menlo,Consolas,monospace;tab-size:2}
 .codeblock pre code{font:inherit;background:none;padding:0}
-.token.comment,.token.prolog,.token.doctype,.token.cdata{color:#7a8497;font-style:italic}
-.token.punctuation{color:#5b6577}
-.token.property,.token.tag,.token.constant,.token.symbol{color:#0a7c7c}
-.token.boolean,.token.number{color:#b35900}
-.token.selector,.token.attr-name,.token.string,.token.char,.token.builtin,.token.inserted{color:#1a7f37}
-.token.operator,.token.entity,.token.url{color:#3b6ea5}
-.token.atrule,.token.attr-value,.token.keyword{color:#8250df}
-.token.function,.token.class-name{color:#0b61c4}
-.token.regex,.token.important,.token.variable,.token.deleted{color:#c4302b}
-.token.macro,.token.attribute,.token.annotation,.token.lifetime-annotation,.token.label{color:#946a00}
+.token.comment,.token.prolog,.token.doctype,.token.cdata{color:#8590a3;font-style:italic}
+.token.punctuation{color:#5c6779}
+.token.property,.token.tag,.token.constant,.token.symbol{color:#0c7c8c}
+.token.boolean,.token.number{color:#a85f0a}
+.token.selector,.token.attr-name,.token.string,.token.char,.token.builtin,.token.inserted{color:#2a7d46}
+.token.operator,.token.entity,.token.url{color:#2f6fd1}
+.token.atrule,.token.attr-value,.token.keyword{color:#2f5fc4}
+.token.function,.token.class-name{color:#0c7c8c}
+.token.regex,.token.important,.token.variable,.token.deleted{color:#a85f0a}
+.token.macro,.token.attribute,.token.annotation,.token.lifetime-annotation,.token.label{color:#9a5a08}
 .token.important,.token.bold{font-weight:700}`;
 
 let exportFrame = null;
@@ -262,10 +261,6 @@ function setDocExt(ext) {
   saveBtn.textContent = codeLang ? 'Save' : 'Save .md';
   ed.setPlaceholder(codeLang ? '' : 'Write Markdown here…');
   ed.view.contentDOM.setAttribute('aria-label', codeLang ? 'Source code' : 'Markdown source');
-  hintEl.innerHTML = codeLang
-    ? 'Ctrl/Cmd: <b>S</b> save · <b>Shift+S</b> save as · Tab indents'
-    : MD_HINT;
-  hintEl.title = hintEl.textContent;
   ed.setLanguage(null, editorFilename());   // CodeMirror re-detects the language from the file name
   store.set(KEYS.ext, docExt);
   updateTitle();
@@ -333,10 +328,7 @@ async function applyDocument(original, fileName, newLink, mtime = null, alreadyL
   updateStats();
   scheduleSave();
   showLink();
-  if (newLink && !docReadonly) {
-    closePanel();
-    setStatus(`Linked to ${newLink.kind === 'server' ? fullPath(newLink.path) : newLink.name} — Save overwrites it`);
-  }
+  if (newLink && !docReadonly) closePanel();
   // Already in Compare: refreshView() sees no view change, so repaint against the new baseline here.
   // A large document has no baseline yet; read it now so the original side is the new file, not the
   // previous one.
@@ -402,13 +394,11 @@ async function openDocument(path, opts = {}) {
     app.dataset.busy = 'true';
     ed.setReadOnly(true);
     applyView('edit', false);   // the old document (read-only) stays visible; Compare cannot be typed into meanwhile
-    setStatus(`Preparing ${meta.name}…`);
     try {
       await new Promise((resolve) => requestAnimationFrame(resolve));
       const text = await readSessionTextWithRetry(meta, meta.bytes);   // chunked /api/doc/text
       if (token !== openToken) return;
       // One frame with the finished text ready, then a single loadDocument swap.
-      setStatus(`Preparing ${meta.name}…`);
       await new Promise((resolve) => requestAnimationFrame(resolve));
       await applyDocument(text, meta.name, newLink, meta.mtime || null, true, meta.crlf, meta, meta);
     } finally {

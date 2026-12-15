@@ -242,7 +242,6 @@ async function restoreSessionDraft() {
     resetRenameState();
     resetScroll();
     showLink();
-    setStatus(`Linked to ${fullPath(link.path)} — Save overwrites it`);
     if (r.resumed) setStatus('Recovered the unsaved edits from this tab');
   } else if (r.resumed || r.dirty) {
     try { mirrorText = await readSessionTextWithRetry(r, r.bytes); }
@@ -352,7 +351,6 @@ function bootApp() {
     bootDone();
   };
   restoreLink().then(async () => {
-    if (link) setStatus(`Linked to ${link.kind === 'server' ? link.path : link.name} — Save overwrites it`);
     return detectServer();
   }).then(finishBoot).catch((err) => {
     console.error('Boot failed:', err);

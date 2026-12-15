@@ -34,7 +34,7 @@ preview.addEventListener('click', (e) => {
 /* ---------- Stats & autosave ---------- */
 let statsSeq = 0, statsCtl = null, statsTimer = 0;
 function paintStats(words, chars, lines) {
-  statsEl.textContent = `${words.toLocaleString()} words · ${chars.toLocaleString()} chars · ${lines.toLocaleString()} lines`;
+  statsEl.innerHTML = `<span><b>${words.toLocaleString()}</b> words</span><span class="sep" aria-hidden="true"></span><span><b>${chars.toLocaleString()}</b> chars</span><span class="sep" aria-hidden="true"></span><span><b>${lines.toLocaleString()}</b> lines</span>`;
 }
 function localWords() {
   const text = ed.view.state.doc.toString();
@@ -51,7 +51,7 @@ async function updateStats() {
   const lines = doc.lines;
   if (hugeMode && !serverRoot) {
     // counting words locally would serialize the whole document; the helper does it when present
-    statsEl.textContent = `${chars.toLocaleString()} chars · ${lines.toLocaleString()} lines`;
+    statsEl.innerHTML = `<span><b>${chars.toLocaleString()}</b> chars</span><span class="sep" aria-hidden="true"></span><span><b>${lines.toLocaleString()}</b> lines</span>`;
     return;
   }
   if (!serverRoot || !docSession) {
@@ -94,7 +94,7 @@ function scheduleSave() {
       docOk = docOk && store.set(KEYS.docOf, linkId());
     }
     const ok = docOk && store.set(KEYS.name, nameInput.value);
-    cacheMsg = ok ? 'cached ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'cache unavailable';
+    cacheMsg = ok ? 'Cached ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Cache unavailable';
     renderStatus();
     if (ok) {
       setLinkChase(true);

@@ -41,7 +41,20 @@ const isAbs = (p) => p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p) || p.startsW
 const fullPath = (p) => (isAbs(p) || !serverRoot ? p : serverRoot.replace(/[\\/]$/, '') + '/' + p);
 
 function renderStatus() {
-  savedEl.textContent = [fileMsg, cacheMsg].filter(Boolean).join(' · ');
+  savedEl.replaceChildren();
+  if (fileMsg) {
+    const msg = document.createElement('span');
+    msg.className = fileErr ? 'err' : 'msg';
+    msg.textContent = fileMsg;
+    savedEl.append(msg);
+  }
+  if (cacheMsg) {
+    if (fileMsg) savedEl.append(' · ');
+    const cache = document.createElement('span');
+    cache.className = 'ok';
+    cache.textContent = cacheMsg;
+    savedEl.append(cache);
+  }
   savedEl.classList.toggle('err', fileErr);
 }
 function setStatus(msg, isErr = false) { fileMsg = msg; fileErr = isErr; renderStatus(); }
@@ -78,15 +91,15 @@ function showLink() {
     const chase = linkChase && dirty;
     if (!chase) linkChase = false;   // the flash is over (or was for another document)
     chipEl.className = 'link on' + (dirty ? ' dirty' : '') + (chase ? ' checking' : '');
-    chipEl.textContent = (dirty ? 'Unsaved · ' : 'Linked · ') + link.name;
-    chipEl.title = `Save overwrites ${fullPath(link.path)}`;
+    chipEl.textContent = dirty ? 'Unsaved' : 'Linked';
+    chipEl.title = `Save overwrites ${fullPath(link.path)} (click for file info)`;
   } else {
     linkChase = false;
     chipEl.className = 'link off';
     chipEl.textContent = 'Not linked';
     chipEl.title = serverRoot
-      ? 'Open a file from Sturdy Editor.app to overwrite it. Save as… picks a path.'
-      : 'The Rust helper is not reachable, so Save downloads a copy.';
+      ? 'Open a file from Sturdy Editor.app to overwrite it. Save as… picks a path. (Click for file info)'
+      : 'The Rust helper is not reachable, so Save downloads a copy. (Click for file info)';
   }
 }
 
@@ -760,3 +773,11 @@ function openDiag(auto = false) {
 }
 chipEl.addEventListener('click', () => openDiag(false));
 chipEl.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDiag(false); } });
+document.addEventListener('pointerdown', (e) => {
+  if (diagEl.hidden) return;
+  if (diagEl.contains(e.target) || chipEl.contains(e.target)) return;
+  diagEl.hidden = true;
+}, true);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !diagEl.hidden) diagEl.hidden = true;
+});

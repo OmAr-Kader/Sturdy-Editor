@@ -47,6 +47,17 @@ final class BrowserViewModel {
         }
     }
 
+    /// Mirror of the Theme setting. `ContentView` keeps it in sync with `SettingsManager`; new
+    /// pages load with it and every live page is updated immediately when it changes.
+    var theme: AppTheme = .system {
+        didSet {
+            guard theme != oldValue else { return }
+            for tab in tabs where tab.isLive {
+                tab.applyTheme(theme)
+            }
+        }
+    }
+
     /// Tab ids, most recently selected first.
     @ObservationIgnored private var recentIDs: [String] = []
 

@@ -10,8 +10,6 @@ const app = $('#app');
 const edHost = $('#edStack');   // .editor-stack: the CodeMirror 6 editor mounts here (js/editor.js)
 const extEl = document.querySelector('.file .ext');
 const saveBtn = $('#btnSave');
-const hintEl = document.querySelector('.status .hint');
-const MD_HINT = hintEl.innerHTML;
 const preview = $('#preview');
 const previewPane = $('#previewPane');
 const nameInput = $('#docName');
@@ -52,7 +50,7 @@ const TAB = (new URLSearchParams(location.search).get('tab') || '').replace(/[^\
 // ignores (and drops) history left by the previous run.
 const SESSION = (new URLSearchParams(location.search).get('session') || '').replace(/[^\w-]/g, '');
 const tk = (k) => (TAB ? `${k}.${TAB}` : k);
-const KEYS = { doc: tk('sturdyEditor.doc'), name: tk('sturdyEditor.name'), theme: 'sturdyEditor.theme', view: tk('sturdyEditor.view'), link: tk('sturdyEditor.link'), dirty: tk('sturdyEditor.dirty'), docOf: tk('sturdyEditor.docOf'), ext: tk('sturdyEditor.ext'), lineno: tk('sturdyEditor.lineno'), state: tk('sturdyEditor.state'), client: tk('sturdyEditor.client'), project: tk('sturdyEditor.project'), sidebar: tk('sturdyEditor.sidebar') };
+const KEYS = { doc: tk('sturdyEditor.doc'), name: tk('sturdyEditor.name'), view: tk('sturdyEditor.view'), link: tk('sturdyEditor.link'), dirty: tk('sturdyEditor.dirty'), docOf: tk('sturdyEditor.docOf'), ext: tk('sturdyEditor.ext'), lineno: tk('sturdyEditor.lineno'), state: tk('sturdyEditor.state'), client: tk('sturdyEditor.client'), project: tk('sturdyEditor.project'), sidebar: tk('sturdyEditor.sidebar'), sidebarWidth: 'sturdyEditor.sidebarWidth' };
 // Old builds used the `mdEditor.*` prefix. Those drafts are obsolete (the journal is the draft
 // now) and a single old draft can fill the whole localStorage quota, making the current tab's
 // link/view keys silently fail to persist. In the app (helper mode) the old per-tab localStorage
