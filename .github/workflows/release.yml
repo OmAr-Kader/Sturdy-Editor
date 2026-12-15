@@ -22,7 +22,7 @@ env:
 jobs:
   release:
     name: Build and Publish DMG
-    runs-on: macos-15
+    runs-on: xcode-27
 
     steps:
       - name: Checkout
@@ -59,6 +59,11 @@ jobs:
 
           echo "Release version: $VERSION"
 
+      - name: Show Xcode environment
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks
       # Build unsigned macOS application
       - name: Build Sturdy Editor
         shell: bash
