@@ -177,7 +177,7 @@ folder outside the repo so the project stays clean. The list of bundled language
   refreshed. Cancel keeps the placeholder tab. The editor no longer has its own Open button.
 - **Open a file**: Finder (Open With, drop on the icon, default app) or Terminal:
 
-      /usr/bin/open -a "MD Editor" "$file"
+      /usr/bin/open -a "Sturdy Editor" "$file"
 
   Each file opens in a **new tab**. A file that is already open is brought to the front instead.
   Nothing is searched or guessed: the app passes the exact path to the helper.

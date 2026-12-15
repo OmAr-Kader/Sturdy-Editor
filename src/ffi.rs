@@ -110,7 +110,7 @@ fn init_inner(config: &[u8]) -> c_int {
     };
     let root = norm(&cfg.root);
     if !root.is_dir() {
-        eprintln!("md-editor: root folder not found: {}", root.display());
+        eprintln!("sturdy-editor: root folder not found: {}", root.display());
         return MD_ERR_BAD_INPUT;
     }
     let extra: Vec<PathBuf> = cfg.extra_roots.iter().map(|p| norm(p)).filter(|p| p.is_dir()).collect();

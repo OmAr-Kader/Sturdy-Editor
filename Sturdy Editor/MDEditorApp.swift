@@ -3,7 +3,7 @@ import AppKit
 import SwiftData
 
 /// Shared so file-open events that arrive before any view exists (cold launch from Finder or
-/// `open -a "MD Editor" file.md`) still reach the tab list.
+/// `open -a "Sturdy Editor" file.md`) still reach the tab list.
 final class AppModel {
     static let shared = AppModel()
     let viewModel = BrowserViewModel()
@@ -11,7 +11,7 @@ final class AppModel {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
-    /// Finder "Open With", drag onto the icon, and Terminal: `/usr/bin/open -a "MD Editor" "$file"`.
+    /// Finder "Open With", drag onto the icon, and Terminal: `/usr/bin/open -a "Sturdy Editor" "$file"`.
     /// Each file opens in its own tab; existing tabs are left alone.
     func application(_ application: NSApplication, open urls: [URL]) {
         AppModel.shared.viewModel.open(fileURLs: urls)

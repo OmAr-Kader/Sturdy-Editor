@@ -352,26 +352,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
-name = "md-editor"
-version = "0.2.0"
-dependencies = [
- "ansi-to-html",
- "axum",
- "devicons",
- "fancy-regex",
- "percent-encoding",
- "pulldown-cmark",
- "ropey",
- "rust-embed",
- "serde",
- "serde_json",
- "syntaxmate",
- "tailspin",
- "tokio",
- "tower",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -680,6 +660,26 @@ name = "str_indices"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
+
+[[package]]
+name = "sturdy-editor"
+version = "0.2.0"
+dependencies = [
+ "ansi-to-html",
+ "axum",
+ "devicons",
+ "fancy-regex",
+ "percent-encoding",
+ "pulldown-cmark",
+ "ropey",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "syntaxmate",
+ "tailspin",
+ "tokio",
+ "tower",
+]
 
 [[package]]
 name = "syn"

@@ -309,7 +309,7 @@ pub async fn hello(headers: HeaderMap) -> Res {
     if !host_ok(&headers) {
         return Err(ApiError::new(403, "Bad host"));
     }
-    ok(json!({ "app": "md-editor", "api": API_VERSION }))
+    ok(json!({ "app": "sturdy-editor", "api": API_VERSION }))
 }
 
 pub async fn ping(State(st): St) -> Res {

@@ -1,0 +1,158 @@
+
+name: Release Sturdy Editor
+
+on:
+  workflow_dispatch:
+
+  # Automatically release when Cargo.toml changes on main.
+  push:
+    branches:
+      - main
+    paths:
+      - Cargo.toml
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: Sturdy Editor
+  XCODE_PROJECT: "Sturdy Editor.xcodeproj"
+  XCODE_SCHEME: Sturdy Editor
+
+jobs:
+  release:
+    name: Build and Publish DMG
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # Read version from Cargo.toml
+      - name: Read release version
+        id: version
+        shell: bash
+        run: |
+          VERSION="$(python3 - <<'PY'
+          import tomllib
+
+          with open("Cargo.toml", "rb") as file:
+              cargo = tomllib.load(file)
+
+          version = cargo.get("package", {}).get("version")
+
+          if isinstance(version, dict):
+              version = None
+
+          if version is None:
+              version = cargo.get("workspace", {}).get("package", {}).get("version")
+
+          if not isinstance(version, str) or not version:
+              raise SystemExit("Could not find package version in Cargo.toml")
+
+          print(version)
+          PY
+          )"
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+          echo "Release version: $VERSION"
+
+      # Build unsigned macOS application
+      - name: Build Sturdy Editor
+        shell: bash
+        run: |
+          xcodebuild \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      # Package application into DMG
+      - name: Create DMG
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release/$APP_NAME.app"
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+          DMG_NAME="Sturdy-Editor-${VERSION}-macOS-universal.dmg"
+          STAGING_DIR="$(mktemp -d)"
+
+          trap 'rm -rf "$STAGING_DIR"' EXIT
+
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "Application not found: $APP_PATH"
+            exit 1
+          fi
+
+          mkdir -p "$DIST_DIR"
+
+          ditto "$APP_PATH" "$STAGING_DIR/$APP_NAME.app"
+
+          ln -s /Applications "$STAGING_DIR/Applications"
+
+          hdiutil create \
+            -volname "$APP_NAME" \
+            -srcfolder "$STAGING_DIR" \
+            -ov \
+            -format UDZO \
+            "$DIST_DIR/$DMG_NAME"
+
+          echo "Created: $DIST_DIR/$DMG_NAME"
+
+      # Create GitHub Release and upload DMG
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          DMG_PATH="dist/Sturdy-Editor-${VERSION}-macOS-universal.dmg"
+
+          if [[ ! -f "$DMG_PATH" ]]; then
+            echo "DMG not found: $DMG_PATH"
+            exit 1
+          fi
+
+          # Use the latest commit message as release description.
+          RELEASE_NOTES="$(git log -1 --pretty=%B)"
+
+          if [[ -z "$RELEASE_NOTES" ]]; then
+            echo "Error: Latest commit message is empty."
+            exit 1
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Updating existing release $TAG..."
+
+            gh release edit "$TAG" \
+              --title "Sturdy Editor $VERSION" \
+              --notes "$RELEASE_NOTES"
+          else
+            echo "Creating release $TAG..."
+
+            gh release create "$TAG" \
+              --target "$GITHUB_SHA" \
+              --title "Sturdy Editor $VERSION" \
+              --notes "$RELEASE_NOTES"
+          fi
+
+          # Upload or replace the DMG asset.
+          gh release upload "$TAG" "$DMG_PATH" --clobber
+
+          echo "Release published:"
+          gh release view "$TAG" --web

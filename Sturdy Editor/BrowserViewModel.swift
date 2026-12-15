@@ -234,7 +234,7 @@ final class BrowserViewModel {
         self.selectedTabID = tabs[(index + offset + tabs.count) % tabs.count].uuid
     }
 
-    // MARK: - Files handed over by Finder / `open -a "MD Editor" file.md`
+    // MARK: - Files handed over by Finder / `open -a "Sturdy Editor" file.md`
 
     private var openQueue: [URL] = []
     private var isDraining = false
