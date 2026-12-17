@@ -295,11 +295,15 @@ function indentSelection(view, outdent) {
   const multi = sel.ranges.some((r) => !r.empty && state.sliceDoc(r.from, r.to).includes('\n'));
 
   if (!outdent && !multi) {
-    // caret or single-line selection: two spaces at the caret (typing over the selection, as before)
-    view.dispatch({
-      changes: sel.ranges.map((r) => ({ from: r.from, to: r.to, insert: '  ' })),
-      scrollIntoView: true,
-    });
+    // caret or single-line selection: two spaces at the caret (typing over the selection, as before).
+    // Place each caret after the inserted spaces explicitly: mapping with the default assoc (-1)
+    // would leave it before them, so Tab would add spaces without the cursor following.
+    const EditorSelection = sel.constructor;
+    const { changes, selection } = state.changeByRange((range) => ({
+      changes: { from: range.from, to: range.to, insert: '  ' },
+      range: EditorSelection.cursor(range.from + 2),
+    }));
+    view.dispatch({ changes, selection, scrollIntoView: true });
     return;
   }
 
@@ -319,7 +323,16 @@ function indentSelection(view, outdent) {
       }
     }
   }
-  if (changes.length) view.dispatch({ changes, scrollIntoView: true });
+  if (changes.length) {
+    const changeSet = state.changes(changes);
+    // Map with assoc 1 so cursors move with the inserted/removed indentation instead of staying
+    // before the spaces.
+    view.dispatch({
+      changes: changeSet,
+      selection: state.selection.map(changeSet, 1),
+      scrollIntoView: true,
+    });
+  }
 }
 
 function insideFence(stateOrView, pos) {
