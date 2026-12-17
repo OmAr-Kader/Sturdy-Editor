@@ -1,15 +1,12 @@
-
-name: Release Sturdy Editor
+name: Release DMG
 
 on:
   workflow_dispatch:
-
-  # Automatically release when Cargo.toml changes on main.
   push:
-    branches:
-      - master
+    branches: [master, main]
     paths:
       - Cargo.toml
+      - .github/workflows/release-dmg.yml
 
 permissions:
   contents: write
@@ -22,13 +19,13 @@ env:
 jobs:
   release:
     name: Build and Publish DMG
-    runs-on: macos-27
+    runs-on: xcode-27
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # Read version from Cargo.toml
       - name: Read release version
         id: version
         shell: bash
@@ -56,7 +53,6 @@ jobs:
 
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
-
           echo "Release version: $VERSION"
 
       - name: Show Xcode environment
@@ -64,9 +60,11 @@ jobs:
           sw_vers
           xcodebuild -version
           xcodebuild -showsdks
-      # Build unsigned macOS application
+
       - name: Add Rust targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      # Ad-hoc signed (not notarized)
       - name: Build Sturdy Editor
         shell: bash
         run: |
@@ -83,7 +81,6 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
-      # Package application into DMG
       - name: Create DMG
         shell: bash
         env:
@@ -104,9 +101,7 @@ jobs:
           fi
 
           mkdir -p "$DIST_DIR"
-
           ditto "$APP_PATH" "$STAGING_DIR/$APP_NAME.app"
-
           ln -s /Applications "$STAGING_DIR/Applications"
 
           hdiutil create \
@@ -116,9 +111,6 @@ jobs:
             -format UDZO \
             "$DIST_DIR/$DMG_NAME"
 
-          echo "Created: $DIST_DIR/$DMG_NAME"
-
-      # Create GitHub Release and upload DMG
       - name: Publish GitHub Release
         shell: bash
         env:
@@ -130,36 +122,12 @@ jobs:
 
           DMG_PATH="dist/Sturdy-Editor-${VERSION}-macOS-universal.dmg"
 
-          if [[ ! -f "$DMG_PATH" ]]; then
-            echo "DMG not found: $DMG_PATH"
-            exit 1
-          fi
-
-          # Use the latest commit message as release description.
-          RELEASE_NOTES="$(git log -1 --pretty=%B)"
-
-          if [[ -z "$RELEASE_NOTES" ]]; then
-            echo "Error: Latest commit message is empty."
-            exit 1
-          fi
-
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Updating existing release $TAG..."
-
-            gh release edit "$TAG" \
-              --title "Sturdy Editor $VERSION" \
-              --notes "$RELEASE_NOTES"
-          else
-            echo "Creating release $TAG..."
-
-            gh release create "$TAG" \
-              --target "$GITHUB_SHA" \
-              --title "Sturdy Editor $VERSION" \
-              --notes "$RELEASE_NOTES"
+            echo "Release $TAG already exists; bump the version in Cargo.toml."
+            exit 1
           fi
 
-          # Upload or replace the DMG asset.
-          gh release upload "$TAG" "$DMG_PATH" --clobber
-
-          echo "Release published:"
-          gh release view "$TAG"
+          gh release create "$TAG" "$DMG_PATH" \
+            --target "$GITHUB_SHA" \
+            --title "Sturdy Editor $VERSION" \
+            --notes "$(git log -1 --pretty=%B)"
