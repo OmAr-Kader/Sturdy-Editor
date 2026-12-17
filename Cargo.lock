@@ -663,7 +663,7 @@ checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
 
 [[package]]
 name = "sturdy-editor"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "ansi-to-html",
  "axum",
