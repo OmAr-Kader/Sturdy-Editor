@@ -14,6 +14,9 @@ env:
   APP_NAME: Sturdy Editor
   XCODE_PROJECT: "Sturdy Editor.xcodeproj"
   XCODE_SCHEME: Sturdy Editor
+  # Must be set at workflow/job level so rust-cache and the Xcode Run Script phase
+  # agree on the target dir. Remove if the script phase sets its own CARGO_TARGET_DIR.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
   release:
@@ -62,6 +65,13 @@ jobs:
 
       - name: Add Rust targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Include the Xcode/SDK version: the tree-sitter grammars are compiled
+          # as C via cc, so stale artifacts after an SDK bump are possible.
+          key: xcode-27
 
       # Ad-hoc signed (not notarized)
       - name: Build Sturdy Editor
@@ -165,7 +175,34 @@ jobs:
             exit 1
           fi
 
-          gh release create "$TAG" "$DMG_PATH" "dist/appcast.xml" \
+          gh release create "$TAG" "$DMG_PATH" \
             --target "$GITHUB_SHA" \
             --title "Sturdy Editor $VERSION" \
             --notes "$(git log -1 --pretty=%B)"
+
+      - name: Update Sparkle Gist
+        shell: bash
+        env:
+          GIST_ID: ${{ vars.SPARKLE_GIST_ID }}
+          GIST_TOKEN: ${{ secrets.SPARKLE_GIST_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          : "${GIST_ID:?Missing GIST_ID}"
+          : "${GIST_TOKEN:?Missing GIST_TOKEN}"
+
+          jq -n \
+            --rawfile content dist/appcast.xml \
+            '{files: {"appcast.xml": {content: $content}}}' \
+            > "$RUNNER_TEMP/gist-payload.json"
+
+          curl --fail-with-body --silent --show-error \
+            --request PATCH \
+            "https://api.github.com/gists/$GIST_ID" \
+            -H "Authorization: Bearer $GIST_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            -H "Content-Type: application/json" \
+            --data-binary @"$RUNNER_TEMP/gist-payload.json"
+
+          echo "Sparkle Gist updated successfully."

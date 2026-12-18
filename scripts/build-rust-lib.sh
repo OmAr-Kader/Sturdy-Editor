@@ -27,7 +27,7 @@ for arch in ${ARCHS:-$(uname -m)}; do
   if command -v rustup >/dev/null 2>&1; then
     rustup target list --installed | grep -qx "$triple" || rustup target add "$triple"
   fi
-  cargo build --release --lib --target "$triple" --target-dir "$SRCROOT/target"
+  cargo build --locked --release --lib --target "$triple" --target-dir "$SRCROOT/target"
   libs+=("$SRCROOT/target/$triple/release/libmd_editor.a")
 done
 

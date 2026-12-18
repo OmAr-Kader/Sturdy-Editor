@@ -5,7 +5,7 @@
     <key>SUPublicEDKey</key>
     <string>F6HrQhpuE89pPMAkG87KUKduK9I9s2Qc2CyplqkPiUs=</string>
 	<key>SUFeedURL</key>
-	<string>https://github.com/OmAr-Kader/Sturdy-Editor/releases/latest/download/appcast.xml</string>
+	<string>https://gist.githubusercontent.com/OmAr-Kader/f94d2b816e3163ff04f966e4496f027e/raw/appcast.xml</string>
 	<key>NSRemovableVolumesUsageDescription</key>
 	<string>Sturdy Editor needs access to files on external drives.</string>
 	<key>CFBundleDocumentTypes</key>
