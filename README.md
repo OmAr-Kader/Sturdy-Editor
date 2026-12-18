@@ -126,10 +126,11 @@ Rust tests (no Xcode needed): `cargo test`.
   can't tell, it asks once: "Choose the file...".
 - Files you pick in the panel may live anywhere; everything else is limited to the root folder the app
   starts the core with (the home folder, plus `/Volumes`). Only files with an allowed extension (`.md`,
-  `.markdown`, `.mdown`, `.txt` and the code types listed in `src/paths.rs`) can be read or written, and
-  requests that don't come from the app's own page are rejected. Files outside the root can be allowed
-  once from the chip panel and are remembered across restarts; project folders are approved when picked
-  in the native panel.
+  `.markdown`, `.mdown`, `.txt` and the CodeMirror-supported code types listed in `src/paths.rs`, including
+  C/C++, C#, PHP, Ruby, Scala, Lua, Perl, PowerShell, Groovy, Protobuf, CMake, SCSS/Sass/Less, JSON5,
+  MDX, XML/plist, and properties/INI) can be read or written, and requests that don't come from the app's
+  own page are rejected. Files outside the root can be allowed once from the chip panel and are
+  remembered across restarts; project folders are approved when picked in the native panel.
 - **Save safety chain**: per-path lock, text re-check of the bytes on disk (UTF-16, NUL bytes, or invalid
   UTF-8 open read-only), backup to `~/.sturdy-editor-backups/` (newest ~50), in-place write, fsync, and
   read-back verification. If the file changed on disk since it was opened, the app asks before
@@ -196,11 +197,11 @@ images, GIFs, and videos with Range support.
 
 - **Editor and Compare:** CodeMirror 6, bundled in `static/vendor/codemirror6.js` (classic IIFE exposing
   `window.CodeMirror6`) plus `static/vendor/cm-diff-worker.js`. Built from `codemirror6/` (see
-  `codemirror6/README.md`). Language support includes Markdown (GFM tables, task lists, strikethrough,
-  fenced code languages), JavaScript/JSX/TypeScript/TSX, JSON, HTML, CSS/Sass/Less, Python, Java, C/C++,
-  Rust, Go, XML, SQL, YAML, PHP, Kotlin, Swift, C#, Scala, Dart, Objective-C, Shell, Ruby, TOML,
-  properties, Dockerfile, Lua, Perl, PowerShell, Diff, Groovy, Protobuf, CMake, and a custom log
-  highlighter.
+  `codemirror6/README.md`). Language support includes Markdown/MDX (GFM tables, task lists, strikethrough,
+  fenced code languages), JavaScript/JSX/TypeScript/TSX, JSON/JSON5/JSONC, HTML, CSS/SCSS/Sass/Less,
+  Python, Java, C/C++, Rust, Go, XML/SVG/plist, SQL, YAML, PHP, Kotlin, Swift, C#, Scala, Dart,
+  Objective-C, Shell, Ruby, TOML, properties/INI, Dockerfile, Lua, Perl, PowerShell, Diff, Groovy,
+  Protobuf, CMake, and a custom log highlighter.
 - **Preview:** Markdown is parsed and rendered in Rust with `pulldown-cmark` (tables, footnotes,
   strikethrough, task lists; raw HTML disabled). Fenced code blocks are coloured by `syntaxmate`
   (TextMate grammars) and mapped to the existing Prism `token` classes so the stylesheet and exported

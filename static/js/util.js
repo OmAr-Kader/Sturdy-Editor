@@ -113,10 +113,17 @@ const CODE_EXTS = {
   py: 'python', pyw: 'python', c: 'c', h: 'c', go: 'go', jsx: 'jsx', tsx: 'tsx',
   kt: 'kotlin', kts: 'kotlin', swift: 'swift', rs: 'rust', java: 'java', dart: 'dart',
   js: 'javascript', mjs: 'javascript', cjs: 'javascript', ts: 'typescript', mts: 'typescript', cts: 'typescript',
-  json: 'json', jsonc: 'json', yaml: 'yaml', yml: 'yaml', toml: 'toml',
-  sh: 'bash', bash: 'bash', zsh: 'bash', sql: 'sql', css: 'css',
+  json: 'json', jsonc: 'json', json5: 'json', webmanifest: 'json', yaml: 'yaml', yml: 'yaml', toml: 'toml',
+  sh: 'bash', bash: 'bash', zsh: 'bash', command: 'shell', sql: 'sql', css: 'css',
+  scss: 'scss', sass: 'sass', less: 'less',
   html: 'markup', htm: 'markup', xhtml: 'markup', xml: 'markup', svg: 'markup',
-  diff: 'diff', patch: 'diff', log: 'log',
+  plist: 'xml', xsd: 'xml', xsl: 'xml', xib: 'xml', storyboard: 'xml',
+  cpp: 'c/c++', cc: 'c/c++', cxx: 'c/c++', hpp: 'c/c++', hh: 'c/c++', hxx: 'c/c++',
+  php: 'php', cs: 'c#', scala: 'scala', m: 'objective-c', mm: 'objective-c',
+  rb: 'ruby', properties: 'properties', ini: 'properties', cfg: 'properties',
+  lua: 'lua', pl: 'perl', pm: 'perl', ps1: 'powershell',
+  groovy: 'groovy', gradle: 'groovy', proto: 'protobuf', cmake: 'cmake',
+  mdx: 'markdown', diff: 'diff', patch: 'diff', log: 'log',
 };
 const extOf = (name) => { const m = /\.([A-Za-z0-9]+)$/.exec(name || ''); return m ? m[1].toLowerCase() : ''; };
 const isKnownExt = (e) => MD_EXTS.includes(e) || e in CODE_EXTS;

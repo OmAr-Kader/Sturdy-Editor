@@ -85,6 +85,45 @@
 				<string>diff</string>
 				<string>patch</string>
 				<string>log</string>
+				<string>json5</string>
+				<string>webmanifest</string>
+				<string>scss</string>
+				<string>sass</string>
+				<string>less</string>
+				<string>md</string>
+				<string>markdown</string>
+				<string>mdx</string>
+				<string>cpp</string>
+				<string>cc</string>
+				<string>cxx</string>
+				<string>hpp</string>
+				<string>hh</string>
+				<string>hxx</string>
+				<string>plist</string>
+				<string>xsd</string>
+				<string>xsl</string>
+				<string>xib</string>
+				<string>storyboard</string>
+				<string>php</string>
+				<string>cs</string>
+				<string>scala</string>
+				<string>m</string>
+				<string>mm</string>
+				<string>command</string>
+				<string>rb</string>
+				<string>properties</string>
+				<string>ini</string>
+				<string>cfg</string>
+				<string>lua</string>
+				<string>pl</string>
+				<string>pm</string>
+				<string>ps1</string>
+				<string>groovy</string>
+				<string>gradle</string>
+				<string>proto</string>
+				<string>cmake</string>
+				<string>mdown</string>
+				<string>txt</string>
 			</array>
 			<key>CFBundleTypeName</key>
 			<string>Source File</string>

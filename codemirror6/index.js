@@ -167,12 +167,16 @@ const legacy = (mode) => () => StreamLanguage.define(mode);
 // Fence tags that differ from a LANGUAGES key (```bash, ```kt, ```markup ...).
 const FENCE_ALIAS = {
   ts: "typescript", js: "javascript", mjs: "javascript", cjs: "javascript",
-  sh: "shell", bash: "shell", zsh: "shell", console: "shell",
+  sh: "shell", bash: "shell", zsh: "shell", console: "shell", command: "shell",
   rs: "rust", kt: "kotlin", kts: "kotlin", py: "python", yml: "yaml",
+  json5: "json", webmanifest: "json",
   htm: "html", markup: "html", svg: "xml",
-  c: "c/c++", h: "c/c++", cpp: "c/c++", "c++": "c/c++", cc: "c/c++",
-  cs: "c#", csharp: "c#", objc: "objective-c", ps1: "powershell",
+  plist: "xml", xsd: "xml", xsl: "xml", xib: "xml", storyboard: "xml",
+  c: "c/c++", h: "c/c++", cpp: "c/c++", "c++": "c/c++", cc: "c/c++", cxx: "c/c++", hpp: "c/c++", hh: "c/c++", hxx: "c/c++",
+  cs: "c#", csharp: "c#", objc: "objective-c", m: "objective-c", mm: "objective-c", ps1: "powershell",
   docker: "dockerfile", rb: "ruby", golang: "go", patch: "diff",
+  properties: "properties", ini: "properties", cfg: "properties",
+  pl: "perl", pm: "perl", gradle: "groovy", proto: "protobuf",
 };
 const fenceCache = new Map();
 

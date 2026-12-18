@@ -25,6 +25,25 @@ import dart from '@shikijs/langs/dart'
 import jsx from '@shikijs/langs/jsx'
 import tsx from '@shikijs/langs/tsx'
 import xml from '@shikijs/langs/xml'
+// added: the remaining CodeMirror-supported file types from Info.plist
+import json5 from '@shikijs/langs/json5'
+import scss from '@shikijs/langs/scss'
+import sass from '@shikijs/langs/sass'
+import less from '@shikijs/langs/less'
+import mdx from '@shikijs/langs/mdx'
+import cpp from '@shikijs/langs/cpp'
+import php from '@shikijs/langs/php'
+import csharp from '@shikijs/langs/csharp'
+import scala from '@shikijs/langs/scala'
+import objectiveC from '@shikijs/langs/objective-c'
+import ruby from '@shikijs/langs/ruby'
+import ini from '@shikijs/langs/ini'
+import lua from '@shikijs/langs/lua'
+import perl from '@shikijs/langs/perl'
+import powershell from '@shikijs/langs/powershell'
+import groovy from '@shikijs/langs/groovy'
+import proto from '@shikijs/langs/proto'
+import cmake from '@shikijs/langs/cmake'
 
 import githubLight from '@shikijs/themes/github-light'
 import githubDark from '@shikijs/themes/github-dark'
@@ -38,7 +57,9 @@ async function init() {
     themes: [githubLight, githubDark],
     langs: [rust, swift, kotlin, typescript, javascript, json, bash, log,
             toml, yaml, html, css, markdown, diff, sql, python,
-            go, c, java, dart, jsx, tsx, xml],
+            go, c, java, dart, jsx, tsx, xml,
+            json5, scss, sass, less, mdx, cpp, php, csharp, scala, objectiveC,
+            ruby, ini, lua, perl, powershell, groovy, proto, cmake],
     engine: createJavaScriptRegexEngine(),
   })
   return hl
