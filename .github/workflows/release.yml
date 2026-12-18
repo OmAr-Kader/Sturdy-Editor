@@ -2,10 +2,10 @@ name: Release DMG
 
 on:
   workflow_dispatch:
-  push:
-    branches: [master, main]
-    paths:
-      - Cargo.toml
+#  push:
+#    branches: [master, main]
+#    paths:
+#      - Cargo.toml
 
 permissions:
   contents: write

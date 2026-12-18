@@ -7,24 +7,91 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CARGO_FILE="$PROJECT_DIR/Cargo.toml"
 PBXPROJ_FILE="$PROJECT_DIR/Sturdy Editor.xcodeproj/project.pbxproj"
+RELEASE_FILE="$PROJECT_DIR/.github/workflows/release.yml"
 
-for file in "$CARGO_FILE" "$PBXPROJ_FILE"; do
+for file in "$CARGO_FILE" "$PBXPROJ_FILE" "$RELEASE_FILE"; do
     if [[ ! -f "$file" ]]; then
         printf 'Error: required file not found:\n  %s\n' "$file" >&2
         exit 1
     fi
 done
 
+# Refuse to change versions while automatic push releases are disabled.
+ruby - "$RELEASE_FILE" <<'RUBY'
+release_path = ARGV.fetch(0)
+lines = File.readlines(release_path)
+
+# Find the top-level GitHub Actions "on:" key (quoted or unquoted).
+on_index = lines.index do |line|
+  !line.lstrip.start_with?("#") &&
+    line.match?(/\A(?:["']on["']|on):\s*(?:#.*)?(?:\r?\n)?\z/)
+end
+
+unless on_index
+  abort "Error: could not find the top-level 'on:' section in .github/workflows/release.yml. No files were changed."
+end
+
+on_indent = lines[on_index][/\A */].length
+push_enabled = false
+
+((on_index + 1)...lines.length).each do |line_index|
+  line = lines[line_index]
+  next if line.strip.empty? || line.lstrip.start_with?("#")
+
+  indent = line[/\A */].length
+  break if indent <= on_indent
+
+  if indent == on_indent + 2 && line.match?(/\A\s*push\s*:/)
+    push_enabled = true
+    break
+  end
+end
+
+unless push_enabled
+  abort "Error ❌: Uncomment the 'push:' section in .github/workflows/release.yml."
+end
+RUBY
+
 if [[ ! -t 0 ]]; then
     printf 'Error: run this script in an interactive terminal so you can enter the version.\n' >&2
     exit 1
 fi
 
-printf 'Enter the new project version (example: 0.2.9): '
+# Suggest the next version from Cargo.toml [package]: patch+1, rolling 9 -> 0 into minor, then major.
+IFS= read -r -d '' SUGGEST_RB <<'RUBY' || true
+in_package = false
+File.foreach(ARGV.fetch(0)) do |line|
+  stripped = line.strip
+  if stripped.match?(/\A\[[^\]]+\]\z/)
+    in_package = (stripped == "[package]")
+    next
+  end
+  next unless in_package
+
+  if (m = line.match(/\A\s*version\s*=\s*["'](\d+)\.(\d+)\.(\d+)["']/))
+    major, minor, patch = m[1..3].map(&:to_i)
+    patch += 1
+    if patch > 9
+      patch = 0
+      minor += 1
+    end
+    if minor > 9
+      minor = 0
+      major += 1
+    end
+    puts "#{major}.#{minor}.#{patch}"
+    break
+  end
+end
+RUBY
+SUGGESTED_VERSION="$(ruby -e "$SUGGEST_RB" "$CARGO_FILE" 2>/dev/null || true)"
+SUGGESTED_VERSION="${SUGGESTED_VERSION:-0.0.1}"
+
+printf 'Enter the new project version (example: %s): ' "$SUGGESTED_VERSION"
 IFS= read -r NEW_VERSION
 
 if [[ ! "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    printf 'Error: invalid version "%s". Use the format major.minor.patch (for example, 0.2.9).\n' "$NEW_VERSION" >&2
+    printf 'Error: invalid version "%s". Use the format major.minor.patch (for example, %s).\n' "$NEW_VERSION" "$SUGGESTED_VERSION" >&2
     exit 1
 fi
 
