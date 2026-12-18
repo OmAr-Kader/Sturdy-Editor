@@ -2,8 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>NSRemovableVolumesUsageDescription</key>
-    <string>Sturdy Editor needs access to files on external drives.</string>
+    <key>SUPublicEDKey</key>
+    <string>F6HrQhpuE89pPMAkG87KUKduK9I9s2Qc2CyplqkPiUs=</string>
+	<key>SUFeedURL</key>
+	<string>https://github.com/OmAr-Kader/Sturdy-Editor/releases/latest/download/appcast.xml</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Sturdy Editor needs access to files on external drives.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

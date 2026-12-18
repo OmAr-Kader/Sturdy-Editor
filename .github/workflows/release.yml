@@ -66,20 +66,23 @@ jobs:
 
       # Ad-hoc signed (not notarized)
       - name: Build Sturdy Editor
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         shell: bash
         run: |
           xcodebuild \
             -project "$XCODE_PROJECT" \
             -scheme "$XCODE_SCHEME" \
             -configuration Release \
-            -destination 'generic/platform=macOS' \
+            -destination 'platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             ARCHS="arm64 x86_64" \
+            CURRENT_PROJECT_VERSION="$VERSION" \
+            MARKETING_VERSION="$VERSION" \
             ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="-" \
-            DEVELOPMENT_TEAM="" \
-            PROVISIONING_PROFILE_SPECIFIER="" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
             build
 
       - name: Create DMG
@@ -112,6 +115,41 @@ jobs:
             -format UDZO \
             "$DIST_DIR/$DMG_NAME"
 
+      - name: Generate Sparkle Appcast
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+
+          GENERATOR="$(find "$RUNNER_TEMP/DerivedData" \
+            -path '*/artifacts/sparkle/Sparkle/bin/generate_appcast' \
+            -type f -print -quit)"
+
+          if [[ -z "$GENERATOR" ]]; then
+            echo "Sparkle generate_appcast not found."
+            exit 1
+          fi
+
+          UPDATES_DIR="$RUNNER_TEMP/sparkle-updates"
+
+          mkdir -p "$UPDATES_DIR"
+
+          DMG_NAME="Sturdy-Editor-${VERSION}-macOS-universal.dmg"
+
+          cp "dist/$DMG_NAME" "$UPDATES_DIR/"
+
+          DOWNLOAD_PREFIX="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/"
+
+          printf '%s' "$SPARKLE_PRIVATE_KEY" | "$GENERATOR" \
+            --ed-key-file - \
+            --download-url-prefix "$DOWNLOAD_PREFIX" \
+            "$UPDATES_DIR"
+
+          cp "$UPDATES_DIR/appcast.xml" dist/appcast.xml
+
       - name: Publish GitHub Release
         shell: bash
         env:
@@ -128,7 +166,7 @@ jobs:
             exit 1
           fi
 
-          gh release create "$TAG" "$DMG_PATH" \
+          gh release create "$TAG" "$DMG_PATH" "dist/appcast.xml" \
             --target "$GITHUB_SHA" \
             --title "Sturdy Editor $VERSION" \
             --notes "$(git log -1 --pretty=%B)"

@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import SwiftData
+import Sparkle
 
 /// Shared so file-open events that arrive before any view exists (cold launch from Finder or
 /// `open -a "Sturdy Editor" file.md`) still reach the tab list.
@@ -32,9 +33,12 @@ struct MDEditorApp: App {
 
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
+    //private let updaterController: SPUStandardUpdaterController
+
     private let shortcutMonitor = GlobalShortcutMonitor()
     @State private var viewModel: BrowserViewModel
     @State private var manager: SettingsManager
+    
 
     init() {
         Self.enableTextServices()
@@ -46,6 +50,11 @@ struct MDEditorApp: App {
             false,
             forKey: "NSAutomaticQuoteSubstitutionEnabled"
         )
+        /*updaterController = SPUStandardUpdaterController(
+            startingUpdater: true,
+            updaterDelegate: nil,
+            userDriverDelegate: nil
+        )*/
     }
 
     /// Spell checking, autocorrect and writing suggestions (inline completion) are switched on for
@@ -73,6 +82,11 @@ struct MDEditorApp: App {
         .windowResizability(.contentMinSize)
         .modelContainer(manager.container)
         .commands {
+            /*CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    updaterController.updater.checkForUpdates()
+                }
+            }*/
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") {
                     if !AppModel.shared.viewModel.undoInEditor() {
