@@ -150,14 +150,27 @@ jobs:
 
           cp "dist/$DMG_NAME" "$UPDATES_DIR/"
 
+          # Release notes: Markdown file must share the DMG's base name
+          NOTES_FILE="$UPDATES_DIR/${DMG_NAME%.dmg}.md"
+          git log -1 --pretty=%B > "$NOTES_FILE"
+
+          if [[ ! -s "$NOTES_FILE" ]]; then
+            echo "Release notes are empty."
+            exit 1
+          fi
+
           DOWNLOAD_PREFIX="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/"
 
           printf '%s' "$SPARKLE_PRIVATE_KEY" | "$GENERATOR" \
             --ed-key-file - \
             --download-url-prefix "$DOWNLOAD_PREFIX" \
+            --embed-release-notes \
             "$UPDATES_DIR"
 
           cp "$UPDATES_DIR/appcast.xml" dist/appcast.xml
+
+          grep -q "<description" dist/appcast.xml \
+            || { echo "No release notes in appcast"; exit 1; }
 
       - name: Publish GitHub Release
         shell: bash
