@@ -6,8 +6,16 @@
     <string>F6HrQhpuE89pPMAkG87KUKduK9I9s2Qc2CyplqkPiUs=</string>
 	<key>SUFeedURL</key>
 	<string>https://gist.githubusercontent.com/OmAr-Kader/f94d2b816e3163ff04f966e4496f027e/raw/appcast.xml</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Sturdy Editor opens and saves the text files you choose in your Desktop folder.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Sturdy Editor opens and saves the text files you choose in your Documents folder.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Sturdy Editor opens and saves the text files you choose in your Downloads folder.</string>
 	<key>NSRemovableVolumesUsageDescription</key>
-	<string>Sturdy Editor needs access to files on external drives.</string>
+	<string>Sturdy Editor opens and saves files on external drives you choose.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Sturdy Editor opens and saves files on network volumes you choose.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

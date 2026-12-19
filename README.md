@@ -22,23 +22,20 @@ Sturdy Editor is not signed or notarized, so macOS may block it on first launch:
 
 This approval is only needed on the first launch.
 
-**If "Open Anyway" doesn't appear**
+**Optional — File Access Permission**
 
-Remove the quarantine flag macOS adds to downloaded files:
+If macOS keeps asking for permission to read files in folders such as Desktop, Documents, or Downloads, grant the app Full Disk Access once:
 
-```bash
-xattr -dr com.apple.quarantine "/Applications/Sturdy Editor.app"
-```
+1. Open **System Settings → Privacy & Security → Full Disk Access**.
+2. Click **+**.
+3. In the file dialog, press **Cmd + Shift + G**, paste the path below, and press **Enter**:
 
-If you get `Operation not permitted`, prefix the command with `sudo`.
+   ```
+   /Applications/Sturdy Editor.app/Contents/MacOS/Sturdy Editor
+   ```
 
-**If the app still won't launch**
-
-Sign it locally with an ad-hoc signature (no developer account needed):
-
-```bash
-codesign --force --deep --sign - "/Applications/Sturdy Editor.app"
-```
+4. Select **Sturdy Editor** and click **Open**.
+5. Make sure the toggle is on, then restart Sturdy Editor.
 
 Then fully quit and reopen the app.
 
