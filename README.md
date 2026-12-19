@@ -13,7 +13,7 @@ access all stay on your Mac. The UI in `static/` is compiled into the Rust core 
 
 **Optional — macOS Security Approval**
 
-If macOS prevents the app from opening, because the current release is not notarized:
+Sturdy Editor is not signed or notarized, so macOS may block it on first launch:
 
 1. Open **System Settings → Privacy & Security**.
 2. Scroll down to the Security section.
@@ -21,6 +21,26 @@ If macOS prevents the app from opening, because the current release is not notar
 4. Confirm to launch the application.
 
 This approval is only needed on the first launch.
+
+**If "Open Anyway" doesn't appear**
+
+Remove the quarantine flag macOS adds to downloaded files:
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/Sturdy Editor.app"
+```
+
+If you get `Operation not permitted`, prefix the command with `sudo`.
+
+**If the app still won't launch**
+
+Sign it locally with an ad-hoc signature (no developer account needed):
+
+```bash
+codesign --force --deep --sign - "/Applications/Sturdy Editor.app"
+```
+
+Then fully quit and reopen the app.
 
 ## Features
 

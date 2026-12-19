@@ -2,18 +2,18 @@ name: Release DMG
 
 on:
   workflow_dispatch:
-#  push:
-#    branches: [master, main]
-#    paths:
-#      - Cargo.toml
+  push:
+    branches: [master, main]
+    paths:
+      - Cargo.toml
 
 permissions:
   contents: write
 
 env:
   APP_NAME: Sturdy Editor
-  XCODE_PROJECT: "Sturdy Editor.xcodeproj"
-  XCODE_SCHEME: Sturdy Editor
+  XCODE_PROJECT: "Sturdy-Editor.xcodeproj"
+  XCODE_SCHEME: Sturdy-Editor
   # Must be set at workflow/job level so rust-cache and the Xcode Run Script phase
   # agree on the target dir. Remove if the script phase sets its own CARGO_TARGET_DIR.
   CARGO_TARGET_DIR: ${{ github.workspace }}/target

@@ -6,7 +6,7 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CARGO_FILE="$PROJECT_DIR/Cargo.toml"
-PBXPROJ_FILE="$PROJECT_DIR/Sturdy Editor.xcodeproj/project.pbxproj"
+PBXPROJ_FILE="$PROJECT_DIR/Sturdy-Editor.xcodeproj/project.pbxproj"
 RELEASE_FILE="$PROJECT_DIR/.github/workflows/release.yml"
 
 for file in "$CARGO_FILE" "$PBXPROJ_FILE" "$RELEASE_FILE"; do

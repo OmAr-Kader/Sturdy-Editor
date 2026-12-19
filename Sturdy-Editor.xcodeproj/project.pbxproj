@@ -46,7 +46,7 @@
 			);
 			target = DC7B755130897285002BFF97 /* MDEditorHelper */;
 		};
-		DC7B75B330897EDF002BFF97 /* Exceptions for "Sturdy Editor" folder in "Sturdy Editor" target */ = {
+		DC7B75B330897EDF002BFF97 /* Exceptions for "Sturdy-Editor" folder in "Sturdy Editor" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				Info.plist,
@@ -56,12 +56,12 @@
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
-		000000000000000000000010 /* Sturdy Editor */ = {
+		000000000000000000000010 /* Sturdy-Editor */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (
-				DC7B75B330897EDF002BFF97 /* Exceptions for "Sturdy Editor" folder in "Sturdy Editor" target */,
+				DC7B75B330897EDF002BFF97 /* Exceptions for "Sturdy-Editor" folder in "Sturdy Editor" target */,
 			);
-			path = "Sturdy Editor";
+			path = "Sturdy-Editor";
 			sourceTree = "<group>";
 		};
 		DC7B755330897285002BFF97 /* MDEditorHelper */ = {
@@ -92,7 +92,7 @@
 		000000000000000000000001 = {
 			isa = PBXGroup;
 			children = (
-				000000000000000000000010 /* Sturdy Editor */,
+				000000000000000000000010 /* Sturdy-Editor */,
 				DC7B755330897285002BFF97 /* MDEditorHelper */,
 				000000000000000000000020 /* Products */,
 			);
@@ -125,7 +125,7 @@
 				DC7B755C30897285002BFF97 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
-				000000000000000000000010 /* Sturdy Editor */,
+				000000000000000000000010 /* Sturdy-Editor */,
 			);
 			name = "Sturdy Editor";
 			packageProductDependencies = (
@@ -388,7 +388,7 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = "Sturdy Editor/Info.plist";
+				INFOPLIST_FILE = "Sturdy-Editor/Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "Sturdy Editor";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
@@ -410,7 +410,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.5;
-				MARKETING_VERSION = 0.3.1;
+				MARKETING_VERSION = 0.3.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.omarkaderpersonalteam.SturdyEditor;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -442,7 +442,7 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = "Sturdy Editor/Info.plist";
+				INFOPLIST_FILE = "Sturdy-Editor/Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "Sturdy Editor";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
@@ -464,7 +464,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.5;
-				MARKETING_VERSION = 0.3.1;
+				MARKETING_VERSION = 0.3.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.omarkaderpersonalteam.SturdyEditor;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -496,7 +496,7 @@
 				INFOPLIST_FILE = MDEditorHelper/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = MDEditorHelper;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
-				MARKETING_VERSION = 0.3.1;
+				MARKETING_VERSION = 0.3.2;
 				OTHER_LDFLAGS = (
 					"-L$(DERIVED_FILE_DIR)/rust",
 					"-lmd_editor",
@@ -531,7 +531,7 @@
 				INFOPLIST_FILE = MDEditorHelper/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = MDEditorHelper;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
-				MARKETING_VERSION = 0.3.1;
+				MARKETING_VERSION = 0.3.2;
 				OTHER_LDFLAGS = (
 					"-L$(DERIVED_FILE_DIR)/rust",
 					"-lmd_editor",
