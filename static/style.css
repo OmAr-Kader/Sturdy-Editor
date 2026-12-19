@@ -10,6 +10,7 @@
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
   --fs: 14px;        /* editor + compare font size */
   --lh: 24px;        /* editor + compare line height */
+  --zoom: 1;         /* preview scale, kept in step with --fs by util.js */
   --padt: 22px;
   --padx: 26px;
   --r-s: 10px;
@@ -493,7 +494,9 @@ button, select, input { font: inherit; color: inherit; }
   max-width: 68ch;
   margin: 0 auto;
   padding: 26px 30px 70px;
-  font: 16px/1.7 var(--serif);
+  font-family: var(--serif);
+  font-size: calc(16px * var(--zoom, 1));
+  line-height: 1.7;
   overflow-wrap: anywhere;
 }
 .prose > :first-child { margin-top: 0; }
@@ -501,7 +504,10 @@ button, select, input { font: inherit; color: inherit; }
 .preview-edge {
   text-align: center;
   color: var(--muted);
-  font: 600 18px/1 system-ui, sans-serif;
+  font-family: system-ui, sans-serif;
+  font-weight: 600;
+  font-size: calc(18px * var(--zoom, 1));
+  line-height: 1;
   letter-spacing: .35em;
   padding: 10px 0 14px;
   user-select: none;
@@ -512,8 +518,8 @@ button, select, input { font: inherit; color: inherit; }
   margin: 1.6em 0 0.5em;
   letter-spacing: -0.01em;
 }
-.prose h1 { font: 700 28px/1.2 var(--ui); letter-spacing: -0.02em; margin: 0 0 .6em; }
-.prose h2 { font: 650 19px/1.25 var(--ui); padding-bottom: 0; border-bottom: 0; }
+.prose h1 { font-size: calc(28px * var(--zoom, 1)); font-weight: 700; line-height: 1.2; letter-spacing: -0.02em; margin: 0 0 .6em; }
+.prose h2 { font-size: calc(19px * var(--zoom, 1)); font-weight: 650; line-height: 1.25; padding-bottom: 0; border-bottom: 0; }
 .prose h3 { font-size: 1.15em; }
 .prose h4, .prose h5, .prose h6 { font-size: 1em; color: var(--muted); }
 .prose p, .prose ul, .prose ol, .prose blockquote, .prose table, .prose .codeblock { margin: 0 0 1.1em; }
@@ -538,7 +544,7 @@ button, select, input { font: inherit; color: inherit; }
 .prose .media:hover .mbtn, .prose .mbtn:focus-visible { opacity: 1; background: rgba(15, 18, 25, .82); }
 .prose .mbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .prose .media-bad { min-width: 160px; min-height: 60px; outline: 1px dashed var(--line); }
-.prose .media-bad::after { content: attr(data-msg); display: block; padding: 8px 10px; font: 12px/1.4 var(--ui); color: var(--muted); }
+.prose .media-bad::after { content: attr(data-msg); display: block; padding: 8px 10px; font-family: var(--ui); font-size: calc(12px * var(--zoom, 1)); line-height: 1.4; color: var(--muted); }
 .prose hr { border: 0; border-top: 1px solid var(--line); margin: 2em 0; }
 .prose blockquote {
   padding: 0.1em 1.1em; color: var(--muted);
@@ -548,7 +554,8 @@ button, select, input { font: inherit; color: inherit; }
 .prose blockquote > :last-child { margin-bottom: 0; }
 .prose table {
   border-collapse: separate; border-spacing: 0; display: block; overflow-x: auto;
-  font: 14px/1.5 var(--ui); border: 1px solid var(--line); border-radius: var(--r-m);
+  font-family: var(--ui); font-size: calc(14px * var(--zoom, 1)); line-height: 1.5;
+  border: 1px solid var(--line); border-radius: var(--r-m);
 }
 .prose th, .prose td { border: 0; border-bottom: 1px solid var(--line); padding: 8px 14px; text-align: left; overflow-wrap: break-word; }
 .prose th { background: var(--tonal); color: var(--on-tonal); font-weight: 600; white-space: nowrap; }
@@ -565,13 +572,13 @@ button, select, input { font: inherit; color: inherit; }
 .codehead {
   display: flex; align-items: center; justify-content: space-between;
   padding: 6px 8px 6px 14px; background: transparent; border-bottom: 0;
-  font-size: 12px; color: var(--muted);
+  font-size: calc(12px * var(--zoom, 1)); color: var(--muted);
 }
 .codehead .lang { display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono); }
 .codehead .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); opacity: 0.7; }
 .codehead .copy {
   background: transparent; border: 0; border-radius: 999px;
-  padding: 4px 12px; cursor: pointer; color: var(--muted); font-size: 12px;
+  padding: 4px 12px; cursor: pointer; color: var(--muted); font-size: calc(12px * var(--zoom, 1));
 }
 .codehead .copy:hover { background: var(--tonal); color: var(--on-tonal); border-color: transparent; }
 
@@ -613,8 +620,8 @@ button, select, input { font: inherit; color: inherit; }
 
 .codeblock pre {
   margin: 0; padding: 6px 16px 14px; overflow-x: auto;
-  font: 13px/1.65 var(--mono); tab-size: 2; color: var(--text);
-  background: transparent;
+  font-family: var(--mono); font-size: calc(13px * var(--zoom, 1)); line-height: 1.65;
+  tab-size: 2; color: var(--text); background: transparent;
 }
 .codeblock pre code { font: inherit; background: none; padding: 0; white-space: pre; }
 
@@ -662,7 +669,7 @@ button, select, input { font: inherit; color: inherit; }
   .panes { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; gap: 10px; padding: 10px; }
   [data-view="edit"] .panes, [data-view="preview"] .panes,
   [data-view="compare"] .panes, [data-mode="code"] .panes { grid-template-rows: 1fr; }
-  .prose { font-size: 16px; padding: 22px 18px 70px; }
+  .prose { font-size: calc(16px * var(--zoom, 1)); padding: 22px 18px 70px; }
   :root { --padt: 16px; --padx: 16px; }
   #edStack .cm-content, #cmp .cm-content { padding: var(--padt) var(--padx) 50px; }
   .status { bottom: 10px; }

@@ -73,6 +73,10 @@ struct SettingsView: View {
                 ShortcutRow(title: "Undo", keys: "⌘Z")
                 ShortcutRow(title: "Redo", keys: "⇧⌘Z")
             }
+            Section("View") {
+                ShortcutRow(title: "Zoom in", keys: "⌘+")
+                ShortcutRow(title: "Zoom out", keys: "⌘−")
+            }
             Section("Tabs") {
                 ShortcutRow(title: "New tab", keys: "⌘T")
                 ShortcutRow(title: "Open…", keys: "⌘O")

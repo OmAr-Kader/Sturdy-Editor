@@ -231,7 +231,7 @@ final class BrowserTab: NSObject, Identifiable {
         var s = snapshot
         if !live.title.isEmpty { s.title = live.title }
         if !live.isLoading {
-            _ = try? await live.callJavaScript("if (window.mdEditorFlush) window.mdEditorFlush(); return true")
+            _ = try? await live.callJavaScript("return window.mdEditorFlush ? await window.mdEditorFlush() : true")
             do {
                 let result = try await live.callJavaScript(
                     "return window.mdEditorLinkPath ? window.mdEditorLinkPath() : null"
@@ -511,6 +511,8 @@ final class BrowserTab: NSObject, Identifiable {
         for _ in 0..<50 where page.isLoading {
             try? await Task.sleep(for: .milliseconds(100))
         }
+        // Persist the caret before the page is torn down (the debounce timer may not have fired).
+        _ = try? await page.callJavaScript("return window.mdEditorSaveCursor ? await window.mdEditorSaveCursor() : true")
         _ = try? await page.callJavaScript(
             """
             const suffix = '.' + tab;
@@ -519,6 +521,12 @@ final class BrowserTab: NSObject, Identifiable {
             """,
             arguments: ["tab": uuid]
         )
+    }
+
+    /// Flushes the page's draft and last caret position before the app terminates.
+    func flushForTermination() async {
+        guard let page, !page.isLoading else { return }
+        _ = try? await page.callJavaScript("return window.mdEditorFlush ? await window.mdEditorFlush() : true")
     }
 
     /// Last known title / linked file, for restoring the tab strip after a relaunch.

@@ -64,7 +64,7 @@ async function openLastFromLauncher() {
 // nothing typed in this tab is lost. With the helper, the journal is the durability point: the
 // pending delta is sent (keepalive) and the whole version is cached. The file on disk is only
 // ever written by an explicit Save. Without the helper, the draft goes to localStorage as before.
-window.mdEditorFlush = () => {
+window.mdEditorFlush = async () => {
   clearTimeout(saveTimer);
   if (serverMode()) {
     flushDeltaForSuspension();
@@ -75,7 +75,7 @@ window.mdEditorFlush = () => {
   }
   if (docReady) store.set(KEYS.name, nameInput.value);
   saveHistoryState();
-  saveCursorNow();
+  await saveCursorNow();
   return true;
 };
 

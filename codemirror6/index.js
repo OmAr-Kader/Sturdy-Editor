@@ -807,6 +807,7 @@ function buildEditorExtensions(options = {}, compartments = null) {
 
     extensions = [],
     onChange,
+    onSelectionChange,
 
     // nativeTab(view) -> true: Tab is NOT consumed, so WebKit can accept its inline writing
     // suggestion (or move focus to #tabSink, which the app treats as "indent instead").
@@ -952,6 +953,13 @@ function buildEditorExtensions(options = {}, compartments = null) {
             programmatic: update.transactions.some((tr) => tr.annotation(programmaticChange) === true),
             update,
           });
+        })
+      : [],
+
+    // MD Editor addition: caret/selection changes, including moves that do not edit the text.
+    typeof onSelectionChange === "function"
+      ? EditorView.updateListener.of((update) => {
+          if (update.selectionSet || update.docChanged) onSelectionChange(update);
         })
       : [],
 
@@ -1471,6 +1479,7 @@ export function createCompareView({
 
   onOriginalChange,
   onModifiedChange,
+  onSelectionChange,
 
   folding = false,
   bracketMatching: enableBracketMatching = false,
@@ -1616,6 +1625,7 @@ export function createCompareView({
           readOnly: readOnlyModified,
           extensions: extensionsModified,
           onChange: onModifiedChange,
+          onSelectionChange,
           // MD Editor addition: same Tab/keybinding behavior as the main editor.
           nativeTab,
           keybindings,

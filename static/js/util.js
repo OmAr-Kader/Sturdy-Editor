@@ -50,7 +50,7 @@ const TAB = (new URLSearchParams(location.search).get('tab') || '').replace(/[^\
 // ignores (and drops) history left by the previous run.
 const SESSION = (new URLSearchParams(location.search).get('session') || '').replace(/[^\w-]/g, '');
 const tk = (k) => (TAB ? `${k}.${TAB}` : k);
-const KEYS = { doc: tk('sturdyEditor.doc'), name: tk('sturdyEditor.name'), view: tk('sturdyEditor.view'), link: tk('sturdyEditor.link'), dirty: tk('sturdyEditor.dirty'), docOf: tk('sturdyEditor.docOf'), ext: tk('sturdyEditor.ext'), lineno: tk('sturdyEditor.lineno'), state: tk('sturdyEditor.state'), client: tk('sturdyEditor.client'), project: tk('sturdyEditor.project'), sidebar: tk('sturdyEditor.sidebar'), sidebarWidth: 'sturdyEditor.sidebarWidth' };
+const KEYS = { doc: tk('sturdyEditor.doc'), name: tk('sturdyEditor.name'), view: tk('sturdyEditor.view'), link: tk('sturdyEditor.link'), dirty: tk('sturdyEditor.dirty'), docOf: tk('sturdyEditor.docOf'), ext: tk('sturdyEditor.ext'), lineno: tk('sturdyEditor.lineno'), state: tk('sturdyEditor.state'), client: tk('sturdyEditor.client'), project: tk('sturdyEditor.project'), sidebar: tk('sturdyEditor.sidebar'), sidebarWidth: 'sturdyEditor.sidebarWidth', fontSize: 'sturdyEditor.fontSize' };
 // Old builds used the `mdEditor.*` prefix. Those drafts are obsolete (the journal is the draft
 // now) and a single old draft can fill the whole localStorage quota, making the current tab's
 // link/view keys silently fail to persist. In the app (helper mode) the old per-tab localStorage
@@ -85,6 +85,44 @@ const store = {
     }
   },
 };
+
+/* ---------- Editor font size (⌘+ / ⌘−) ----------
+   One global value shared by every tab and file, cached in localStorage so the last size
+   survives reloads and relaunches. The CSS variables drive the editor, Compare panes and
+   Markdown preview. before/afterFontSizeChange (editor.js) keep CodeMirror's layout and the
+   caret stable across the change. */
+const FONT_SIZE_DEFAULT = 14;
+const FONT_SIZE_MIN = 10;
+const FONT_SIZE_MAX = 32;
+const FONT_SIZE_STEP = 1;
+const FONT_SIZE_LINE_RATIO = 24 / 14;
+
+function clampFontSize(size) {
+  return Math.min(FONT_SIZE_MAX, Math.max(FONT_SIZE_MIN, Math.round(size)));
+}
+function currentFontSize() {
+  const saved = parseInt(store.get(KEYS.fontSize), 10);
+  return Number.isFinite(saved) ? clampFontSize(saved) : FONT_SIZE_DEFAULT;
+}
+function applyFontSize(size) {
+  const fs = clampFontSize(size);
+  const root = document.documentElement.style;
+  root.setProperty('--fs', fs + 'px');
+  root.setProperty('--lh', Math.round(fs * FONT_SIZE_LINE_RATIO) + 'px');
+  root.setProperty('--zoom', String(fs / FONT_SIZE_DEFAULT));
+  return fs;
+}
+function setFontSize(size) {
+  const anchor = typeof beforeFontSizeChange === 'function' ? beforeFontSizeChange() : null;
+  const fs = applyFontSize(size);
+  store.set(KEYS.fontSize, String(fs));
+  if (typeof afterFontSizeChange === 'function') afterFontSizeChange(fs, anchor);
+  return fs;
+}
+function zoomFontSize(delta) {
+  return setFontSize(currentFontSize() + delta * FONT_SIZE_STEP);
+}
+applyFontSize(currentFontSize());
 
 // This tab's session id, generated once and kept in localStorage: it identifies the document
 // session (and its journal on the helper) across reloads, tab suspension and helper restarts.

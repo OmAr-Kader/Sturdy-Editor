@@ -150,9 +150,10 @@ jobs:
 
           cp "dist/$DMG_NAME" "$UPDATES_DIR/"
 
-          # Release notes: Markdown file must share the DMG's base name
+          # Release notes: Markdown file must share the DMG's base name.
+          # Prefix the first line (commit title) with "# " to make it a heading.
           NOTES_FILE="$UPDATES_DIR/${DMG_NAME%.dmg}.md"
-          git log -1 --pretty=%B > "$NOTES_FILE"
+          git log -1 --pretty=%B | sed '1s/^/# /' > "$NOTES_FILE"
 
           if [[ ! -s "$NOTES_FILE" ]]; then
             echo "Release notes are empty."

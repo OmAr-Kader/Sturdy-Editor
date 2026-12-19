@@ -205,11 +205,15 @@ function createEditorNow() {
       if (info.programmatic) return;   // our own setValue() sync, not a user edit
       documentEdited(info);
     },
+    onSelectionChange: () => {
+      if (typeof scheduleCursorSave === 'function') scheduleCursorSave();
+    },
     // Tab is left unconsumed when a native inline suggestion is plausible, so WebKit can accept it with
     // Tab; if nothing is accepted, focus falls through to #tabSink and suggest.js indents instead.
     nativeTab: (view) => likelySuggestion(view),
     keybindings: editorKeybindings(),
   });
+  if (typeof watchCursorScroll === 'function') watchCursorScroll(ed.view);
 
   // Undo/redo from the macOS Edit menu arrive as beforeinput events on the editable surface, exactly
   // like they did on the textarea (CodeMirror itself does not handle these two input types).
@@ -386,6 +390,110 @@ function editorKeybindings() {
     { key: 'Enter', run: continueList },
   ];
 }
+
+/* ---------- Font size zoom (⌘+ / ⌘−) ----------
+   Handled at the window level so it works wherever focus is (editor, Compare, preview, file name).
+   ⌘= is accepted as zoom in too: on a US keyboard ⌘+ is really ⇧⌘=.
+
+   CodeMirror only observes its scroll element's size, not a CSS-variable font change, so without
+   an explicit measure its height map and drawn caret stay at the old line height. We capture the
+   caret's screen position before the change, remeasure every live view, then put the caret back
+   at the same screen position. Multiple key presses within one frame share the first anchor. */
+let fontSizeSyncFrame = 0;
+let fontSizeAnchor = null;
+
+function editorViewsForFontSize() {
+  const views = [];
+  if (ed && ed.view) views.push(ed.view);
+  if (cmp && cmp.view) {
+    if (cmp.view.a) views.push(cmp.view.a);
+    if (cmp.view.b) views.push(cmp.view.b);
+  }
+  return views;
+}
+
+function viewCaretScreenTop(view) {
+  const head = view.state.selection.main.head;
+  try {
+    const coords = view.coordsAtPos(head);
+    if (coords) return coords.top;
+  } catch (e) { /* fall back to the line block */ }
+  try {
+    return view.documentTop + view.lineBlockAt(head).top;
+  } catch (e) {
+    return null;
+  }
+}
+
+function capturePreviewScrollAnchor() {
+  if (!previewPane || !preview || previewPane.clientHeight <= 0) return null;
+  const paneRect = previewPane.getBoundingClientRect();
+  for (const el of preview.children) {
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom > paneRect.top + 1) {
+      return { el, offset: rect.top - paneRect.top };
+    }
+  }
+  return null;
+}
+
+function restorePreviewScrollAnchor(anchor) {
+  if (!anchor || !anchor.el || !anchor.el.isConnected || !previewPane) return;
+  const paneRect = previewPane.getBoundingClientRect();
+  const rect = anchor.el.getBoundingClientRect();
+  const delta = (rect.top - paneRect.top) - anchor.offset;
+  if (Math.abs(delta) > 0.5) previewPane.scrollTop += delta;
+}
+
+function beforeFontSizeChange() {
+  if (fontSizeSyncFrame) return fontSizeAnchor;   // coalesce rapid repeats into one anchor
+  const views = [];
+  for (const view of editorViewsForFontSize()) {
+    if (!view || !view.dom || !view.dom.isConnected) continue;
+    const rect = view.scrollDOM.getBoundingClientRect();
+    if (rect.height <= 0 || rect.width <= 0) continue;
+    const top = viewCaretScreenTop(view);
+    const visible = top !== null && top >= rect.top - 1 && top <= rect.bottom + 1;
+    views.push({ view, caretOffsetY: visible ? top - rect.top : null });
+  }
+  fontSizeAnchor = { views, preview: capturePreviewScrollAnchor() };
+  return fontSizeAnchor;
+}
+
+function afterFontSizeChange(_fs, anchor) {
+  for (const view of editorViewsForFontSize()) {
+    if (view && view.dom && view.dom.isConnected) view.requestMeasure();
+  }
+  if (fontSizeSyncFrame) return;
+  fontSizeSyncFrame = requestAnimationFrame(() => {
+    fontSizeSyncFrame = 0;
+    const current = fontSizeAnchor;
+    fontSizeAnchor = null;
+    if (!current) return;
+    for (const item of current.views || []) {
+      const view = item.view;
+      if (!view || !view.dom || !view.dom.isConnected || item.caretOffsetY === null) continue;
+      const rect = view.scrollDOM.getBoundingClientRect();
+      if (rect.height <= 0) continue;
+      const top = viewCaretScreenTop(view);
+      if (top === null) continue;
+      const delta = (top - rect.top) - item.caretOffsetY;
+      if (Math.abs(delta) > 0.5) view.scrollDOM.scrollTop += delta;
+    }
+    restorePreviewScrollAnchor(current.preview);
+  });
+}
+
+window.addEventListener('keydown', (e) => {
+  if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+  let delta = 0;
+  if (e.key === '+' || e.key === '=') delta = 1;
+  else if (e.key === '-' || e.key === '_') delta = -1;
+  if (!delta) return;
+  e.preventDefault();
+  e.stopPropagation();
+  zoomFontSize(delta);
+}, true);
 
 /* ---------- Undo/Redo requested by Sturdy Editor.app ----------
    WebKit's own undo stack stays empty because CodeMirror applies every edit itself. macOS still

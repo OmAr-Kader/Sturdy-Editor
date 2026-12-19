@@ -173,8 +173,9 @@ POST /api/save · /api/saveas
 POST /api/doc/open · /api/doc/delta · /api/doc/text · /api/doc/stats · /api/doc/dirty · /api/doc/render · /api/doc/diff · /api/doc/flush · /api/doc/saveas · /api/doc/snapshot · /api/doc/close
 ```
 
-The helper keeps the last caret/selection per linked file (`/api/getcursor`, `/api/setcursor`). The page
-restores it and focuses the editor when a tab is created or resumed; unlinked documents are never cached.
+The helper keeps the last caret/selection and viewport scroll position per linked file
+(`/api/getcursor`, `/api/setcursor`). The page restores both and focuses the editor when a tab is
+created or resumed; unlinked documents are never cached.
 
 `/api/doc/*` is the per-tab document-session protocol: `/api/doc/open` creates or resumes a session
 (rope mirror + journal), `/api/doc/delta` applies edit bursts, `/api/doc/text` reads the mirror in ≤1 MiB
@@ -277,7 +278,7 @@ npm run build
   from the preview open in their default app.
 - **Settings** (⌘,): Theme (System/Dark/Light), Max loaded tabs, and a Shortcuts reference (bold ⌘B,
   italic ⌘I, link ⌘K, inline code ⌘E, indent Tab / outdent ⇧Tab, save ⌘S, save as ⇧⌘S, undo ⌘Z, redo ⇧⌘Z,
-  and the tab shortcuts).
+  zoom in ⌘+ / zoom out ⌘−, and the tab shortcuts).
 - **Helper**: `MDEditorHelper.xpc` (see Architecture). Check it while the app runs:
 
       ps -o pid,ppid,rss,etime,args -p "$(pgrep -fi 'sturdy|mdeditor' | paste -sd, -)"

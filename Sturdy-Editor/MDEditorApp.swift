@@ -22,6 +22,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let liveTabs = AppModel.shared.viewModel.tabs.filter { $0.isLive }
+        guard !liveTabs.isEmpty else { return .terminateNow }
+        Task { @MainActor in
+            for tab in liveTabs {
+                await tab.flushForTermination()
+            }
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         AppModel.shared.viewModel.persist()
         ServerManager.shared.stop()
