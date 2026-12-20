@@ -351,6 +351,80 @@ mod tests {
     }
 
     #[test]
+    fn name_check_matches_the_page_rules() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("name-check-source.md");
+        std::fs::write(&f, "x").unwrap();
+        let existing = dir().join("name-check-existing.md");
+        std::fs::write(&existing, "x").unwrap();
+
+        let check = |base: &str, ext: &str| -> serde_json::Value {
+            let body = serde_json::json!({ "path": f, "base": base, "ext": ext }).to_string();
+            let (s, _, out) = call("POST", "/api/namecheck", &JSON, &body);
+            assert_eq!(s, 200, "{out}");
+            serde_json::from_str(&out).unwrap()
+        };
+
+        let illegal = "A file name cannot contain / \\ : * ? \" < > |";
+        let cases: [(&str, &str); 15] = [
+            ("", "Enter a file name"),
+            (".", "That name is not allowed"),
+            ("..", "That name is not allowed"),
+            ("a:b", illegal),
+            ("a/b", illegal),
+            ("a\\b", illegal),
+            ("a?b", illegal),
+            ("a*b", illegal),
+            ("a\"b", illegal),
+            ("a<b", illegal),
+            ("a>b", illegal),
+            ("a|b", illegal),
+            ("a\u{1}b", illegal),
+            ("a.", "A file name cannot end with a dot or space"),
+            ("a ", "A file name cannot end with a dot or space"),
+        ];
+        for (base, problem) in cases {
+            let v = check(base, "md");
+            assert_eq!(v["ok"], false, "{base:?}: {v}");
+            assert_eq!(v["problem"], problem, "{base:?}: {v}");
+        }
+
+        let long = "a".repeat(201);
+        let v = check(&long, "md");
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["problem"], "That name is too long");
+
+        // A valid name: `name` is base + "." + ext and `path` is the target in the source folder.
+        let v = check("fresh", "md");
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["problem"], "");
+        assert_eq!(v["name"], "fresh.md");
+        let want = dir().join("fresh.md");
+        assert_eq!(v["path"], want.to_string_lossy().as_ref());
+        assert_eq!(v["exists"], false);
+
+        // An existing file is reported without touching the disk.
+        let v = check("name-check-existing", "md");
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["exists"], true, "{v}");
+
+        // Tree rename: empty ext means base is already the full name.
+        let body = serde_json::json!({ "path": f, "base": "folder", "ext": "" }).to_string();
+        let (s, _, out) = call("POST", "/api/namecheck", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["name"], "folder");
+
+        // /api/rename now refuses a name Windows cannot create, with the same message.
+        let body = serde_json::json!({ "path": f, "newName": "a:b.md" }).to_string();
+        let (s, _, out) = call("POST", "/api/rename", &JSON, &body);
+        assert_eq!(s, 400, "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["error"], illegal);
+    }
+
+    #[test]
     fn file_icons_batch_matches_single() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();

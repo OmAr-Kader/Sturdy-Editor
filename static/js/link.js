@@ -127,31 +127,12 @@ function candidateFileName() {
   return stripExt(nameBaseValue() || 'untitled') + '.' + docExt;
 }
 
-function localNameProblem(base) {
-  if (!base) return 'Enter a file name';
-  if (base === '.' || base === '..') return 'That name is not allowed';
-  if (/[\\/:*?"<>|\u0000-\u001f]/.test(base)) return 'A file name cannot contain / \\ : * ? " < > |';
-  if (/[. ]$/.test(base)) return 'A file name cannot end with a dot or space';
-  if (base.length > 200) return 'That name is too long';
-  return '';
-}
-
 function oldNameValue() {
   return link ? stripExt(link.name) : (renameOriginal ?? nameInput.value);
 }
 
 function renameChanged() {
   return nameBaseValue() !== oldNameValue();
-}
-
-function linkedDir() {
-  if (!link || link.kind !== 'server') return '';
-  return fullPath(link.path).replace(/[\\/][^\\/]*$/, '') || '/';
-}
-
-function renameTargetPath() {
-  const dir = linkedDir();
-  return dir ? dir.replace(/[\\/]$/, '') + '/' + candidateFileName() : '';
 }
 
 function setRenameState(problem = '', checking = false) {
@@ -181,16 +162,13 @@ function scheduleRenameCheck() {
   clearTimeout(renameCheckTimer);
   const seq = ++renameCheckSeq;
   const base = nameBaseValue();
-  const local = localNameProblem(base);
-  if (local) { setRenameState(local, false); return; }
   if (!link || !serverRoot || !renameChanged()) { setRenameState('', false); return; }
   setRenameState('', true);
   renameCheckTimer = setTimeout(async () => {
-    const target = renameTargetPath();
-    if (!target) { if (seq === renameCheckSeq) setRenameState('', false); return; }
     try {
-      const r = await api('/api/pathexists', { path: target }, 5000);
+      const r = await api('/api/namecheck', { path: link.path, base, ext: docExt }, 5000);
       if (seq !== renameCheckSeq) return;
+      if (!r.ok) { setRenameState(r.problem || 'That name is not allowed', false); return; }
       setRenameState(r.exists ? 'A file with that name already exists' : '', false);
     } catch (err) {
       if (seq !== renameCheckSeq) return;
@@ -202,8 +180,6 @@ function scheduleRenameCheck() {
 async function commitRename() {
   if (renameBusy) return;
   const base = nameBaseValue();
-  const local = localNameProblem(base);
-  if (local) { setRenameState(local, false); setStatus(local, true); return; }
   if (!link) {
     // Unlinked: the name is only the title used by Save/Export. Accept it.
     renameOriginal = base;
@@ -213,16 +189,17 @@ async function commitRename() {
   }
   if (!renameChanged()) { nameInput.blur(); return; }
   if (!serverRoot) { setStatus('The Rust helper is not reachable, so the file cannot be renamed on disk', true); return; }
-  const target = renameTargetPath();
-  if (!target) { setStatus('Could not work out the new path', true); return; }
   renameBusy = true;
   setRenameState('', false);
   try {
     await syncSessionForSave();
+    const check = await api('/api/namecheck', { path: link.path, base, ext: docExt }, 5000);
+    if (!check.ok) { setRenameState(check.problem, false); setStatus(check.problem, true); return; }
+    if (check.exists) { setRenameState('A file with that name already exists', false); return; }
     const oldFull = fullPath(link.path);
     // A real rename on disk: the old name disappears, so renaming back to it works and the
     // project tree / other tabs follow the new path.
-    const data = await api('/api/rename', { path: link.path, newName: candidateFileName() }, 8000);
+    const data = await api('/api/rename', { path: link.path, newName: check.name }, 8000);
     await applyPathRename(oldFull, data.abs, false, true);
     setStatus(`Renamed to ${link.name}`);
   } catch (err) {

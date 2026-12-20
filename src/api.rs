@@ -1466,20 +1466,80 @@ struct RenameReq {
     new_name: Option<String>,
 }
 
-fn valid_entry_name(name: &str) -> Result<(), ApiError> {
-    if name.is_empty() || name == "." || name == ".." {
-        return Err(ApiError::new(400, "That name is not allowed"));
+/// Why a name is not usable, or None. The character set is the strict, cross-platform one: a name
+/// accepted here must be creatable on macOS, Linux and Windows. This is the single authority for
+/// the rename field, the project tree and /api/rename.
+fn name_chars_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("Enter a file name");
     }
-    if name.contains('/') || name.contains('\\') || name.contains('\0') || name.chars().any(|c| c.is_control()) {
-        return Err(ApiError::new(400, "A name cannot contain / \\ or control characters"));
+    if name == "." || name == ".." {
+        return Some("That name is not allowed");
+    }
+    if name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()) {
+        return Some("A file name cannot contain / \\ : * ? \" < > |");
     }
     if name.ends_with('.') || name.ends_with(' ') {
-        return Err(ApiError::new(400, "A name cannot end with a dot or space"));
+        return Some("A file name cannot end with a dot or space");
     }
-    if name.len() > 255 {
-        return Err(ApiError::new(400, "That name is too long"));
+    None
+}
+
+/// The part the user typed (no extension): the page has always capped this at 200 characters.
+fn base_problem(base: &str) -> Option<&'static str> {
+    name_chars_problem(base)
+        .or_else(|| (base.encode_utf16().count() > 200).then_some("That name is too long"))
+}
+
+/// A complete file name, as /api/rename receives it.
+fn full_name_problem(name: &str) -> Option<&'static str> {
+    name_chars_problem(name)
+        .or_else(|| (name.encode_utf16().count() > 255).then_some("That name is too long"))
+}
+
+fn valid_entry_name(name: &str) -> Result<(), ApiError> {
+    match full_name_problem(name) {
+        Some(problem) => Err(ApiError::new(400, problem)),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+struct NameCheckReq {
+    /// The existing file or folder whose folder is the target (the linked file, or the tree row).
+    path: Option<String>,
+    /// What the user typed, without the extension.
+    base: Option<String>,
+    /// The document extension, or empty when `base` is already a full name (project tree).
+    ext: Option<String>,
+}
+
+/// Answers the rename field and the project tree: is this name usable, what file would it create,
+/// and does that file already exist? One round trip replaces the page's own validation plus
+/// /api/pathexists.
+pub async fn name_check(State(st): St, req: Request) -> Res {
+    let NameCheckReq { path, base, ext } = body(req).await?;
+    let base = base.unwrap_or_default();
+    let ext = ext.unwrap_or_default();
+    if let Some(problem) = base_problem(&base) {
+        return ok(json!({ "ok": false, "problem": problem }));
+    }
+    let name = if ext.is_empty() { base.clone() } else { format!("{base}.{ext}") };
+    if let Some(problem) = full_name_problem(&name) {
+        return ok(json!({ "ok": false, "problem": problem }));
+    }
+    let abs = to_abs_any(&st, path)?;
+    let dir = abs.parent().ok_or_else(|| ApiError::new(400, "Cannot rename this folder"))?;
+    // `name` cannot contain a separator (checked above), so the join cannot escape the folder.
+    let target = dir.join(&name);
+    let exists = tokio::fs::symlink_metadata(&target).await.is_ok();
+    ok(json!({
+        "ok": true,
+        "problem": "",
+        "name": name,
+        "path": target.to_string_lossy(),
+        "exists": exists,
+    }))
 }
 
 /// True when `path` is `base` or lies inside it.

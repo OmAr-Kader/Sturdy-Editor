@@ -509,10 +509,11 @@ function startTreeRename(ent) {
     if (!commit) { renderTree(); return; }
     const newName = input.value.trim();
     if (!newName || newName === ent.name) { renderTree(); return; }
-    const problem = localNameProblem(newName);
-    if (problem) { setStatus(problem, true); renderTree(); return; }
     try {
-      const data = await api('/api/rename', { path: ent.path, newName }, 8000);
+      const check = await api('/api/namecheck', { path: ent.path, base: newName, ext: '' }, 5000);
+      if (!check.ok) { setStatus(check.problem, true); renderTree(); return; }
+      if (check.exists) { setStatus('A file or folder with that name already exists', true); renderTree(); return; }
+      const data = await api('/api/rename', { path: ent.path, newName: check.name }, 8000);
       await applyPathRename(ent.path, data.abs, !!data.isDir, true);
       setStatus(`Renamed to ${newName}`);
     } catch (err) {

@@ -318,11 +318,12 @@ final class BrowserTab: NSObject, Identifiable {
 
     /// Pushes the current Theme setting into the live page without reloading it.
     /// `NSApp.appearance` already reflects the chosen theme (or the system appearance for
-    /// "System"), so `effectiveAppearance` is the single resolved light/dark value.
+    /// "System"), so `effectiveAppearance` is the single resolved light/dark value — read on the
+    /// main actor, because that is where AppKit state lives.
     func applyTheme(_ theme: AppTheme) {
         guard let page, !page.isLoading else { return }
-        let isDark = NSApplication.shared.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        Task { [weak page] in
+        Task { @MainActor [weak page] in
+            let isDark = NSApplication.shared.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             _ = try? await page?.callJavaScript(
                 "if (window.mdEditorSetTheme) window.mdEditorSetTheme(theme, isDark); return true",
                 arguments: ["theme": theme.rawValue, "isDark": isDark]
