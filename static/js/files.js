@@ -306,8 +306,10 @@ async function applyDocument(original, fileName, newLink, mtime = null, alreadyL
   link = newLink;
   // The session mirror is already LF-normalized; with the helper, `meta.dirty` says whether the
   // journal resumed unflushed edits (baseline unknown until Compare reads the disk copy).
+  // Re-running lfText on mirror text would scan and copy the whole document for nothing
+  // (docsession::normalize_text already stripped the BOM and rewrote CRLF → LF).
   baseline = serverRoot
-    ? (meta && meta.dirty ? null : lfText(original))
+    ? (meta && meta.dirty ? null : original)
     : (newLink && !alreadyLoaded && original.length < BIG_LIMIT ? lfText(original) : null);
   baselineMtime = mtime;
   setDocExt(extOf(fileName));
@@ -339,6 +341,217 @@ async function applyDocument(original, fileName, newLink, mtime = null, alreadyL
   }
   await restoreCursorPosition();
 }
+
+/* ---------- Disk changes on tab/app resume ----------
+   The helper compares the linked file on disk with the session baseline. A clean tab reloads
+   from disk silently; a dirty tab asks the user with a blocking dialog. */
+
+let diskDialogPromise = null;
+function askDiskChanged(path) {
+  if (diskDialogPromise) return diskDialogPromise;
+  diskDialogPromise = new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'disk-modal';
+    const box = document.createElement('div');
+    box.className = 'disk-modal-box';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
+    box.setAttribute('aria-labelledby', 'diskModalTitle');
+
+    const title = document.createElement('h2');
+    title.id = 'diskModalTitle';
+    title.textContent = 'File at disk Changed';
+    const where = document.createElement('p');
+    where.className = 'verdict';
+    where.textContent = `${fullPath(path)} was changed on disk outside Sturdy Editor.`;
+    const body = document.createElement('p');
+    body.textContent = 'This tab has unsaved changes. Continue with your version (the next Save will overwrite the file on disk), or discard your changes and reload the file from disk.';
+
+    const actions = document.createElement('div');
+    actions.className = 'disk-modal-actions';
+    const overwrite = document.createElement('button');
+    overwrite.type = 'button';
+    overwrite.className = 'btn-primary';
+    overwrite.textContent = 'Continue with overwrite';
+    const discard = document.createElement('button');
+    discard.type = 'button';
+    discard.textContent = 'Discard changes and reload';
+    actions.append(overwrite, discard);
+    box.append(title, where, body, actions);
+    overlay.append(box);
+    document.body.append(overlay);
+
+    const finish = (choice) => {
+      document.removeEventListener('keydown', onKey, true);
+      overlay.remove();
+      diskDialogPromise = null;
+      resolve(choice);
+    };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        return;
+      }
+      if (ev.key === 'Tab') {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        (document.activeElement === overwrite ? discard : overwrite).focus();
+        return;
+      }
+      if ((ev.metaKey || ev.ctrlKey || ev.altKey) && ev.key !== 'Enter') {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        return;
+      }
+      if (box.contains(ev.target)) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    };
+    overwrite.addEventListener('click', () => finish('overwrite'));
+    discard.addEventListener('click', () => finish('discard'));
+    document.addEventListener('keydown', onKey, true);
+    overwrite.focus();
+  });
+  return diskDialogPromise;
+}
+
+async function applyDiskReload(meta) {
+  if (!link || !meta) return;
+  const wasBusy = sessionBusy;
+  sessionBusy = true;
+  try {
+    adoptDocSession(meta);
+    deltaPending = null;
+    deltaBaseUnknown = false;
+    const text = await readSessionTextWithRetry(meta, meta.bytes);
+    await applyDocument(text, link.name, link, meta.mtime || null, true, !!meta.crlf, { ...meta, dirty: false }, meta);
+    if (!meta.readonly) setStatus(`Reloaded ${link.name} from disk`);
+  } finally {
+    sessionBusy = wasBusy;
+    if (!wasBusy) pumpDelta();
+  }
+}
+
+// After /api/doc/open recovered an unsaved draft while the file on disk had changed, ask what
+// to do. The Rust session already has the new disk file as its flushed baseline.
+async function resolveDiskConflictAfterOpen(meta) {
+  if (!link || !meta || !meta.diskChanged || !meta.dirty) return;
+  const wasBusy = sessionBusy;
+  sessionBusy = true;
+  try {
+    const choice = await askDiskChanged(link.path);
+    if (choice === 'discard') {
+      const rr = await api('/api/doc/reload', { client: clientId() }, 60000);
+      await applyDiskReload(rr);
+    } else {
+      const rr = await api('/api/doc/accept-disk', { client: clientId() }, 60000);
+      baselineMtime = rr.mtime || meta.mtime || null;
+      if (rr.readonly !== undefined) setDocReadonly(!!rr.readonly, rr.reason || '');
+      if (app.dataset.view === 'compare') {
+        try {
+          const disk = await readDisk();
+          setBaseline(disk.text, disk.mtime);
+        } catch (e) { /* keep the current baseline */ }
+      }
+      dirty = !!rr.dirty;
+      showLink();
+      if (rr.readonly) setStatus(rr.reason || 'This file opens read-only.', true);
+      else setStatus('Kept your unsaved; next Save overwrite on disk');
+    }
+  } catch (err) {
+    setStatus(`Could not resolve the disk change: ${err.message || err}`, true);
+  } finally {
+    sessionBusy = wasBusy;
+    if (!wasBusy) pumpDelta();
+  }
+}
+
+let diskCheckBusy = false;
+let diskCheckQueued = false;
+let diskCheckRetryTimer = 0;
+
+function scheduleDiskCheckRetry(delay = 500) {
+  clearTimeout(diskCheckRetryTimer);
+  diskCheckRetryTimer = setTimeout(() => {
+    diskCheckRetryTimer = 0;
+    checkDiskForCurrentTab();
+  }, delay);
+}
+
+async function checkDiskForCurrentTab() {
+  if (!serverRoot || !docReady || !link || link.kind !== 'server' || !docSession) return false;
+  if (diskCheckBusy) {
+    diskCheckQueued = true;
+    return false;
+  }
+  if (sessionBusy || saving || dialogOpen) {
+    scheduleDiskCheckRetry();
+    return false;
+  }
+  diskCheckBusy = true;
+  let locked = false;
+  try {
+    await drainDelta();
+    if (!docReady || !link || !docSession) return false;
+    sessionBusy = true;
+    locked = true;
+    const r = await api('/api/doc/check', { client: clientId() }, 30000);
+    if (!r.changed) {
+      if (r.mtime) baselineMtime = r.mtime;
+      return false;
+    }
+    if (r.dirty) {
+      const choice = await askDiskChanged(link.path);
+      if (choice === 'discard') {
+        const rr = await api('/api/doc/reload', { client: clientId() }, 60000);
+        await applyDiskReload(rr);
+      } else {
+        const rr = await api('/api/doc/accept-disk', { client: clientId() }, 60000);
+        baselineMtime = rr.mtime || r.mtime || null;
+        if (rr.readonly !== undefined) setDocReadonly(!!rr.readonly, rr.reason || '');
+        if (app.dataset.view === 'compare') {
+          try {
+            const disk = await readDisk();
+            setBaseline(disk.text, disk.mtime);
+          } catch (e) { /* keep the current baseline */ }
+        }
+        dirty = !!rr.dirty;
+        showLink();
+        if (rr.readonly) setStatus(rr.reason || 'This file opens read-only.', true);
+        else setStatus('Kept your unsaved; next Save overwrite on disk');
+      }
+    } else if (r.reloaded) {
+      await applyDiskReload(r);
+    } else if (r.clean) {
+      baselineMtime = r.mtime || baselineMtime;
+      if (app.dataset.view === 'compare') {
+        try {
+          const disk = await readDisk();
+          setBaseline(disk.text, disk.mtime);
+        } catch (e) { /* keep the current baseline */ }
+      }
+      dirty = false;
+      showLink();
+    }
+    return true;
+  } catch (err) {
+    setStatus(`Could not check the file on disk: ${err.message || err}`, true);
+    return false;
+  } finally {
+    if (locked) sessionBusy = false;
+    diskCheckBusy = false;
+    if (locked) pumpDelta();
+    if (diskCheckQueued) {
+      diskCheckQueued = false;
+      if (!diskCheckBusy) checkDiskForCurrentTab();
+    }
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) checkDiskForCurrentTab();
+});
 
 let openToken = 0;
 
@@ -414,6 +627,9 @@ async function openDocument(path, opts = {}) {
     const text = await readSessionTextWithRetry(meta, meta.bytes);
     if (token !== openToken) return;
     await applyDocument(text, meta.name, newLink, meta.mtime || null, true, meta.crlf, meta, meta);
+  }
+  if (token === openToken && meta.diskChanged && meta.dirty && link) {
+    await resolveDiskConflictAfterOpen(meta);
   }
 }
 

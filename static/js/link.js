@@ -41,21 +41,23 @@ const isAbs = (p) => p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p) || p.startsW
 const fullPath = (p) => (isAbs(p) || !serverRoot ? p : serverRoot.replace(/[\\/]$/, '') + '/' + p);
 
 function renderStatus() {
-  savedEl.replaceChildren();
-  if (fileMsg) {
-    const msg = document.createElement('span');
-    msg.className = fileErr ? 'err' : 'msg';
-    msg.textContent = fileMsg;
-    savedEl.append(msg);
-  }
-  if (cacheMsg) {
-    if (fileMsg) savedEl.append(' · ');
-    const cache = document.createElement('span');
-    cache.className = 'ok';
-    cache.textContent = cacheMsg;
-    savedEl.append(cache);
-  }
-  savedEl.classList.toggle('err', fileErr);
+  animateStatusResize(() => {
+    savedEl.replaceChildren();
+    if (fileMsg) {
+      const msg = document.createElement('span');
+      msg.className = fileErr ? 'err' : 'msg';
+      msg.textContent = fileMsg;
+      savedEl.append(msg);
+    }
+    if (cacheMsg) {
+      if (fileMsg) savedEl.append(' · ');
+      const cache = document.createElement('span');
+      cache.className = 'ok';
+      cache.textContent = cacheMsg;
+      savedEl.append(cache);
+    }
+    savedEl.classList.toggle('err', fileErr);
+  });
 }
 function setStatus(msg, isErr = false) { fileMsg = msg; fileErr = isErr; renderStatus(); }
 
@@ -87,20 +89,22 @@ function showLink() {
   updateTitle();
   persistLink();
   refreshView();
-  if (link) {
-    const chase = linkChase && dirty;
-    if (!chase) linkChase = false;   // the flash is over (or was for another document)
-    chipEl.className = 'link on' + (dirty ? ' dirty' : '') + (chase ? ' checking' : '');
-    chipEl.textContent = dirty ? 'Unsaved' : 'Linked';
-    chipEl.title = `Save overwrites ${fullPath(link.path)} (click for file info)`;
-  } else {
-    linkChase = false;
-    chipEl.className = 'link off';
-    chipEl.textContent = 'Not linked';
-    chipEl.title = serverRoot
-      ? 'Open a file from Sturdy Editor.app to overwrite it. Save as… picks a path. (Click for file info)'
-      : 'The Rust helper is not reachable, so Save downloads a copy. (Click for file info)';
-  }
+  animateStatusResize(() => {
+    if (link) {
+      const chase = linkChase && dirty;
+      if (!chase) linkChase = false;   // the flash is over (or was for another document)
+      chipEl.className = 'link on' + (dirty ? ' dirty' : '') + (chase ? ' checking' : '');
+      chipEl.textContent = dirty ? 'Unsaved' : 'Linked';
+      chipEl.title = `Save overwrites ${fullPath(link.path)} (click for file info)`;
+    } else {
+      linkChase = false;
+      chipEl.className = 'link off';
+      chipEl.textContent = 'Not linked';
+      chipEl.title = serverRoot
+        ? 'Open a file from Sturdy Editor.app to overwrite it. Save as… picks a path. (Click for file info)'
+        : 'The Rust helper is not reachable, so Save downloads a copy. (Click for file info)';
+    }
+  });
 }
 
 
@@ -123,31 +127,12 @@ function candidateFileName() {
   return stripExt(nameBaseValue() || 'untitled') + '.' + docExt;
 }
 
-function localNameProblem(base) {
-  if (!base) return 'Enter a file name';
-  if (base === '.' || base === '..') return 'That name is not allowed';
-  if (/[\\/:*?"<>|\u0000-\u001f]/.test(base)) return 'A file name cannot contain / \\ : * ? " < > |';
-  if (/[. ]$/.test(base)) return 'A file name cannot end with a dot or space';
-  if (base.length > 200) return 'That name is too long';
-  return '';
-}
-
 function oldNameValue() {
   return link ? stripExt(link.name) : (renameOriginal ?? nameInput.value);
 }
 
 function renameChanged() {
   return nameBaseValue() !== oldNameValue();
-}
-
-function linkedDir() {
-  if (!link || link.kind !== 'server') return '';
-  return fullPath(link.path).replace(/[\\/][^\\/]*$/, '') || '/';
-}
-
-function renameTargetPath() {
-  const dir = linkedDir();
-  return dir ? dir.replace(/[\\/]$/, '') + '/' + candidateFileName() : '';
 }
 
 function setRenameState(problem = '', checking = false) {
@@ -177,16 +162,13 @@ function scheduleRenameCheck() {
   clearTimeout(renameCheckTimer);
   const seq = ++renameCheckSeq;
   const base = nameBaseValue();
-  const local = localNameProblem(base);
-  if (local) { setRenameState(local, false); return; }
   if (!link || !serverRoot || !renameChanged()) { setRenameState('', false); return; }
   setRenameState('', true);
   renameCheckTimer = setTimeout(async () => {
-    const target = renameTargetPath();
-    if (!target) { if (seq === renameCheckSeq) setRenameState('', false); return; }
     try {
-      const r = await api('/api/pathexists', { path: target }, 5000);
+      const r = await api('/api/namecheck', { path: link.path, base, ext: docExt }, 5000);
       if (seq !== renameCheckSeq) return;
+      if (!r.ok) { setRenameState(r.problem || 'That name is not allowed', false); return; }
       setRenameState(r.exists ? 'A file with that name already exists' : '', false);
     } catch (err) {
       if (seq !== renameCheckSeq) return;
@@ -198,8 +180,6 @@ function scheduleRenameCheck() {
 async function commitRename() {
   if (renameBusy) return;
   const base = nameBaseValue();
-  const local = localNameProblem(base);
-  if (local) { setRenameState(local, false); setStatus(local, true); return; }
   if (!link) {
     // Unlinked: the name is only the title used by Save/Export. Accept it.
     renameOriginal = base;
@@ -209,16 +189,17 @@ async function commitRename() {
   }
   if (!renameChanged()) { nameInput.blur(); return; }
   if (!serverRoot) { setStatus('The Rust helper is not reachable, so the file cannot be renamed on disk', true); return; }
-  const target = renameTargetPath();
-  if (!target) { setStatus('Could not work out the new path', true); return; }
   renameBusy = true;
   setRenameState('', false);
   try {
     await syncSessionForSave();
+    const check = await api('/api/namecheck', { path: link.path, base, ext: docExt }, 5000);
+    if (!check.ok) { setRenameState(check.problem, false); setStatus(check.problem, true); return; }
+    if (check.exists) { setRenameState('A file with that name already exists', false); return; }
     const oldFull = fullPath(link.path);
     // A real rename on disk: the old name disappears, so renaming back to it works and the
     // project tree / other tabs follow the new path.
-    const data = await api('/api/rename', { path: link.path, newName: candidateFileName() }, 8000);
+    const data = await api('/api/rename', { path: link.path, newName: check.name }, 8000);
     await applyPathRename(oldFull, data.abs, false, true);
     setStatus(`Renamed to ${link.name}`);
   } catch (err) {
@@ -430,6 +411,7 @@ async function resyncDocSession() {
   const prevAcked = lastAckedRev;
   const epoch = sessionEpoch;
   let unknownNow = wasUnknown;
+  let opened = null;
   try {
     const r = await requestDocOpen(path);
     if (sessionEpoch !== epoch) return;
@@ -437,6 +419,9 @@ async function resyncDocSession() {
     // during boot): adopting the session must not silently clear it.
     unknownNow = wasUnknown || deltaBaseUnknown;
     adoptDocSession(r);
+    // The open answer is also where the file's read-only state comes from now: Compare no longer
+    // re-reads the file to find out.
+    if (r.readonly) setDocReadonly(true, r.reason || '');
     if (unknownNow || prevAcked === null || r.rev !== prevAcked) {
       const mirror = await readSessionText(null, 0);
       if (docSession && docSession.path === (r.path || null)) {
@@ -445,6 +430,7 @@ async function resyncDocSession() {
         deltaBaseUnknown = true;
       }
     }
+    opened = r;
   } catch (err) {
     deltaBaseUnknown = unknownNow;
     markSessionDead();
@@ -453,6 +439,7 @@ async function resyncDocSession() {
     sessionBusy = false;
   }
   pumpDelta();
+  return opened;
 }
 
 // Waits (bounded) until every pending edit has been acked, so server-side views (Compare's
@@ -582,16 +569,21 @@ function flushDeltaForSuspension() {
 
 // Caches the whole mirror in the journal (the helper writes its own copy; no text crosses the
 // wire). No file on disk is written — the file only ever changes through an explicit Save.
+// Returns the fetch promise so suspension/termination can await the snapshot before the page
+// is torn down (an aborted snapshot would leave only raw entries, which cannot be replayed
+// onto an externally changed file).
 function fireDocSnapshot() {
-  if (!docSession || !docSession.alive) return;
+  if (!docSession || !docSession.alive) return Promise.resolve();
   try {
-    fetch('/api/doc/snapshot', {
+    return fetch('/api/doc/snapshot', {
       method: 'POST',
       headers: DELTA_HEADERS,
       body: JSON.stringify({ client: clientId() }),
       keepalive: true,
     }).catch(() => {});
-  } catch (e) { /* ignore */ }
+  } catch (e) {
+    return Promise.resolve();
+  }
 }
 
 // Ends this tab's session for `path` (or the current one). Called when a different document
@@ -679,6 +671,37 @@ async function api(url, body, timeoutMs = 0, outerCtl = null, retried = false) {
     if (err.name === 'AbortError') throw new Error('The server took too long to answer');
     throw err;
   } finally { clearTimeout(timer); }
+}
+
+/* ---------- Opening links (Cmd+click in Edit/Compare, plain click in Preview) ----------
+   Rust resolves reference labels, heading anchors and local paths, then opens external URLs and
+   local files through macOS. The page only sends the clicked target. */
+async function openLinkTarget(target) {
+  const t = typeof target === 'string' ? { href: target } : (target || {});
+  const href = typeof t.href === 'string' ? t.href.trim() : '';
+  const ref = typeof t.ref === 'string' ? t.ref.trim() : '';
+  if (!href && !ref) return;
+  if (serverMode()) {
+    try {
+      const body = {};
+      if (href) body.href = href;
+      if (ref) body.ref = ref;
+      if (docSession) body.client = clientId();
+      else if (!codeLang && (ref || href.startsWith('#'))) body.text = ed.view.state.doc.toString();
+      const r = await api('/api/link/open', body, 15000);
+      if (r && r.kind === 'anchor') {
+        if (r.found) await applyPreviewAnchor(r);
+        return;
+      }
+      return;
+    } catch (err) {
+      setStatus(`Could not open link: ${err.message || err}`, true);
+      return;
+    }
+  }
+  // Static page without the helper: keep the old browser behavior.
+  if (href.startsWith('#')) { scrollPreviewToAnchorFallback(href); return; }
+  if (href && !/^(javascript|data|vbscript):/i.test(href)) window.open(href, '_blank', 'noopener');
 }
 
 const diag = { err: '', shown: false };

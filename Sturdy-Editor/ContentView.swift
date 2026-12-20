@@ -63,12 +63,22 @@ struct ContentView: View {
             NSApplication.shared.appearance = settings.theme.appearance
             viewModel.maxLoadedTabs = settings.maxLoadedTabs
             viewModel.theme = settings.theme
+            Task {
+                await ServerManager.shared.setExcludedNames(settings.excludedNames)
+                viewModel.refreshSelectedProjectTree()
+            }
         }
         .onChange(of: settings.maxLoadedTabs) { _, newValue in
             viewModel.maxLoadedTabs = newValue
         }
         .onChange(of: settings.theme) { _, newValue in
             viewModel.theme = newValue
+        }
+        .onChange(of: settings.excludedNames) { _, newValue in
+            Task {
+                await ServerManager.shared.setExcludedNames(newValue)
+                viewModel.refreshSelectedProjectTree()
+            }
         }
         .task {
             // A file from Finder/Terminal may be about to create the first tab; wait a moment
@@ -78,6 +88,7 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             viewModel.refreshSelectedProjectTree()
+            viewModel.checkSelectedDisk()
         }
         .onReceive(NotificationCenter.default.publisher(for: .newTabRequested)) { _ in
             viewModel.addTab()

@@ -123,7 +123,7 @@ function enhanceMedia(root) {
     wrap.dataset.orig = orig;
     wrap.dataset.kind = kind;
     if (alt) wrap.dataset.alt = alt;
-    if (!inLink) { wrap.dataset.open = info.open; wrap.title = 'Open in new tab: ' + info.full; }
+    if (!inLink) { wrap.dataset.open = info.full; wrap.title = 'Open: ' + info.full; }
 
     let node;
     if (kind === 'video') {
@@ -209,26 +209,61 @@ document.addEventListener('click', (ev) => {
   const a = t.closest('a[href]');
   if (a) { ev.preventDefault(); openPreviewLink(a.getAttribute('href') || ''); return; }
   const m = t.closest('[data-open]');
-  if (m) window.open(m.dataset.open, '_blank', 'noopener');
+  if (m) { ev.preventDefault(); openLinkTarget(m.dataset.open); }
 });
 
 // A link in the preview must never replace the editor page itself (the draft would be reloaded away).
-// #fragment links scroll inside the preview; anything else is handed to the system as a new window.
-const slug = (t) => t.trim().toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').replace(/\s+/g, '-');
+// #fragment links scroll inside the preview; anything else goes through the helper (Rust) so the
+// system opens external URLs and local files in the right app.
 function openPreviewLink(href) {
-  if (href[0] === '#') {
-    const want = decodeURIComponent(href.slice(1)).toLowerCase();
-    const target = Array.from(preview.querySelectorAll('h1,h2,h3,h4,h5,h6')).find((h) => slug(h.textContent) === want || h.id === want);
-    if (target) previewPane.scrollTop = target.offsetTop - 12;
-    return;
-  }
+  if (!href) return;
   if (/^(javascript|data|vbscript):/i.test(href)) return;
-  window.open(href, '_blank', 'noopener');
+  openLinkTarget(href);
+}
+
+/* ---------- Anchor links ----------
+   Rust finds the heading (slug + UTF-16 offset) and renders heading ids; the page only looks up
+   the returned id and scrolls. If the heading is outside a large document's render window, the
+   preview is re-rendered around the heading's offset first. */
+let pendingPreviewAnchor = null;
+
+function previewAnchorElement(slug) {
+  if (!slug) return null;
+  // heading_slug keeps only letters/numbers/hyphens, so the value is safe in an attribute selector.
+  return preview.querySelector('[id="' + slug + '"]');
+}
+
+function scrollPreviewToElement(el) {
+  if (!el) return;
+  const paneRect = previewPane.getBoundingClientRect();
+  const rect = el.getBoundingClientRect();
+  previewPane.scrollTop += rect.top - paneRect.top - 12;
+}
+
+async function applyPreviewAnchor(anchor) {
+  if (!anchor || !anchor.found) return;
+  if (!previewVisible()) { pendingPreviewAnchor = anchor; return; }
+  let el = previewAnchorElement(anchor.slug);
+  if (!el || previewStale) {
+    clearTimeout(renderTimer);
+    await renderPreview(anchor.offset);
+    el = previewAnchorElement(anchor.slug);
+  }
+  scrollPreviewToElement(el);
+}
+
+// Static page without the helper: keep the old DOM slug lookup as a fallback.
+const slug = (t) => t.trim().toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').replace(/\s+/g, '-');
+function scrollPreviewToAnchorFallback(href) {
+  const want = decodeURIComponent(href.slice(1)).toLowerCase();
+  const target = Array.from(preview.querySelectorAll('h1,h2,h3,h4,h5,h6')).find((h) => slug(h.textContent) === want || h.id === want);
+  scrollPreviewToElement(target);
 }
 
 function setMediaContext(dir, on) {
   if (dir === mediaBase && on === mediaOn) return;
   mediaBase = dir; mediaOn = on;
+  pendingPreviewAnchor = null;
   previewBlocks = [];       // cached block nodes hold URLs for the old folder
   preview.replaceChildren();
   clearPreviewEdges();
@@ -311,7 +346,7 @@ function clearPreviewEdges() {
 }
 
 let previewSeq = 0;
-async function renderPreview() {
+async function renderPreview(aroundOverride = null) {
   const seq = ++previewSeq;
   try {
     let r;
@@ -320,7 +355,7 @@ async function renderPreview() {
       // is the caret, so a large document renders the window around it. `rc` is a per-loads
       // render id: the stale map must restart with the page, like /api/render's client does.
       const view = cursorView();
-      const around = view ? view.state.selection.main.head : 0;
+      const around = aroundOverride != null ? aroundOverride : (view ? view.state.selection.main.head : 0);
       r = await api('/api/doc/render', { client: clientId(), rc: previewClient, seq, around }, 20000);
     } else {
       // no session yet (a fresh document opens its session at the first edit) or no helper:

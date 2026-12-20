@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
 
     @State private var manager: SettingsManager
+    @State private var newExcludeName = ""
 
     init(manager: SettingsManager) {
         _manager = State(initialValue: manager)
@@ -15,6 +16,8 @@ struct SettingsView: View {
                 .tabItem { Label("Settings", systemImage: "gear") }
             shortcutsTab
                 .tabItem { Label("Shortcuts", systemImage: "keyboard") }
+            //excludeTab
+            //    .tabItem { Label("Exclude", systemImage: "minus.circle") }
         }
         .frame(width: 440)
     }
@@ -53,8 +56,83 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            Section {
+                HStack(spacing: 8) {
+                    TextField("Folder or file name", text: $newExcludeName)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { addExclude() }
+                    Button("Add") { addExclude() }
+                        .disabled(!canAddExclude)
+                }
+                if let problem = excludeNameProblem {
+                    Text(problem)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                if manager.excludedNames.isEmpty {
+                    Text("No excluded names.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(manager.excludedNames, id: \.self) { name in
+                        HStack {
+                            Image(systemName: "nosign")
+                                .foregroundStyle(.secondary)
+                            Text(name)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button {
+                                removeExclude(name)
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Remove from Global Exclude")
+                        }
+                    }
+                }
+            } header: {
+                Text("Global Exclude")
+            } footer: {
+                Text("Folder and file names listed here are hidden from Folder Mode in every project. Examples: .git, secure, settings.json.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
+    }
+
+    private var trimmedExcludeName: String {
+        newExcludeName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var excludeNameProblem: String? {
+        let name = trimmedExcludeName
+        guard !name.isEmpty else { return nil }
+        if name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+            return "Enter a single folder or file name, without / or \\."
+        }
+        if manager.excludedNames.contains(name) {
+            return "That name is already excluded."
+        }
+        return nil
+    }
+
+    private var canAddExclude: Bool {
+        !trimmedExcludeName.isEmpty && excludeNameProblem == nil
+    }
+
+    private func addExclude() {
+        guard canAddExclude else { return }
+        manager.excludedNames = manager.excludedNames + [trimmedExcludeName]
+        newExcludeName = ""
+    }
+
+    private func removeExclude(_ name: String) {
+        manager.excludedNames = manager.excludedNames.filter { $0 != name }
     }
 
     private var shortcutsTab: some View {

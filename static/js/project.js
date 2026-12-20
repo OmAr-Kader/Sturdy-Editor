@@ -140,21 +140,44 @@ async function loadDir(dir) {
   }
 }
 
-async function applyIcon(el, name, isDir) {
-  const dark = isDarkTheme();
-  const key = `${dark ? 'd' : 'l'}|${isDir ? 'd' : 'f'}|${name.toLowerCase()}`;
-  let info = iconCache.get(key);
-  if (!info) {
-    try {
-      const r = await api('/api/fileicon', { name, dark, dir: isDir }, 5000);
-      info = { glyph: r.glyph, color: r.color };
-      iconCache.set(key, info);
-    } catch (e) {
-      info = { glyph: isDir ? '\u{f115}' : '\u{f15b}', color: '#7e8ea8' };
-    }
-  }
+const iconKey = (name, isDir) => `${isDarkTheme() ? 'd' : 'l'}|${isDir ? 'd' : 'f'}|${name.toLowerCase()}`;
+const fallbackIcon = (isDir) => ({ glyph: isDir ? '\u{f115}' : '\u{f15b}', color: '#7e8ea8' });
+
+// Rows paint from the cache; primeIcons() fills it once per directory level.
+function applyIcon(el, name, isDir) {
+  const info = iconCache.get(iconKey(name, isDir)) || fallbackIcon(isDir);
   el.textContent = info.glyph;
   el.style.color = info.color;
+}
+
+// The batch route answers at most 4096 items; a bigger level is split so it keeps its icons.
+const ICON_BATCH_MAX = 4096;
+
+// One request per directory level instead of one per row. Failures are not cached, so the next
+// render retries — exactly like the old per-row code.
+async function primeIcons(entries) {
+  const dark = isDarkTheme();
+  const want = [];
+  const seen = new Set();
+  for (const ent of entries) {
+    const key = iconKey(ent.name, ent.type === 'dir');
+    if (iconCache.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    want.push({ key, name: ent.name, dir: ent.type === 'dir' });
+  }
+  for (let i = 0; i < want.length; i += ICON_BATCH_MAX) {
+    const chunk = want.slice(i, i + ICON_BATCH_MAX);
+    try {
+      const r = await api('/api/fileicons', { dark, items: chunk.map((w) => ({ name: w.name, dir: w.dir })) }, 5000);
+      const icons = Array.isArray(r.icons) ? r.icons : [];
+      chunk.forEach((w, j) => {
+        const got = icons[j];
+        if (got && typeof got.glyph === 'string' && typeof got.color === 'string') {
+          iconCache.set(w.key, { glyph: got.glyph, color: got.color });
+        }
+      });
+    } catch (e) { /* rows fall back to the plain glyph */ }
+  }
 }
 
 function activeHighlightPaths() {
@@ -214,6 +237,7 @@ function makeTreeRow(ent, depth) {
 }
 
 async function appendEntries(parent, entries, depth) {
+  await primeIcons(entries);
   for (const ent of entries) {
     parent.append(makeTreeRow(ent, depth));
     if (ent.type === 'dir' && expandedPaths.has(ent.path)) {
@@ -485,10 +509,11 @@ function startTreeRename(ent) {
     if (!commit) { renderTree(); return; }
     const newName = input.value.trim();
     if (!newName || newName === ent.name) { renderTree(); return; }
-    const problem = localNameProblem(newName);
-    if (problem) { setStatus(problem, true); renderTree(); return; }
     try {
-      const data = await api('/api/rename', { path: ent.path, newName }, 8000);
+      const check = await api('/api/namecheck', { path: ent.path, base: newName, ext: '' }, 5000);
+      if (!check.ok) { setStatus(check.problem, true); renderTree(); return; }
+      if (check.exists) { setStatus('A file or folder with that name already exists', true); renderTree(); return; }
+      const data = await api('/api/rename', { path: ent.path, newName: check.name }, 8000);
       await applyPathRename(ent.path, data.abs, !!data.isDir, true);
       setStatus(`Renamed to ${newName}`);
     } catch (err) {

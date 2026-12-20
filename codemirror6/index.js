@@ -33,7 +33,7 @@ import { groovy } from "@codemirror/legacy-modes/mode/groovy";
 import { protobuf } from "@codemirror/legacy-modes/mode/protobuf";
 import { cmake } from "@codemirror/legacy-modes/mode/cmake";
 import { EditorState, Compartment, Annotation, Prec } from "@codemirror/state";
-import { EditorView, keymap, lineNumbers, highlightActiveLineGutter, highlightSpecialChars, drawSelection, dropCursor, rectangularSelection, crosshairCursor, highlightActiveLine, placeholder } from "@codemirror/view";
+import { EditorView, ViewPlugin, keymap, lineNumbers, highlightActiveLineGutter, highlightSpecialChars, drawSelection, dropCursor, rectangularSelection, crosshairCursor, highlightActiveLine, placeholder } from "@codemirror/view";
 import { defaultKeymap, history, historyField, historyKeymap, insertTab, indentLess, undo, redo, undoDepth, redoDepth } from "@codemirror/commands";
 import {
   search,
@@ -398,6 +398,150 @@ const readOnlyExtensions = (readOnly) => [
   EditorState.readOnly.of(Boolean(readOnly)),
   EditorView.editable.of(!readOnly),
 ];
+
+/* ---------- Markdown link targets (Cmd+click) ---------- */
+function cleanLinkDestination(raw) {
+  let s = String(raw || "").trim();
+  if (s.startsWith("<") && s.endsWith(">")) s = s.slice(1, -1);
+  return s.replace(/\\([\\!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, "$1");
+}
+
+function normalizeLinkLabel(s) {
+  return String(s || "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function linkTargetFromNode(state, node) {
+  const doc = state.doc;
+  if (node.name === "URL") {
+    const href = cleanLinkDestination(doc.sliceString(node.from, node.to));
+    return href ? { href } : null;
+  }
+  if (node.name === "Autolink" || node.name === "LinkReference") {
+    const url = node.getChild("URL");
+    if (!url) return null;
+    const href = cleanLinkDestination(doc.sliceString(url.from, url.to));
+    return href ? { href } : null;
+  }
+  if (node.name === "Link" || node.name === "Image") {
+    const url = node.getChild("URL");
+    if (url) {
+      const href = cleanLinkDestination(doc.sliceString(url.from, url.to));
+      return href ? { href } : null;
+    }
+    const marks = node.getChildren("LinkMark");
+    const labelNode = node.getChild("LinkLabel");
+    // Inline link with an empty destination: [text]() / ![alt]() has no target.
+    if (!labelNode && marks.length >= 4) return null;
+    let label = "";
+    if (labelNode) {
+      const raw = doc.sliceString(labelNode.from, labelNode.to);
+      label = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+    }
+    if (!label.trim() && marks.length >= 2) {
+      label = doc.sliceString(marks[0].to, marks[1].from);
+    }
+    label = normalizeLinkLabel(label);
+    return label ? { ref: label } : null;
+  }
+  return null;
+}
+
+function linkTargetAt(view, pos) {
+  const { state } = view;
+  const tree = syntaxTree(state);
+  for (const bias of [1, -1]) {
+    let urlNode = null;
+    for (let node = tree.resolveInner(pos, bias); node; node = node.parent) {
+      const name = node.name;
+      if (name === "URL") {
+        urlNode = node;
+        continue;
+      }
+      if (name === "Link" || name === "Image" || name === "Autolink" || name === "LinkReference") {
+        const target = linkTargetFromNode(state, node);
+        if (target) return target;
+      }
+      if (name === "Document") break;
+    }
+    if (urlNode) {
+      const target = linkTargetFromNode(state, urlNode);
+      if (target) return target;
+    }
+  }
+  return null;
+}
+
+/* Show a pointer cursor while Cmd is held over a link (no underline / colour change). */
+function linkHoverCursor() {
+  return ViewPlugin.fromClass(class {
+    constructor(view) {
+      this.view = view;
+      this.metaDown = false;
+      this.lastPos = null;
+      this.overLink = false;
+      this.onMove = (event) => {
+        const rect = this.view.contentDOM.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right ||
+            event.clientY < rect.top || event.clientY > rect.bottom) {
+          this.lastPos = null;
+          this.setCursor(false);
+          return;
+        }
+        this.lastPos = { x: event.clientX, y: event.clientY };
+        this.metaDown = event.metaKey;
+        this.update(event.metaKey);
+      };
+      this.onLeave = () => {
+        this.lastPos = null;
+        this.setCursor(false);
+      };
+      this.onKey = (event) => {
+        if (event.key === "Meta" || event.key === "OS") {
+          this.metaDown = event.type === "keydown";
+        } else if (event.type === "keydown" && event.metaKey) {
+          this.metaDown = true;
+        }
+        this.update(this.metaDown);
+      };
+      this.onBlur = () => {
+        this.metaDown = false;
+        this.setCursor(false);
+      };
+      this.onScroll = () => this.update(this.metaDown);
+      view.dom.addEventListener("mousemove", this.onMove);
+      view.dom.addEventListener("mouseleave", this.onLeave);
+      view.scrollDOM.addEventListener("scroll", this.onScroll, { passive: true });
+      window.addEventListener("keydown", this.onKey, true);
+      window.addEventListener("keyup", this.onKey, true);
+      window.addEventListener("blur", this.onBlur);
+    }
+    update(meta) {
+      if (!meta || !this.lastPos) {
+        this.setCursor(false);
+        return;
+      }
+      const pos = this.view.posAtCoords(this.lastPos);
+      this.setCursor(pos != null && !!linkTargetAt(this.view, pos));
+    }
+    setCursor(on) {
+      if (this.overLink === on) return;
+      this.overLink = on;
+      const cursor = on ? "pointer" : "";
+      this.view.dom.style.cursor = cursor;
+      this.view.contentDOM.style.cursor = cursor;
+    }
+    destroy() {
+      this.view.dom.removeEventListener("mousemove", this.onMove);
+      this.view.dom.removeEventListener("mouseleave", this.onLeave);
+      this.view.scrollDOM.removeEventListener("scroll", this.onScroll);
+      window.removeEventListener("keydown", this.onKey, true);
+      window.removeEventListener("keyup", this.onKey, true);
+      window.removeEventListener("blur", this.onBlur);
+      this.view.dom.style.cursor = "";
+      this.view.contentDOM.style.cursor = "";
+    }
+  });
+}
 
 function createCompartments() {
   return {
@@ -814,6 +958,8 @@ function buildEditorExtensions(options = {}, compartments = null) {
     nativeTab,
     // Extra KeyBinding[] at the highest precedence (Mod-b / Mod-i / Mod-k / Mod-e ...).
     keybindings = [],
+    // Cmd+click on a Markdown link: called with { href } or { ref } (reference-style label).
+    onLinkClick,
 
     // Placeholder text shown while the document is empty (MD Editor addition).
     placeholder: placeholderText,
@@ -878,6 +1024,27 @@ function buildEditorExtensions(options = {}, compartments = null) {
     // Keep the viewport where the user scrolled it when a click focuses the editor
     // (WebKit scrolls to the old caret asynchronously; see keepScrollOnFocus).
     keepScrollOnFocus,
+
+    // Cmd+click on a Markdown link opens it instead of moving the caret.
+    typeof onLinkClick === "function"
+      ? EditorView.domEventHandlers({
+          mousedown(event, view) {
+            if (!event.metaKey || event.button !== 0 || event.altKey || event.ctrlKey || event.shiftKey) {
+              return false;
+            }
+            const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+            if (pos == null) return false;
+            const target = linkTargetAt(view, pos);
+            if (!target) return false;
+            event.preventDefault();
+            onLinkClick(target, { view, pos });
+            return true;
+          },
+        })
+      : [],
+
+    // Cmd+hover over a link shows the pointer cursor.
+    typeof onLinkClick === "function" ? linkHoverCursor() : [],
 
     EditorState.allowMultipleSelections.of(true),
 
@@ -1480,6 +1647,7 @@ export function createCompareView({
   onOriginalChange,
   onModifiedChange,
   onSelectionChange,
+  onLinkClick,
 
   folding = false,
   bracketMatching: enableBracketMatching = false,
@@ -1597,6 +1765,7 @@ export function createCompareView({
     compareMode: true,
     diffOverlay: currentDiffOverlay,
     diffColors: currentDiffColors,
+    onLinkClick,
   };
 
   const view = new MergeView({

@@ -46,6 +46,8 @@ pub struct AppState {
     /// Secret the app presents when it reports the result of a native file dialog. Never sent to
     /// the web page. Empty = dialogs disabled.
     pub native_token: String,
+    /// Global Exclude names from Settings: folders/files hidden from Folder Mode everywhere.
+    pub excluded: Mutex<HashSet<String>>,
 }
 
 async fn fallback(State(_st): State<Arc<AppState>>, req: Request) -> Response {
@@ -53,7 +55,7 @@ async fn fallback(State(_st): State<Arc<AppState>>, req: Request) -> Response {
     if path.starts_with("/api/") {
         return api::not_found(&req);
     }
-    assets::serve(req.method(), &path)
+    assets::serve(req.method(), &path, req.headers())
 }
 
 pub fn router(st: Arc<AppState>) -> Router {
@@ -71,13 +73,17 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/api/getcursor", post(api::get_cursor))
         .route("/api/setcursor", post(api::set_cursor))
         .route("/api/fileicon", post(api::file_icon))
+        .route("/api/fileicons", post(api::file_icons))
         .route("/api/read", post(api::read))
         .route("/api/filemeta", post(api::file_meta))
         .route("/api/readrange", post(api::read_range))
         .route("/api/fileinfo", post(api::file_info))
         .route("/api/pathexists", post(api::path_exists))
+        .route("/api/namecheck", post(api::name_check))
         .route("/api/reveal", post(api::reveal))
+        .route("/api/link/open", post(api::link_open))
         .route("/api/ls", post(api::ls))
+        .route("/api/exclude", post(api::set_excluded))
         .route("/api/project/open", post(api::project_open))
         .route("/api/rename", post(api::rename_path))
         .route("/api/trash", post(api::trash_path))
@@ -87,13 +93,19 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/api/doc/open", post(api::doc_open))
         .route("/api/doc/delta", post(api::doc_delta))
         .route("/api/doc/text", post(api::doc_text))
+        .route("/api/doc/baseline", post(api::doc_baseline))
         .route("/api/doc/stats", post(api::doc_stats))
         .route("/api/doc/dirty", post(api::doc_dirty))
+        .route("/api/doc/check", post(api::doc_check))
+        .route("/api/doc/reload", post(api::doc_reload))
+        .route("/api/doc/accept-disk", post(api::doc_accept_disk))
+        .route("/api/doc/blank", post(api::doc_blank))
         .route("/api/doc/render", post(api::doc_render))
         .route("/api/doc/diff", post(api::doc_diff))
         .route("/api/doc/flush", post(api::doc_flush))
         .route("/api/doc/saveas", post(api::doc_saveas))
         .route("/api/doc/snapshot", post(api::doc_snapshot))
+        .route("/api/doc/sethistory", post(api::doc_set_history))
         .route("/api/doc/close", post(api::doc_close))
         .route_layer(axum::middleware::from_fn(api::guard_mw));
     Router::new()
@@ -106,7 +118,17 @@ pub fn router(st: Arc<AppState>) -> Router {
 }
 
 /// Builds the shared state from the app's configuration.
-pub(crate) fn make_state(root: PathBuf, extra_roots: Vec<PathBuf>, native_token: String) -> Arc<AppState> {
+pub(crate) fn make_state(
+    root: PathBuf,
+    extra_roots: Vec<PathBuf>,
+    native_token: String,
+    excluded_names: Vec<String>,
+) -> Arc<AppState> {
+    let excluded: HashSet<String> = excluded_names
+        .into_iter()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty() && n != "." && n != ".." && !n.contains('/') && !n.contains('\\'))
+        .collect();
     Arc::new(AppState {
         root,
         approved: Mutex::new(api::load_allowed()),
@@ -117,5 +139,6 @@ pub(crate) fn make_state(root: PathBuf, extra_roots: Vec<PathBuf>, native_token:
         save_locks: Mutex::new(HashMap::new()),
         sessions: Mutex::new(Default::default()),
         native_token,
+        excluded: Mutex::new(excluded),
     })
 }

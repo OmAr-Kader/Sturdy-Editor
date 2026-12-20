@@ -31,6 +31,12 @@ nonisolated struct HelperReply {
     let body: Data
 }
 
+/// The kind of path the helper was handed: "file" or "dir".
+struct OpenedPath: Sendable {
+    let path: String
+    let kind: String
+}
+
 // MARK: - XPC connection
 
 /// Calls resume a continuation at most once, even if both the reply and the error handler fire.
@@ -60,9 +66,16 @@ private nonisolated final class HelperConnection: @unchecked Sendable {
     private var connection: NSXPCConnection?
     private var started = false
     private var generation = 0
-    private let config: Data
+    private var config: Data
 
     init(config: Data) { self.config = config }
+
+    /// Replaces the config sent on the next start (and after a helper restart).
+    func updateConfig(_ data: Data) {
+        lock.lock()
+        config = data
+        lock.unlock()
+    }
 
     // MARK: Connection management
 
@@ -117,9 +130,9 @@ private nonisolated final class HelperConnection: @unchecked Sendable {
         c?.invalidate()
     }
 
-    private func isStarted() -> (Bool, Int) {
+    private func isStarted() -> (Bool, Int, Data) {
         lock.lock(); defer { lock.unlock() }
-        return (started && connection != nil, generation)
+        return (started && connection != nil, generation, config)
     }
 
     private func markStarted(generation gen: Int) {
@@ -130,9 +143,8 @@ private nonisolated final class HelperConnection: @unchecked Sendable {
     // MARK: Calls
 
     func ensureStarted() async throws {
-        let (alreadyStarted, gen) = isStarted()
+        let (alreadyStarted, gen, cfg) = isStarted()
         if alreadyStarted { return }
-        let cfg = config
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let once = OneShot(cont)
             do {
@@ -218,14 +230,50 @@ final class ServerManager {
         let token = bytes.map { String(format: "%02x", $0) }.joined()
         nativeToken = token
 
+        helper = HelperConnection(config: Self.configData(nativeToken: token, excludedNames: []))
+    }
+
+    private static func configData(nativeToken: String, excludedNames: [String]) -> Data {
         // Same scope as before: the home folder plus external drives.
         let config: [String: Any] = [
             "root": NSHomeDirectory(),
             "extra_roots": ["/Volumes"],
             "home": NSHomeDirectory(),
-            "native_token": token,
+            "native_token": nativeToken,
+            "excluded_names": excludedNames,
         ]
-        helper = HelperConnection(config: (try? JSONSerialization.data(withJSONObject: config)) ?? Data())
+        return (try? JSONSerialization.data(withJSONObject: config)) ?? Data()
+    }
+
+    /// Remembers the Global Exclude list for the next helper start without starting it yet.
+    func configureExcludedNames(_ names: [String]) {
+        let cleaned = Self.cleanExcludedNames(names)
+        helper.updateConfig(Self.configData(nativeToken: nativeToken, excludedNames: cleaned))
+    }
+
+    /// Pushes the Global Exclude list to the helper and remembers it for restarts.
+    func setExcludedNames(_ names: [String]) async {
+        let cleaned = Self.cleanExcludedNames(names)
+        configureExcludedNames(cleaned)
+        let body = try? JSONSerialization.data(withJSONObject: ["names": cleaned])
+        _ = try? await helper.send(
+            method: "POST",
+            target: "/api/exclude",
+            headers: ["X-MD-Editor": "1", "Content-Type": "application/json"],
+            body: body
+        )
+    }
+
+    private static func cleanExcludedNames(_ names: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in names {
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name != ".", name != "..",
+                  !name.contains("/"), !name.contains("\\") else { continue }
+            if seen.insert(name).inserted { out.append(name) }
+        }
+        return out
     }
 
     // MARK: - Lifecycle
@@ -305,16 +353,15 @@ final class ServerManager {
                               body: try JSONSerialization.data(withJSONObject: json))
     }
 
-    /// Tells the server that the user opened this file (Finder / `open -a` / Terminal), which
-    /// approves it for reading and saving even outside the server's folders.
-    /// Returns the normalized absolute path the server will use for it.
-    func registerFile(_ path: String) async throws -> String {
+    /// Tells the helper the user opened this path (Finder / drop / panel). The helper decides whether
+    /// it is a file (and approves it) or a folder (which still needs `registerProject` to be approved).
+    func open(_ path: String) async throws -> OpenedPath {
         let reply = try await post("/api/open", json: ["path": path])
         let json = try? JSONSerialization.jsonObject(with: reply.body) as? [String: Any]
         guard json?["ok"] as? Bool == true, let abs = json?["path"] as? String else {
             throw ServerError.rejected((json?["error"] as? String) ?? "Unexpected response from the helper")
         }
-        return abs
+        return OpenedPath(path: abs, kind: (json?["kind"] as? String) ?? "file")
     }
 
     /// Registers a project folder chosen by the user in the native Open panel. The helper only

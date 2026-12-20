@@ -312,7 +312,7 @@ fn span(cls: &str, s: &str, out: &mut String) {
 }
 
 /// JavaScript's `\s` (not Rust's `char::is_whitespace`, which also counts U+0085).
-fn js_space(c: char) -> bool {
+pub(crate) fn js_space(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
         || ('\u{2000}'..='\u{200a}').contains(&c)
 }

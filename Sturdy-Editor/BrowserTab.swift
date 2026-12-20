@@ -247,7 +247,7 @@ final class BrowserTab: NSObject, Identifiable {
             }
             do {
                 let blank = try await live.callJavaScript(
-                    "return window.mdEditorIsBlank ? window.mdEditorIsBlank() : false"
+                    "return window.mdEditorIsBlank ? await window.mdEditorIsBlank() : false"
                 )
                 s.isBlank = (blank as? Bool) == true
             } catch {
@@ -318,11 +318,12 @@ final class BrowserTab: NSObject, Identifiable {
 
     /// Pushes the current Theme setting into the live page without reloading it.
     /// `NSApp.appearance` already reflects the chosen theme (or the system appearance for
-    /// "System"), so `effectiveAppearance` is the single resolved light/dark value.
+    /// "System"), so `effectiveAppearance` is the single resolved light/dark value — read on the
+    /// main actor, because that is where AppKit state lives.
     func applyTheme(_ theme: AppTheme) {
         guard let page, !page.isLoading else { return }
-        let isDark = NSApplication.shared.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        Task { [weak page] in
+        Task { @MainActor [weak page] in
+            let isDark = NSApplication.shared.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             _ = try? await page?.callJavaScript(
                 "if (window.mdEditorSetTheme) window.mdEditorSetTheme(theme, isDark); return true",
                 arguments: ["theme": theme.rawValue, "isDark": isDark]
@@ -360,7 +361,7 @@ final class BrowserTab: NSObject, Identifiable {
             try? await Task.sleep(for: .milliseconds(100))
         }
         let result = try? await page.callJavaScript(
-            "return window.mdEditorIsBlank ? window.mdEditorIsBlank() : false"
+            "return window.mdEditorIsBlank ? await window.mdEditorIsBlank() : false"
         )
         return result as? Bool == true
     }
@@ -418,6 +419,14 @@ final class BrowserTab: NSObject, Identifiable {
         guard let page, !page.isLoading else { return }
         _ = try? await page.callJavaScript(
             "return window.mdEditorRefreshProject ? window.mdEditorRefreshProject() : false"
+        )
+    }
+
+    /// Checks the linked file on disk when the tab/app becomes active again.
+    func checkDiskForChanges() async {
+        guard let page, !page.isLoading else { return }
+        _ = try? await page.callJavaScript(
+            "return window.mdEditorCheckDisk ? await window.mdEditorCheckDisk() : false"
         )
     }
 
@@ -513,6 +522,9 @@ final class BrowserTab: NSObject, Identifiable {
         }
         // Persist the caret before the page is torn down (the debounce timer may not have fired).
         _ = try? await page.callJavaScript("return window.mdEditorSaveCursor ? await window.mdEditorSaveCursor() : true")
+        _ = try? await page.callJavaScript(
+            "if (window.mdEditorDropHistory) window.mdEditorDropHistory(); return true"
+        )
         _ = try? await page.callJavaScript(
             """
             const suffix = '.' + tab;

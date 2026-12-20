@@ -76,6 +76,8 @@ struct Config {
     home: Option<String>,
     #[serde(default)]
     native_token: String,
+    #[serde(default)]
+    excluded_names: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -125,7 +127,7 @@ fn init_inner(config: &[u8]) -> c_int {
     else {
         return MD_ERR_INIT;
     };
-    let app = crate::router(crate::make_state(root, extra, cfg.native_token));
+    let app = crate::router(crate::make_state(root, extra, cfg.native_token, cfg.excluded_names));
     let _ = CORE.set(Core { rt, app });
     MD_OK
 }
@@ -351,23 +353,162 @@ mod tests {
     }
 
     #[test]
+    fn name_check_matches_the_page_rules() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("name-check-source.md");
+        std::fs::write(&f, "x").unwrap();
+        let existing = dir().join("name-check-existing.md");
+        std::fs::write(&existing, "x").unwrap();
+
+        let check = |base: &str, ext: &str| -> serde_json::Value {
+            let body = serde_json::json!({ "path": f, "base": base, "ext": ext }).to_string();
+            let (s, _, out) = call("POST", "/api/namecheck", &JSON, &body);
+            assert_eq!(s, 200, "{out}");
+            serde_json::from_str(&out).unwrap()
+        };
+
+        let illegal = "A file name cannot contain / \\ : * ? \" < > |";
+        let cases: [(&str, &str); 15] = [
+            ("", "Enter a file name"),
+            (".", "That name is not allowed"),
+            ("..", "That name is not allowed"),
+            ("a:b", illegal),
+            ("a/b", illegal),
+            ("a\\b", illegal),
+            ("a?b", illegal),
+            ("a*b", illegal),
+            ("a\"b", illegal),
+            ("a<b", illegal),
+            ("a>b", illegal),
+            ("a|b", illegal),
+            ("a\u{1}b", illegal),
+            ("a.", "A file name cannot end with a dot or space"),
+            ("a ", "A file name cannot end with a dot or space"),
+        ];
+        for (base, problem) in cases {
+            let v = check(base, "md");
+            assert_eq!(v["ok"], false, "{base:?}: {v}");
+            assert_eq!(v["problem"], problem, "{base:?}: {v}");
+        }
+
+        let long = "a".repeat(201);
+        let v = check(&long, "md");
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["problem"], "That name is too long");
+
+        // A valid name: `name` is base + "." + ext and `path` is the target in the source folder.
+        let v = check("fresh", "md");
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["problem"], "");
+        assert_eq!(v["name"], "fresh.md");
+        let want = dir().join("fresh.md");
+        assert_eq!(v["path"], want.to_string_lossy().as_ref());
+        assert_eq!(v["exists"], false);
+
+        // An existing file is reported without touching the disk.
+        let v = check("name-check-existing", "md");
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["exists"], true, "{v}");
+
+        // Tree rename: empty ext means base is already the full name.
+        let body = serde_json::json!({ "path": f, "base": "folder", "ext": "" }).to_string();
+        let (s, _, out) = call("POST", "/api/namecheck", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["name"], "folder");
+
+        // /api/rename now refuses a name Windows cannot create, with the same message.
+        let body = serde_json::json!({ "path": f, "newName": "a:b.md" }).to_string();
+        let (s, _, out) = call("POST", "/api/rename", &JSON, &body);
+        assert_eq!(s, 400, "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["error"], illegal);
+    }
+
+    #[test]
+    fn file_icons_batch_matches_single() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        // The batch route must return exactly what the single route returns, in order.
+        // Cover: a code file, a Markdown file, a directory, a path with a folder prefix,
+        // an empty name, and both themes.
+        let cases: [(&str, bool); 6] = [
+            ("main.rs", false),
+            ("README.md", false),
+            ("src", true),
+            ("src/Cargo.toml", false),
+            ("", false),
+            ("docs/", false),
+        ];
+        for dark in [true, false] {
+            let items: Vec<serde_json::Value> =
+                cases.iter().map(|(name, dir)| serde_json::json!({ "name": name, "dir": dir })).collect();
+            let body = serde_json::json!({ "dark": dark, "items": items }).to_string();
+            let (s, _, out) = call("POST", "/api/fileicons", &JSON, &body);
+            assert_eq!(s, 200, "{out}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            let icons = v["icons"].as_array().expect("icons array");
+            assert_eq!(icons.len(), cases.len(), "one answer per item");
+            for (i, (name, dir)) in cases.iter().enumerate() {
+                let one = serde_json::json!({ "name": name, "dark": dark, "dir": dir }).to_string();
+                let (s1, _, out1) = call("POST", "/api/fileicon", &JSON, &one);
+                assert_eq!(s1, 200, "{out1}");
+                let v1: serde_json::Value = serde_json::from_str(&out1).unwrap();
+                assert_eq!(icons[i]["glyph"], v1["glyph"], "glyph for {name:?} dark={dark}");
+                assert_eq!(icons[i]["color"], v1["color"], "color for {name:?} dark={dark}");
+            }
+        }
+        // Positional even when an item omits its fields, and the default theme is dark.
+        let body = serde_json::json!({ "items": [{}, { "name": "x.rs" }] }).to_string();
+        let (s, _, out) = call("POST", "/api/fileicons", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["icons"].as_array().unwrap().len(), 2);
+        // The cap is enforced so one huge level cannot make an unbounded answer.
+        let many = serde_json::json!({ "items": vec![serde_json::json!({ "name": "a.md" }); 4097] }).to_string();
+        assert_eq!(call("POST", "/api/fileicons", &JSON, &many).0, 413);
+        // Same guard as every other route.
+        assert_eq!(call("POST", "/api/fileicons", &[("Host", "app"), ("Content-Type", "application/json")], "{}").0, 403);
+    }
+
+    #[test]
     fn project_tree_rename_and_clone_draft() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();
         let proj = dir().join("project-tree-test");
         let sub = proj.join("sub");
+        let hidden = proj.join(".hidden");
         std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
         let a = proj.join("a.md");
         let b = sub.join("b.md");
         std::fs::write(&a, "# a\n").unwrap();
         std::fs::write(&b, "# b\n").unwrap();
+        std::fs::write(proj.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(hidden.join(".secret.md"), "# secret\n").unwrap();
 
-        // /api/ls lists folders and supported files with absolute paths.
+        // /api/ls lists folders (including dot-prefixed ones) and supported files with absolute paths.
         let body = serde_json::json!({ "dir": proj }).to_string();
         let (s, _, out) = call("POST", "/api/ls", &JSON, &body);
         assert_eq!(s, 200, "{out}");
         assert!(out.contains("\"name\":\"sub\"") && out.contains("\"name\":\"a.md\""), "{out}");
+        assert!(out.contains("\"name\":\".hidden\""), "{out}");
+        assert!(!out.contains("\"name\":\".env\""), "{out}");
         assert!(out.contains(&a.to_string_lossy().to_string()), "{out}");
+
+        // Global Exclude hides matching folder and file names from /api/ls.
+        let body = serde_json::json!({ "names": [".hidden", "a.md"] }).to_string();
+        let (s, _, out) = call("POST", "/api/exclude", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let body = serde_json::json!({ "dir": proj }).to_string();
+        let (s, _, out) = call("POST", "/api/ls", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        assert!(!out.contains("\"name\":\".hidden\"") && !out.contains("\"name\":\"a.md\""), "{out}");
+        assert!(out.contains("\"name\":\"sub\""), "{out}");
+        let body = serde_json::json!({ "names": [] }).to_string();
+        let (s, _, out) = call("POST", "/api/exclude", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
 
         // Real rename of a file: old path disappears, new path exists.
         let body = serde_json::json!({ "path": a, "newName": "renamed.md" }).to_string();
@@ -597,6 +738,57 @@ mod tests {
     }
 
     #[test]
+    fn open_reports_kind_without_approving_folders() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+
+        // a file -> { ok, kind: "file", path } and it becomes readable through /api/read
+        let outside_file = std::env::temp_dir().join(format!("md-editor-open-file-{}.md", std::process::id()));
+        std::fs::write(&outside_file, "# open\n").unwrap();
+        let body = serde_json::json!({ "path": outside_file }).to_string();
+        let (s, _, b) = call("POST", "/api/open", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["ok"], true, "{b}");
+        assert_eq!(v["kind"], "file", "{b}");
+        assert_eq!(v["path"], outside_file.to_string_lossy().as_ref(), "{b}");
+        let (s, _, b) = call("POST", "/api/read", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("# open"), "{b}");
+
+        // a folder -> { ok, kind: "dir" } and it is NOT approved (a later /api/read of a file
+        // inside it outside the root still fails with 403)
+        let outside_dir = std::env::temp_dir().join(format!("md-editor-open-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let inside = outside_dir.join("secret.md");
+        std::fs::write(&inside, "secret").unwrap();
+        let folder_body = serde_json::json!({ "path": outside_dir }).to_string();
+        let (s, _, b) = call("POST", "/api/open", &JSON, &folder_body);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["ok"], true, "{b}");
+        assert_eq!(v["kind"], "dir", "{b}");
+        assert_eq!(v["path"], outside_dir.to_string_lossy().as_ref(), "{b}");
+        let inside_body = serde_json::json!({ "path": inside }).to_string();
+        let (s, _, b) = call("POST", "/api/read", &JSON, &inside_body);
+        assert_eq!(s, 403, "{b}");
+        assert!(b.contains("\"outside\":true"), "{b}");
+
+        // an unsupported file type -> 400 "That file type is not supported"
+        let weird = dir().join("open-kind.weird");
+        std::fs::write(&weird, "x").unwrap();
+        let weird_body = serde_json::json!({ "path": weird }).to_string();
+        let (s, _, b) = call("POST", "/api/open", &JSON, &weird_body);
+        assert_eq!(s, 400, "{b}");
+        assert!(b.contains("That file type is not supported"), "{b}");
+
+        // a missing path -> 404
+        let missing = serde_json::json!({ "path": dir().join("open-kind-missing.md") }).to_string();
+        let (s, _, b) = call("POST", "/api/open", &JSON, &missing);
+        assert_eq!(s, 404, "{b}");
+    }
+
+    #[test]
     fn fileinfo_policy_and_reveal_refusals() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();
@@ -615,6 +807,35 @@ mod tests {
         let (s, _, b) = call("POST", "/api/fileinfo", &JSON, &outside);
         assert_eq!((s, b.contains("\"outside\":true")), (403, true), "{b}");
         assert_eq!(call("POST", "/api/reveal", &JSON, &outside).0, 403);
+    }
+
+    #[test]
+    fn link_open_anchors_references_and_rejections() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let text = "# Hello, **World**!\n\n## Section Two\n\n[ref][id]\n\n[id]: #section-two\n";
+        let render = serde_json::json!({ "text": text }).to_string();
+        let (s, _, b) = call("POST", "/api/render", &JSON, &render);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("<h1 id=\\\"hello-world\\\">"), "{b}");
+        assert!(b.contains("<h2 id=\\\"section-two\\\">"), "{b}");
+        // anchor lookup (text fallback when the tab has no session yet)
+        let body = serde_json::json!({ "href": "#section-two", "text": text }).to_string();
+        let (s, _, b) = call("POST", "/api/link/open", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"kind\":\"anchor\"") && b.contains("\"found\":true") && b.contains("\"slug\":\"section-two\""), "{b}");
+        // reference-style link resolves to the anchor definition
+        let body = serde_json::json!({ "ref": "id", "text": text }).to_string();
+        let (s, _, b) = call("POST", "/api/link/open", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"kind\":\"anchor\"") && b.contains("\"found\":true"), "{b}");
+        // unknown reference, dangerous scheme, missing local file
+        let body = serde_json::json!({ "ref": "nope", "text": text }).to_string();
+        assert_eq!(call("POST", "/api/link/open", &JSON, &body).0, 404);
+        let body = serde_json::json!({ "href": "javascript:alert(1)" }).to_string();
+        assert_eq!(call("POST", "/api/link/open", &JSON, &body).0, 400);
+        let body = serde_json::json!({ "href": "missing-file.md" }).to_string();
+        assert_eq!(call("POST", "/api/link/open", &JSON, &body).0, 404);
     }
 
     #[test]
@@ -709,6 +930,57 @@ mod tests {
         // a second burst composes onto the recovered rev
         doc_delta_ok("sess-1", 1, serde_json::json!([{ "from": 0, "to": 0, "insert": ">> " }]), 16);
         assert_eq!(doc_text_all("sess-1"), ">> hello world!\n");
+    }
+
+    #[test]
+    fn doc_baseline_reads_the_flushed_baseline_in_chunks() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("baseline.md");
+        let raw = format!("\u{feff}{}", "héllo wörld\r\n".repeat(400));
+        let expected = "héllo wörld\n".repeat(400);
+        std::fs::write(&f, raw).unwrap();
+        doc_open("baseline-1", Some(&f));
+
+        let read_baseline = |client: &str| -> String {
+            let mut out = String::new();
+            let mut offset = 0u64;
+            let mut chunks = 0;
+            loop {
+                let body = serde_json::json!({ "client": client, "offset": offset, "length": 4096 }).to_string();
+                let (s, _, b) = call("POST", "/api/doc/baseline", &JSON, &body);
+                assert_eq!(s, 200, "{b}");
+                let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+                out.push_str(v["content"].as_str().unwrap());
+                let next = v["next"].as_u64().unwrap();
+                let done = v["done"].as_bool().unwrap();
+                assert!(next > offset, "chunk made no progress: {v}");
+                offset = next;
+                chunks += 1;
+                if done {
+                    assert_eq!(offset as usize, out.len(), "{v}");
+                    break;
+                }
+                assert!(chunks < 100, "too many chunks");
+            }
+            assert!(chunks > 1, "expected multiple 4 KiB chunks");
+            out
+        };
+
+        // The baseline is the file text: LF-normalized, BOM stripped, read in chunks.
+        assert_eq!(read_baseline("baseline-1"), expected);
+
+        // After a delta the baseline is still the file, not the mirror.
+        let len16 = expected.encode_utf16().count();
+        doc_delta_ok("baseline-1", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "x" }]), len16 + 1);
+        assert_eq!(doc_text_all("baseline-1"), format!("x{expected}"));
+        assert_eq!(read_baseline("baseline-1"), expected);
+
+        // After a flush the baseline is the flushed text.
+        let body = serde_json::json!({ "client": "baseline-1", "path": f }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/flush", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(read_baseline("baseline-1"), format!("x{expected}"));
     }
 
     #[test]
@@ -844,6 +1116,168 @@ mod tests {
         let v = doc_open("ext-b", Some(&f2));
         assert_eq!(v["resumed"].as_bool(), Some(false), "{v}");
         assert_eq!(doc_text_all("ext-b"), "EXTERNAL CONTENT\n");
+    }
+
+    #[test]
+    fn doc_check_auto_reloads_clean_and_resolves_dirty() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        // clean: an external change is reloaded automatically
+        let f = dir().join("check-clean.md");
+        std::fs::write(&f, "v1\n").unwrap();
+        doc_open("check-clean", Some(&f));
+        std::fs::write(&f, "v2\n").unwrap();
+        let body = serde_json::json!({ "client": "check-clean" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/check", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!((v["changed"].as_bool(), v["dirty"].as_bool(), v["reloaded"].as_bool()), (Some(true), Some(false), Some(true)), "{v}");
+        assert_eq!(v["rev"].as_u64(), Some(0), "{v}");
+        assert_eq!(doc_text_all("check-clean"), "v2\n");
+        let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body);
+        assert_eq!((s, b.contains("\"dirty\":false")), (200, true), "{b}");
+        let (s, _, b) = call("POST", "/api/doc/check", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["changed"].as_bool(), Some(false), "{v}");
+
+        // dirty: check reports the conflict; accept-disk keeps the draft and lets Save overwrite
+        let f2 = dir().join("check-dirty.md");
+        std::fs::write(&f2, "v1\n").unwrap();
+        doc_open("check-dirty", Some(&f2));
+        doc_delta_ok("check-dirty", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "draft " }]), 9);
+        std::fs::write(&f2, "v2\n").unwrap();
+        let body2 = serde_json::json!({ "client": "check-dirty" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/check", &JSON, &body2);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!((v["changed"].as_bool(), v["dirty"].as_bool(), v["reloaded"].as_bool()), (Some(true), Some(true), Some(false)), "{v}");
+        assert_eq!(doc_text_all("check-dirty"), "draft v1\n");
+        let (s, _, b) = call("POST", "/api/doc/accept-disk", &JSON, &body2);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"dirty\":true"), "{b}");
+        let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body2);
+        assert_eq!((s, b.contains("\"dirty\":true")), (200, true), "{b}");
+        let (s, _, b) = call("POST", "/api/doc/flush", &JSON, &body2);
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "draft v1\n");
+
+        // dirty: discard reloads the disk copy and clears dirty
+        let f3 = dir().join("check-discard.md");
+        std::fs::write(&f3, "v1\n").unwrap();
+        doc_open("check-discard", Some(&f3));
+        doc_delta_ok("check-discard", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "draft " }]), 9);
+        std::fs::write(&f3, "v2\n").unwrap();
+        let body3 = serde_json::json!({ "client": "check-discard" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/reload", &JSON, &body3);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!((v["reloaded"].as_bool(), v["dirty"].as_bool()), (Some(true), Some(false)), "{v}");
+        assert_eq!(doc_text_all("check-discard"), "v2\n");
+        let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body3);
+        assert_eq!((s, b.contains("\"dirty\":false")), (200, true), "{b}");
+    }
+
+    #[test]
+    fn doc_open_reports_disk_changed_only_for_dirty_drafts() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        // dirty snapshot + external change: draft kept, diskChanged reported
+        let f = dir().join("open-changed-dirty.md");
+        std::fs::write(&f, "v1\n").unwrap();
+        doc_open("open-changed-dirty", Some(&f));
+        doc_delta_ok("open-changed-dirty", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "draft " }]), 9);
+        let body = serde_json::json!({ "client": "open-changed-dirty" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/snapshot", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        std::fs::write(&f, "v2\n").unwrap();
+        evict_session("open-changed-dirty");
+        let v = doc_open("open-changed-dirty", Some(&f));
+        assert_eq!((v["resumed"].as_bool(), v["dirty"].as_bool(), v["diskChanged"].as_bool()), (Some(true), Some(true), Some(true)), "{v}");
+        assert_eq!(doc_text_all("open-changed-dirty"), "draft v1\n");
+
+        // clean snapshot + external change: disk wins silently
+        let f2 = dir().join("open-changed-clean.md");
+        std::fs::write(&f2, "v1\n").unwrap();
+        doc_open("open-changed-clean", Some(&f2));
+        let body2 = serde_json::json!({ "client": "open-changed-clean" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/snapshot", &JSON, &body2);
+        assert_eq!(s, 200, "{b}");
+        std::fs::write(&f2, "v2\n").unwrap();
+        evict_session("open-changed-clean");
+        let v = doc_open("open-changed-clean", Some(&f2));
+        assert_eq!((v["resumed"].as_bool(), v["dirty"].as_bool(), v["diskChanged"].as_bool()), (Some(false), Some(false), Some(false)), "{v}");
+        assert_eq!(doc_text_all("open-changed-clean"), "v2\n");
+
+        // dirty snapshot + metadata-only touch (same bytes): no diskChanged
+        let f3 = dir().join("open-touched-dirty.md");
+        std::fs::write(&f3, "v1\n").unwrap();
+        doc_open("open-touched-dirty", Some(&f3));
+        doc_delta_ok("open-touched-dirty", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "draft " }]), 9);
+        let body3 = serde_json::json!({ "client": "open-touched-dirty" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/snapshot", &JSON, &body3);
+        assert_eq!(s, 200, "{b}");
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(&f3, "v1\n").unwrap();
+        evict_session("open-touched-dirty");
+        let v = doc_open("open-touched-dirty", Some(&f3));
+        assert_eq!((v["resumed"].as_bool(), v["dirty"].as_bool(), v["diskChanged"].as_bool()), (Some(true), Some(true), Some(false)), "{v}");
+        assert_eq!(doc_text_all("open-touched-dirty"), "draft v1\n");
+    }
+
+    #[test]
+    fn doc_history_roundtrip_and_cleanup() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let client = "history-1";
+        let payload = r#"{"session":"s","doc":"d","ready":true,"state":"{}"}"#;
+
+        // sethistory stores the payload; doc/open returns it.
+        let body = serde_json::json!({ "client": client, "json": payload }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/sethistory", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v = doc_open(client, None);
+        assert_eq!(v["history"].as_str(), Some(payload), "{v}");
+
+        // The cap is the page's UTF-16 length guard, not a UTF-8 byte count: a CJK payload over
+        // 2 MB of bytes but under 1.5M UTF-16 code units is still accepted.
+        let cjk = "字".repeat(700_000);
+        let body = serde_json::json!({ "client": client, "json": cjk }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/sethistory", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v = doc_open(client, None);
+        assert_eq!(v["history"].as_str().map(|h| h.chars().count()), Some(700_000), "{v}");
+
+        // An empty json removes it.
+        let body = serde_json::json!({ "client": client, "json": "" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/sethistory", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v = doc_open(client, None);
+        assert_eq!(v["history"], serde_json::Value::Null, "{v}");
+
+        // A payload above the cap is refused with 413 and leaves the stored file untouched.
+        let body = serde_json::json!({ "client": client, "json": payload }).to_string();
+        assert_eq!(call("POST", "/api/doc/sethistory", &JSON, &body).0, 200);
+        let big = "x".repeat(1_500_001);
+        let body = serde_json::json!({ "client": client, "json": big }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/sethistory", &JSON, &body);
+        assert_eq!(s, 413, "{b}");
+        let v = doc_open(client, None);
+        assert_eq!(v["history"].as_str(), Some(payload), "{v}");
+
+        // Invalid client ids are refused like the other document routes.
+        let body = serde_json::json!({ "client": "", "json": payload }).to_string();
+        assert_eq!(call("POST", "/api/doc/sethistory", &JSON, &body).0, 400);
+
+        // The 30-day GC also removes stale history files (not just journals).
+        let stale = crate::docsession::drafts_dir()
+            .join(format!("{}.history", crate::api::fnv1a_hex("history-stale")));
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(&stale, "old").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 3600);
+        std::fs::File::options().write(true).open(&stale).unwrap().set_modified(old).unwrap();
+        crate::docsession::gc_journals(&crate::docsession::journal_path("history-keep", None));
+        assert!(!stale.exists());
     }
 
     #[test]
@@ -990,6 +1424,41 @@ mod tests {
         let body = serde_json::json!({ "client": "views-1", "seq": 1 }).to_string();
         let (s, _, b) = call("POST", "/api/doc/render", &JSON, &body);
         assert_eq!((s, b.contains("\"stale\":true")), (200, true), "{b}");
+    }
+
+    #[test]
+    fn doc_blank_reports_whitespace_only_unlinked_drafts() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let blank = |client: &str| -> bool {
+            let body = serde_json::json!({ "client": client }).to_string();
+            let (s, _, b) = call("POST", "/api/doc/blank", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            serde_json::from_str::<serde_json::Value>(&b).unwrap()["blank"].as_bool().unwrap()
+        };
+
+        // a fresh unlinked draft is blank
+        doc_open("blank-1", None);
+        assert!(blank("blank-1"));
+
+        // text makes it non-blank
+        doc_delta_ok("blank-1", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "x" }]), 1);
+        assert!(!blank("blank-1"));
+
+        // whitespace-only text is blank again (JavaScript's whitespace set, not Rust's)
+        doc_delta_ok("blank-1", 1, serde_json::json!([{ "from": 0, "to": 1, "insert": " \n\t\u{a0}" }]), 4);
+        assert!(blank("blank-1"));
+
+        // a linked file is never blank, even when it is empty
+        let f = dir().join("blank-empty.md");
+        std::fs::write(&f, b"").unwrap();
+        doc_open("blank-2", Some(&f));
+        assert!(!blank("blank-2"));
+
+        // an unknown client answers 409, like every other /api/doc/* route
+        let body = serde_json::json!({ "client": "blank-nope" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/blank", &JSON, &body);
+        assert_eq!(s, 409, "{b}");
     }
 
     #[test]

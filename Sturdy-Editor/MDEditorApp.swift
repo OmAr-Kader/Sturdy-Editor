@@ -57,8 +57,10 @@ struct MDEditorApp: App {
         Self.enableTextServices()
         IconFont.register()
         shortcutMonitor.start()
+        let manager = SettingsManager()
+        ServerManager.shared.configureExcludedNames(manager.excludedNames)
+        self._manager = State(initialValue: manager)
         self._viewModel = State(initialValue: AppModel.shared.viewModel)
-        self._manager = State(initialValue: SettingsManager())
         UserDefaults.standard.set(
             false,
             forKey: "NSAutomaticQuoteSubstitutionEnabled"

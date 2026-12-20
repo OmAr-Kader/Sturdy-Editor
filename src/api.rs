@@ -7,7 +7,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
-use pulldown_cmark::{html, CodeBlockKind, Event, Options, Parser, Tag};
+use pulldown_cmark::{html, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -414,6 +414,75 @@ fn code_block_html(kind: &CodeBlockKind<'_>, text: &str) -> String {
     out
 }
 
+fn markdown_options() -> Options {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    options
+}
+
+/// Heading anchor slug, matching the preview's old JavaScript slugger:
+/// trim, lowercase, drop everything except letters/numbers/whitespace/hyphens, then collapse
+/// whitespace runs into single hyphens. Kept in Rust so anchor lookups never scan the DOM.
+fn heading_slug(text: &str) -> String {
+    let lower = text.trim().to_lowercase();
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in lower.chars() {
+        if ch.is_alphanumeric() || ch == '-' {
+            if pending_space && !out.is_empty() {
+                out.push('-');
+            }
+            pending_space = false;
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            pending_space = true;
+        }
+    }
+    out
+}
+
+/// Adds the computed `id` to every heading in a block's event stream. pulldown-cmark emits the
+/// heading start before its text, so headings are buffered until their matching end event.
+fn add_heading_ids(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
+    let mut out = Vec::with_capacity(events.len());
+    let mut i = 0;
+    while i < events.len() {
+        if let Event::Start(Tag::Heading { level, id, classes, attrs }) = &events[i] {
+            let level = *level;
+            let existing_id = id.clone();
+            let classes = classes.clone();
+            let attrs = attrs.clone();
+            let mut text = String::new();
+            let mut j = i + 1;
+            while j < events.len() {
+                match &events[j] {
+                    Event::End(TagEnd::Heading(_)) => break,
+                    Event::Text(t) | Event::Code(t) => text.push_str(t),
+                    Event::SoftBreak | Event::HardBreak => text.push(' '),
+                    _ => {}
+                }
+                j += 1;
+            }
+            let id = existing_id.or_else(|| Some(CowStr::from(heading_slug(&text))));
+            out.push(Event::Start(Tag::Heading { level, id, classes, attrs }));
+            if j < events.len() {
+                out.extend(events[i + 1..=j].iter().cloned());
+                i = j + 1;
+            } else {
+                out.extend(events[i + 1..].iter().cloned());
+                i = events.len();
+            }
+        } else {
+            out.push(events[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
 fn flush_block<'a>(cur: &mut Vec<Event<'a>>, out: &mut Vec<(String, String)>) {
     if cur.is_empty() {
         return;
@@ -429,7 +498,8 @@ fn flush_block<'a>(cur: &mut Vec<Event<'a>>, out: &mut Vec<(String, String)>) {
         code_block_html(kind, &text)
     } else {
         let mut s = String::new();
-        html::push_html(&mut s, cur.drain(..));
+        let events = add_heading_ids(cur.drain(..).collect());
+        html::push_html(&mut s, events.into_iter());
         s
     };
     cur.clear();
@@ -443,12 +513,7 @@ fn flush_block<'a>(cur: &mut Vec<Event<'a>>, out: &mut Vec<(String, String)>) {
 /// Splits the document into top-level blocks (paragraph, heading, list, code block, ...) and renders
 /// each one separately. Stable hashes let the page replace only the blocks that changed.
 fn render_blocks(text: &str) -> Vec<(String, String)> {
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_FOOTNOTES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
-    let parser = Parser::new_ext(text, options).filter(|event| {
+    let parser = Parser::new_ext(text, markdown_options()).filter(|event| {
         !matches!(event, pulldown_cmark::Event::Html(_) | pulldown_cmark::Event::InlineHtml(_))
     });
 
@@ -686,25 +751,64 @@ struct IconReq {
     dir: Option<bool>,
 }
 
-/// File-type icon for a tab or project tree: `{ glyph, color }`. `glyph` is a Nerd Font code point
-/// (the app bundles "Symbols Nerd Font Mono" to draw it); `color` is `#rrggbb`, picked for a dark
-/// or light theme. Pure lookup: it never touches the disk, so the name does not have to exist.
-pub async fn file_icon(State(_st): St, req: Request) -> Res {
-    let IconReq { name, dark, dir } = body(req).await?;
-    let raw = name.unwrap_or_default();
-    let trimmed = raw.trim();
-    let is_dir = dir.unwrap_or(false) || trimmed.ends_with('/') || trimmed.ends_with('\\');
+/// One icon lookup, shared by /api/fileicon and /api/fileicons. Pure in-memory lookup (no I/O).
+fn icon_for(name: &str, dark: bool, dir: bool) -> (String, String) {
+    let trimmed = name.trim();
+    let is_dir = dir || trimmed.ends_with('/') || trimmed.ends_with('\\');
     // keep only the last path component, so "dir/Cargo.toml" and "Cargo.toml" give the same icon
     let base = trimmed.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let base = if base.is_empty() { "untitled.md" } else { base };
-    let theme = if dark.unwrap_or(true) { devicons::Theme::Dark } else { devicons::Theme::Light };
+    let theme = if dark { devicons::Theme::Dark } else { devicons::Theme::Light };
     let icon = if is_dir {
         // devicons treats a trailing slash as a directory (and lets directory icons win over dots)
         devicons::icon_for_file(std::path::Path::new(&format!("{base}/")), &Some(theme))
     } else {
         devicons::icon_for_file(base, &Some(theme))
     };
-    ok(json!({ "glyph": icon.icon.to_string(), "color": icon.color }))
+    (icon.icon.to_string(), icon.color.to_string())
+}
+
+/// File-type icon for a tab or project tree: `{ glyph, color }`. `glyph` is a Nerd Font code point
+/// (the app bundles "Symbols Nerd Font Mono" to draw it); `color` is `#rrggbb`, picked for a dark
+/// or light theme. Pure lookup: it never touches the disk, so the name does not have to exist.
+pub async fn file_icon(State(_st): St, req: Request) -> Res {
+    let IconReq { name, dark, dir } = body(req).await?;
+    let (glyph, color) = icon_for(name.as_deref().unwrap_or(""), dark.unwrap_or(true), dir.unwrap_or(false));
+    ok(json!({ "glyph": glyph, "color": color }))
+}
+
+#[derive(Deserialize)]
+struct IconItem {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    dir: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct IconsReq {
+    #[serde(default)]
+    dark: Option<bool>,
+    #[serde(default)]
+    items: Vec<IconItem>,
+}
+
+/// Batch form of /api/fileicon: one request per directory level instead of one per row.
+/// The answer is positional — `icons[i]` belongs to `items[i]` — and always the same length.
+pub async fn file_icons(State(_st): St, req: Request) -> Res {
+    let IconsReq { dark, items } = body(req).await?;
+    if items.len() > 4096 {
+        return Err(ApiError::new(413, "Too many icons"));
+    }
+    let dark = dark.unwrap_or(true);
+    let icons: Vec<Value> = items
+        .into_iter()
+        .map(|it| {
+            let (glyph, color) = icon_for(it.name.as_deref().unwrap_or(""), dark, it.dir.unwrap_or(false));
+            json!({ "glyph": glyph, "color": color })
+        })
+        .collect();
+    ok(json!({ "icons": icons }))
 }
 
 fn last_file() -> PathBuf {
@@ -724,18 +828,24 @@ pub async fn open_file(State(st): St, req: Request) -> Res {
     let PathReq { path } = body(req).await?;
     let p = path.filter(|s| !s.trim().is_empty() && !s.contains('\0')).ok_or_else(|| ApiError::new(400, "Invalid path"))?;
     let abs = paths::resolve(&st.root, &p);
+    let meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
+
+    if meta.is_dir() {
+        // A folder is NOT approved here: that still requires the app's private dialog token
+        // (/api/project/open). This only tells the app which kind of path it was handed, so the
+        // shell never has to stat the filesystem itself.
+        return ok(json!({ "ok": true, "kind": "dir", "path": abs.to_string_lossy() }));
+    }
+    if !meta.is_file() {
+        return Err(ApiError::new(400, "That path is not a file"));
+    }
     if !has_allowed_ext(&abs) {
         return Err(ApiError::new(400, "That file type is not supported"));
-    }
-    match tokio::fs::metadata(&abs).await {
-        Ok(m) if m.is_file() => {}
-        Ok(_) => return Err(ApiError::new(400, "That path is not a file")),
-        Err(e) => return Err(io_err(e)),
     }
     approve(&st, abs.clone());
     *st.last_open.lock().unwrap() = Some(abs.clone());
     let _ = write_atomic(&last_file(), json!({ "path": abs.to_string_lossy() }).to_string().as_bytes());
-    ok(json!({ "ok": true, "path": abs.to_string_lossy() }))
+    ok(json!({ "ok": true, "kind": "file", "path": abs.to_string_lossy() }))
 }
 
 /// The page opened with ?open asks for the file handed over by the launcher. With several tabs
@@ -966,6 +1076,32 @@ struct LsReq {
     dir: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct ExcludeReq {
+    names: Option<Vec<String>>,
+}
+
+/// Replaces the Global Exclude list (folder/file names hidden from Folder Mode).
+pub async fn set_excluded(State(st): St, req: Request) -> Res {
+    let ExcludeReq { names } = body(req).await?;
+    let mut set = std::collections::HashSet::new();
+    for raw in names.unwrap_or_default() {
+        let name = raw.trim();
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+            continue;
+        }
+        set.insert(name.to_string());
+    }
+    let list = {
+        let mut guard = st.excluded.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = set;
+        let mut names: Vec<String> = guard.iter().cloned().collect();
+        names.sort();
+        names
+    };
+    ok(json!({ "names": list }))
+}
+
 pub async fn ls(State(st): St, req: Request) -> Res {
     let LsReq { dir } = body(req).await?;
     let dir = dir.filter(|d| !d.is_empty()).unwrap_or_else(|| ".".into());
@@ -974,17 +1110,18 @@ pub async fn ls(State(st): St, req: Request) -> Res {
     if !meta.is_dir() {
         return Err(ApiError::new(400, "That path is not a folder"));
     }
+    let excluded = st.excluded.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut entries: Vec<(bool, String)> = vec![]; // (is_dir, name)
     let mut rd = tokio::fs::read_dir(&abs).await.map_err(io_err)?;
     while let Some(ent) = rd.next_entry().await.map_err(io_err)? {
         let name = ent.file_name().to_string_lossy().into_owned();
         let Ok(ft) = ent.file_type().await else { continue };
-        if name.starts_with('.') || ft.is_symlink() {
+        if ft.is_symlink() || excluded.contains(&name) {
             continue;
         }
         if ft.is_dir() {
             entries.push((true, name));
-        } else if ft.is_file() && has_allowed_ext(std::path::Path::new(&name)) {
+        } else if ft.is_file() && !name.starts_with('.') && has_allowed_ext(std::path::Path::new(&name)) {
             entries.push((false, name));
         }
     }
@@ -1135,6 +1272,211 @@ pub async fn reveal(State(st): St, req: Request) -> Res {
     ok(json!({ "ok": true }))
 }
 
+/* ---------- Opening links from Edit / Compare / Preview ---------- */
+
+fn url_scheme(s: &str) -> Option<String> {
+    let idx = s.find(':')?;
+    if idx == 0 {
+        return None;
+    }
+    let scheme = &s[..idx];
+    let mut chars = scheme.chars();
+    if !chars.next()?.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        return None;
+    }
+    Some(scheme.to_ascii_lowercase())
+}
+
+/// Finds a heading whose slug matches `fragment`. Returns the slug and the heading's UTF-16
+/// offset (the same coordinate system as the editor caret / preview render window).
+fn find_heading(text: &str, fragment: &str) -> Option<(String, usize)> {
+    let decoded = percent_decode_str(fragment).decode_utf8_lossy();
+    let want = decoded.trim().to_lowercase();
+    if want.is_empty() {
+        return None;
+    }
+    let parser = Parser::new_ext(text, markdown_options()).into_offset_iter();
+    let mut in_heading = false;
+    let mut heading_text = String::new();
+    let mut heading_start = 0usize;
+    for (event, range) in parser {
+        match event {
+            Event::Start(Tag::Heading { .. }) => {
+                in_heading = true;
+                heading_text.clear();
+                heading_start = range.start;
+            }
+            Event::End(TagEnd::Heading(_)) if in_heading => {
+                let slug = heading_slug(&heading_text);
+                if slug == want {
+                    let offset = text.get(..heading_start).map(|s| s.encode_utf16().count()).unwrap_or(0);
+                    return Some((slug, offset));
+                }
+                in_heading = false;
+            }
+            Event::Text(t) | Event::Code(t) if in_heading => heading_text.push_str(&t),
+            Event::SoftBreak | Event::HardBreak if in_heading => heading_text.push(' '),
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn open_with_system<T: AsRef<std::ffi::OsStr>>(arg: T) -> Result<(), ApiError> {
+    let out = tokio::process::Command::new("/usr/bin/open")
+        .arg(arg)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(io_err)?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(ApiError::new(500, if msg.is_empty() { "The system could not open the link".to_string() } else { msg }));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+struct LinkOpenReq {
+    client: Option<String>,
+    href: Option<String>,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    text: Option<String>,
+}
+
+enum LinkResolved {
+    Anchor { found: bool, slug: String, offset: usize },
+    Target(String),
+}
+
+/// Resolves and opens a link target for Cmd+click in Edit/Compare and plain click in Preview.
+/// `href` is a Markdown destination/autolink; `ref` is a reference-style label resolved against
+/// the document's reference definitions. Fragments (`#heading`) are resolved to the heading slug
+/// and UTF-16 offset without touching the DOM; external URLs and local files are handed to macOS.
+pub async fn link_open(State(st): St, req: Request) -> Res {
+    let LinkOpenReq { client, href, reference, text } = body(req).await?;
+    let href_trim = href.unwrap_or_default().trim().to_string();
+    let reference = reference.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+    if reference.is_none() && href_trim.is_empty() {
+        return Err(ApiError::new(400, "Missing link"));
+    }
+    let needs_text = reference.is_some() || href_trim.starts_with('#');
+    let mut base_dir = st.root.clone();
+    let mut session_rope: Option<ropey::Rope> = None;
+    if let Some(c) = client.as_deref().filter(|c| valid_client(c)) {
+        if let Ok(sess) = session_of(&st, c) {
+            let state = sess.lock.lock().await;
+            if let Some(p) = state.path.as_ref() {
+                if let Some(parent) = p.parent() {
+                    base_dir = parent.to_path_buf();
+                }
+            }
+            if needs_text {
+                session_rope = Some(state.rope.clone());
+            }
+        }
+    }
+    let resolved = if needs_text {
+        let label = reference.clone();
+        let href_for_block = if reference.is_none() { Some(href_trim.clone()) } else { None };
+        let fallback_text = if session_rope.is_none() { text } else { None };
+        tokio::task::spawn_blocking(move || -> Result<LinkResolved, ApiError> {
+            let doc_text = match session_rope {
+                Some(rope) => rope.to_string(),
+                None => fallback_text.unwrap_or_default(),
+            };
+            let raw = if let Some(label) = label {
+                let parser = Parser::new_ext(&doc_text, markdown_options());
+                let normalized = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                parser
+                    .reference_definitions()
+                    .get(&normalized)
+                    .map(|d| d.dest.to_string())
+                    .ok_or_else(|| ApiError::new(404, "Link reference not found"))?
+            } else {
+                href_for_block.unwrap_or_default()
+            };
+            if raw.is_empty() {
+                return Err(ApiError::new(400, "Missing link"));
+            }
+            if let Some(fragment) = raw.strip_prefix('#') {
+                return Ok(match find_heading(&doc_text, fragment) {
+                    Some((slug, offset)) => LinkResolved::Anchor { found: true, slug, offset },
+                    None => LinkResolved::Anchor { found: false, slug: String::new(), offset: 0 },
+                });
+            }
+            Ok(LinkResolved::Target(raw))
+        })
+        .await
+        .map_err(|_| ApiError::new(500, "Link lookup failed"))??
+    } else {
+        LinkResolved::Target(href_trim.clone())
+    };
+    let raw = match resolved {
+        LinkResolved::Anchor { found, slug, offset } => {
+            return ok(if found {
+                json!({ "kind": "anchor", "found": true, "slug": slug, "offset": offset })
+            } else {
+                json!({ "kind": "anchor", "found": false })
+            });
+        }
+        LinkResolved::Target(raw) => raw,
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("//") {
+        let url = format!("https:{}", raw);
+        open_with_system(&url).await?;
+        return ok(json!({ "kind": "external", "url": url }));
+    }
+    if let Some(scheme) = url_scheme(&raw) {
+        match scheme.as_str() {
+            "http" | "https" | "mailto" | "tel" | "ftp" | "ftps" | "xmpp" => {
+                open_with_system(&raw).await?;
+                return ok(json!({ "kind": "external", "url": raw }));
+            }
+            "file" => { /* handled as a local path below */ }
+            "javascript" | "data" | "vbscript" | "blob" | "about" => {
+                return Err(ApiError::new(400, "Unsupported link"));
+            }
+            _ => { /* unknown scheme: fall through and try it as a local path */ }
+        }
+    } else if lower.starts_with("www.") {
+        let url = format!("https://{}", raw);
+        open_with_system(&url).await?;
+        return ok(json!({ "kind": "external", "url": url }));
+    } else if raw.contains('@') && !raw.contains('/') && !raw.contains('\\') && !raw.starts_with('.') {
+        let url = format!("mailto:{}", raw);
+        open_with_system(&url).await?;
+        return ok(json!({ "kind": "external", "url": url }));
+    }
+
+    let mut path_part = raw.as_str();
+    if lower.starts_with("file://") {
+        path_part = &raw[7..];
+        if let Some(rest) = path_part.strip_prefix("localhost") {
+            if rest.starts_with('/') {
+                path_part = rest;
+            }
+        }
+    }
+    let path_part = path_part.split(['#', '?']).next().unwrap_or("");
+    if path_part.is_empty() {
+        return Err(ApiError::new(400, "Missing file path"));
+    }
+    let decoded = percent_decode_str(path_part).decode_utf8_lossy().into_owned();
+    let abs = paths::resolve(&base_dir, &decoded);
+    let meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(ApiError::new(404, "File not found"));
+    }
+    open_with_system(&abs).await?;
+    ok(json!({ "kind": "local", "path": abs.to_string_lossy() }))
+}
+
 /// Registers a project folder chosen by the user in the app's native Open panel. Requires the
 /// native token (the page can never approve a folder by itself).
 pub async fn project_open(State(st): St, req: Request) -> Res {
@@ -1157,20 +1499,80 @@ struct RenameReq {
     new_name: Option<String>,
 }
 
-fn valid_entry_name(name: &str) -> Result<(), ApiError> {
-    if name.is_empty() || name == "." || name == ".." {
-        return Err(ApiError::new(400, "That name is not allowed"));
+/// Why a name is not usable, or None. The character set is the strict, cross-platform one: a name
+/// accepted here must be creatable on macOS, Linux and Windows. This is the single authority for
+/// the rename field, the project tree and /api/rename.
+fn name_chars_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("Enter a file name");
     }
-    if name.contains('/') || name.contains('\\') || name.contains('\0') || name.chars().any(|c| c.is_control()) {
-        return Err(ApiError::new(400, "A name cannot contain / \\ or control characters"));
+    if name == "." || name == ".." {
+        return Some("That name is not allowed");
+    }
+    if name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()) {
+        return Some("A file name cannot contain / \\ : * ? \" < > |");
     }
     if name.ends_with('.') || name.ends_with(' ') {
-        return Err(ApiError::new(400, "A name cannot end with a dot or space"));
+        return Some("A file name cannot end with a dot or space");
     }
-    if name.len() > 255 {
-        return Err(ApiError::new(400, "That name is too long"));
+    None
+}
+
+/// The part the user typed (no extension): the page has always capped this at 200 characters.
+fn base_problem(base: &str) -> Option<&'static str> {
+    name_chars_problem(base)
+        .or_else(|| (base.encode_utf16().count() > 200).then_some("That name is too long"))
+}
+
+/// A complete file name, as /api/rename receives it.
+fn full_name_problem(name: &str) -> Option<&'static str> {
+    name_chars_problem(name)
+        .or_else(|| (name.encode_utf16().count() > 255).then_some("That name is too long"))
+}
+
+fn valid_entry_name(name: &str) -> Result<(), ApiError> {
+    match full_name_problem(name) {
+        Some(problem) => Err(ApiError::new(400, problem)),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+struct NameCheckReq {
+    /// The existing file or folder whose folder is the target (the linked file, or the tree row).
+    path: Option<String>,
+    /// What the user typed, without the extension.
+    base: Option<String>,
+    /// The document extension, or empty when `base` is already a full name (project tree).
+    ext: Option<String>,
+}
+
+/// Answers the rename field and the project tree: is this name usable, what file would it create,
+/// and does that file already exist? One round trip replaces the page's own validation plus
+/// /api/pathexists.
+pub async fn name_check(State(st): St, req: Request) -> Res {
+    let NameCheckReq { path, base, ext } = body(req).await?;
+    let base = base.unwrap_or_default();
+    let ext = ext.unwrap_or_default();
+    if let Some(problem) = base_problem(&base) {
+        return ok(json!({ "ok": false, "problem": problem }));
+    }
+    let name = if ext.is_empty() { base.clone() } else { format!("{base}.{ext}") };
+    if let Some(problem) = full_name_problem(&name) {
+        return ok(json!({ "ok": false, "problem": problem }));
+    }
+    let abs = to_abs_any(&st, path)?;
+    let dir = abs.parent().ok_or_else(|| ApiError::new(400, "Cannot rename this folder"))?;
+    // `name` cannot contain a separator (checked above), so the join cannot escape the folder.
+    let target = dir.join(&name);
+    let exists = tokio::fs::symlink_metadata(&target).await.is_ok();
+    ok(json!({
+        "ok": true,
+        "problem": "",
+        "name": name,
+        "path": target.to_string_lossy(),
+        "exists": exists,
+    }))
 }
 
 /// True when `path` is `base` or lies inside it.
@@ -1541,6 +1943,43 @@ fn resync() -> Res {
     ok(json!({ "resync": true }))
 }
 
+fn history_path(client: &str) -> PathBuf {
+    docsession::drafts_dir().join(format!("{}.history", fnv1a_hex(client)))
+}
+
+#[derive(Deserialize, Default)]
+struct HistoryReq {
+    client: Option<String>,
+    json: Option<String>,
+}
+
+/// Stores (or, with an empty `json`, drops) this tab's cached undo history. The page builds the
+/// JSON; the helper only writes it, so the synchronous localStorage copy leaves the main thread.
+pub async fn doc_set_history(State(_st): St, req: Request) -> Res {
+    let HistoryReq { client, json } = body(req).await?;
+    let client = client
+        .filter(|c| valid_client(c))
+        .ok_or_else(|| ApiError::new(400, "Invalid client id"))?;
+    let path = history_path(&client);
+    let Some(json) = json.filter(|j| !j.is_empty()) else {
+        let _ = tokio::fs::remove_file(&path).await;
+        return ok(json!({ "ok": true }));
+    };
+    // Same guard as the page's own (UTF-16 code units, like JS string length): this is a
+    // convenience, never the document.
+    if json.encode_utf16().count() > 1_500_000 {
+        return Err(ApiError::new(413, "History too large"));
+    }
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(docsession::drafts_dir())?;
+        write_atomic(&path, json.as_bytes())
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "History write failed"))?
+    .map_err(io_err)?;
+    ok(json!({ "ok": true }))
+}
+
 #[derive(Deserialize, Default)]
 struct DocOpenReq {
     client: Option<String>,
@@ -1606,7 +2045,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
     // "Open in new tab": clone the source tab's live draft (or its journal) instead of starting
     // from disk, so unsaved edits follow the user into the new tab.
     if let Some(source) = clone_from.filter(|s| valid_client(s) && *s != client) {
-        let mut cloned: Option<(ropey::Rope, ropey::Rope, u64, bool, String, u64)> = None;
+        let mut cloned: Option<(ropey::Rope, ropey::Rope, u64, bool, String, u64, String)> = None;
         let src = st.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&source);
         if let Some(src_sess) = src {
             let state = src_sess.lock.lock().await;
@@ -1618,6 +2057,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
                     state.crlf,
                     state.base_mtime.clone(),
                     state.base_bytes,
+                    state.base_hash.clone(),
                 ));
             }
         }
@@ -1632,6 +2072,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
             .await
             .map_err(|_| ApiError::new(500, "Session recovery failed"))?;
             let baseline = file.as_ref().map(|(_, _, r, _)| r.clone()).unwrap_or_default();
+            let base_hash = docsession::rope_hash(&baseline);
             cloned = Some((
                 recovered.rope,
                 baseline,
@@ -1639,15 +2080,18 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
                 recovered.crlf,
                 file.as_ref().map(|(m, _, _, _)| m.clone()).unwrap_or_default(),
                 file.as_ref().map(|(_, b, _, _)| *b).unwrap_or(0),
+                base_hash,
             ));
         }
-        if let Some((rope, baseline_rope, rev, crlf, base_mtime, base_bytes)) = cloned {
+        if let Some((rope, baseline_rope, rev, crlf, base_mtime, base_bytes, base_hash)) = cloned {
             let journal = docsession::journal_path(&client, abs.as_deref());
             let journal2 = journal.clone();
             let client2 = client.clone();
             let abs3 = abs.clone();
             let rope2 = rope.clone();
+            let baseline2 = baseline_rope.clone();
             let mtime2 = base_mtime.clone();
+            let hash2 = base_hash.clone();
             tokio::task::spawn_blocking(move || {
                 docsession::journal_snapshot(
                     &journal2,
@@ -1655,9 +2099,11 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
                     abs3.as_deref(),
                     rev,
                     &rope2,
+                    &baseline2,
                     crlf,
                     &mtime2,
                     base_bytes,
+                    &hash2,
                 )
             })
             .await
@@ -1675,9 +2121,12 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
                     crlf,
                     base_mtime,
                     base_bytes,
+                    base_hash,
                 }),
             });
             st.sessions.lock().unwrap_or_else(|e| e.into_inner()).put(sess);
+            // Cached undo history from the last suspension (disposable; the page consumes it).
+            let history = tokio::fs::read_to_string(history_path(&client)).await.ok();
             return ok(json!({
                 "rev": rev,
                 "bytes": rope.len_bytes() as u64,
@@ -1690,8 +2139,10 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
                 "reason": reason,
                 "resumed": dirty,
                 "dirty": dirty,
+                "diskChanged": false,
                 "path": abs.as_ref().map(|p| rel(&st.root, p)).unwrap_or_default(),
                 "name": abs.as_ref().map(|p| file_name(p)).unwrap_or_default(),
+                "history": history,
             }));
         }
     }
@@ -1711,6 +2162,8 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
 
     let base_mtime = file.as_ref().map(|(m, _, _, _)| m.clone()).unwrap_or_default();
     let base_bytes = file.as_ref().map(|(_, b, _, _)| *b).unwrap_or(0);
+    let baseline_rope = file.as_ref().map(|(_, _, rope, _)| rope.clone()).unwrap_or_default();
+    let base_hash = docsession::rope_hash(&baseline_rope);
     let sess = Arc::new(docsession::DocSession {
         client: client.clone(),
         lock: tokio::sync::Mutex::new(docsession::SessionState {
@@ -1719,16 +2172,18 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
             rev: rec.rev,
             rope: rec.rope.clone(),
             // the flushed baseline: the file as it was opened, or the mirror at the last flush
-            baseline_rope: file.as_ref().map(|(_, _, rope, _)| rope.clone()).unwrap_or_default(),
+            baseline_rope: baseline_rope.clone(),
             crlf: rec.crlf,
             base_mtime: base_mtime.clone(),
             base_bytes,
+            base_hash,
         }),
     });
     st.sessions.lock().unwrap_or_else(|e| e.into_inner()).put(sess);
+    // Cached undo history from the last suspension (disposable; the page consumes it).
+    let history = tokio::fs::read_to_string(history_path(&client)).await.ok();
     // Content-compared, exactly like /api/doc/dirty and Compare: identical content is clean no
     // matter how many journal entries or external touches it took to get there.
-    let baseline_rope = file.as_ref().map(|(_, _, rope, _)| rope.clone()).unwrap_or_default();
     let dirty = rec.rope != baseline_rope;
     ok(json!({
         "rev": rec.rev,
@@ -1744,8 +2199,10 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
         "reason": reason,
         "resumed": rec.resumed,
         "dirty": dirty,
+        "diskChanged": rec.disk_changed,
         "path": abs.as_ref().map(|p| rel(&st.root, p)).unwrap_or_default(),
         "name": abs.as_ref().map(|p| file_name(p)).unwrap_or_default(),
+        "history": history,
     }))
 }
 
@@ -1776,8 +2233,8 @@ pub async fn doc_delta(State(st): St, req: Request) -> Res {
     }
     let new_rev = state.rev + 1;
     let rope = state.rope.clone();
-    let (path, journal, base_mtime, base_bytes, crlf) =
-        (state.path.clone(), state.journal.clone(), state.base_mtime.clone(), state.base_bytes, state.crlf);
+    let (path, journal, base_mtime, base_bytes, base_hash, crlf) =
+        (state.path.clone(), state.journal.clone(), state.base_mtime.clone(), state.base_bytes, state.base_hash.clone(), state.crlf);
 
     let client2 = sess.client.clone();
     let applied = tokio::task::spawn_blocking(move || -> std::io::Result<Result<ropey::Rope, ()>> {
@@ -1788,7 +2245,7 @@ pub async fn doc_delta(State(st): St, req: Request) -> Res {
         if rope.len_utf16_cu() != want_len {
             return Ok(Err(()));
         }
-        docsession::journal_entry(&journal, &client2, path.as_deref(), new_rev, &edits, &base_mtime, base_bytes, crlf)?;
+        docsession::journal_entry(&journal, &client2, path.as_deref(), new_rev, &edits, &base_mtime, base_bytes, &base_hash, crlf)?;
         Ok(Ok(rope))
     })
     .await
@@ -1800,6 +2257,20 @@ pub async fn doc_delta(State(st): St, req: Request) -> Res {
     state.rope = rope;
     state.rev = new_rev;
     ok(json!({ "rev": new_rev }))
+}
+
+/// One UTF-8 chunk of a rope, ending on a char boundary. `next` is the byte offset for the
+/// following request; `done` says the rope is exhausted.
+fn rope_chunk(rope: &ropey::Rope, offset: u64, length: usize) -> (String, u64, bool) {
+    let len = rope.len_bytes();
+    let offset = (offset as usize).min(len);
+    let mut end = (offset + length).min(len);
+    let start = rope.char_to_byte(rope.byte_to_char(end));
+    if start < end {
+        end = start;
+    }
+    let content = rope.get_byte_slice(offset..end).map(|s| s.to_string()).unwrap_or_default();
+    (content, end as u64, end >= len)
 }
 
 #[derive(Deserialize, Default)]
@@ -1820,20 +2291,32 @@ pub async fn doc_text(State(st): St, req: Request) -> Res {
     drop(state);
     let offset = offset.unwrap_or(0);
     let wanted = length.unwrap_or(1024 * 1024).clamp(4096, 1024 * 1024);
-    let out = tokio::task::spawn_blocking(move || {
-        let len = rope.len_bytes();
-        let offset = (offset as usize).min(len);
-        let mut end = (offset + wanted).min(len);
-        // end on a char boundary: byte_to_char rounds into the char, char_to_byte back to its start
-        let start = rope.char_to_byte(rope.byte_to_char(end));
-        if start < end {
-            end = start;
-        }
-        let content = rope.get_byte_slice(offset..end).map(|s| s.to_string()).unwrap_or_default();
-        (content, end as u64, end >= len)
-    })
-    .await
-    .map_err(|_| ApiError::new(500, "Read failed"))?;
+    let out = tokio::task::spawn_blocking(move || rope_chunk(&rope, offset, wanted))
+        .await
+        .map_err(|_| ApiError::new(500, "Read failed"))?;
+    ok(json!({ "content": out.0, "next": out.1, "done": out.2 }))
+}
+
+#[derive(Deserialize, Default)]
+struct DocBaselineReq {
+    client: Option<String>,
+    offset: Option<u64>,
+    length: Option<usize>,
+}
+
+/// Chunked read of the flushed baseline — the file as opened, or the mirror at the last flush.
+/// Compare's right pane uses this instead of re-reading the file and normalizing it in the page;
+/// it is by construction the same text /api/doc/diff compares against.
+pub async fn doc_baseline(State(st): St, req: Request) -> Res {
+    let DocBaselineReq { client, offset, length } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let rope = sess.lock.lock().await.baseline_rope.clone();
+    let offset = offset.unwrap_or(0);
+    let wanted = length.unwrap_or(1024 * 1024).clamp(4096, 1024 * 1024);
+    let out = tokio::task::spawn_blocking(move || rope_chunk(&rope, offset, wanted))
+        .await
+        .map_err(|_| ApiError::new(500, "Read failed"))?;
     ok(json!({ "content": out.0, "next": out.1, "done": out.2 }))
 }
 
@@ -1852,18 +2335,20 @@ pub async fn doc_snapshot(State(st): St, req: Request) -> Res {
         return resync();
     };
     let state = sess.lock.lock().await;
-    let (rev, rope, crlf, base_mtime, base_bytes, path, journal) = (
+    let (rev, rope, baseline, crlf, base_mtime, base_bytes, base_hash, path, journal) = (
         state.rev,
         state.rope.clone(),
+        state.baseline_rope.clone(),
         state.crlf,
         state.base_mtime.clone(),
         state.base_bytes,
+        state.base_hash.clone(),
         state.path.clone(),
         state.journal.clone(),
     );
     let client2 = sess.client.clone();
     tokio::task::spawn_blocking(move || {
-        docsession::journal_snapshot(&journal, &client2, path.as_deref(), rev, &rope, crlf, &base_mtime, base_bytes)
+        docsession::journal_snapshot(&journal, &client2, path.as_deref(), rev, &rope, &baseline, crlf, &base_mtime, base_bytes, &base_hash)
     })
     .await
     .map_err(|_| ApiError::new(500, "Snapshot failed"))?
@@ -1942,6 +2427,240 @@ pub async fn doc_dirty(State(st): St, req: Request) -> Res {
         .await
         .map_err(|_| ApiError::new(500, "Dirty check failed"))?;
     ok(json!({ "dirty": dirty }))
+}
+
+/* ---------- disk-change checks on tab/app resume ---------- */
+
+struct DiskFile {
+    rope: ropey::Rope,
+    crlf: bool,
+    mtime: String,
+    bytes: u64,
+    max_line: usize,
+    readonly: bool,
+    reason: String,
+    hash: String,
+}
+
+async fn read_disk_file(path: &std::path::Path) -> Result<DiskFile, ApiError> {
+    let meta = tokio::fs::metadata(path).await.map_err(io_err)?;
+    if !meta.is_file() {
+        return Err(ApiError::new(400, "That path is not a file"));
+    }
+    if meta.len() > docsession::OPEN_LIMIT {
+        return Err(ApiError::new(
+            413,
+            format!(
+                "This file is {} MB; the largest file that opens is {} MB",
+                meta.len() / (1024 * 1024),
+                docsession::OPEN_LIMIT / (1024 * 1024)
+            ),
+        ));
+    }
+    let raw = tokio::fs::read(path).await.map_err(io_err)?;
+    let mtime = mtime_tag(&meta);
+    let bytes = meta.len();
+    let (rope, crlf, max_line, readonly, reason, hash) = tokio::task::spawn_blocking(move || {
+        let problem = text_problem(&raw);
+        let crlf = raw.windows(2).any(|w| w == b"\r\n");
+        let text = docsession::normalize_text(&String::from_utf8_lossy(&raw));
+        let rope = ropey::Rope::from_str(&text);
+        let hash = docsession::rope_hash(&rope);
+        let max_line = max_line_len(&raw);
+        (rope, crlf, max_line, problem.is_some(), problem.unwrap_or("").to_string(), hash)
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Read failed"))?;
+    Ok(DiskFile { rope, crlf, mtime, bytes, max_line, readonly, reason, hash })
+}
+
+fn apply_disk_reload_state(state: &mut docsession::SessionState, disk: &DiskFile) {
+    state.rope = disk.rope.clone();
+    state.baseline_rope = disk.rope.clone();
+    state.rev = 0;
+    state.crlf = disk.crlf;
+    state.base_mtime = disk.mtime.clone();
+    state.base_bytes = disk.bytes;
+    state.base_hash = disk.hash.clone();
+}
+
+fn disk_reload_json(st: &AppState, path: &std::path::Path, disk: &DiskFile, changed: bool) -> Value {
+    json!({
+        "changed": changed,
+        "dirty": false,
+        "reloaded": true,
+        "rev": 0,
+        "bytes": disk.rope.len_bytes() as u64,
+        "len": disk.rope.len_utf16_cu(),
+        "file_bytes": disk.bytes,
+        "crlf": disk.crlf,
+        "mtime": disk.mtime,
+        "max_line": disk.max_line,
+        "readonly": disk.readonly,
+        "reason": disk.reason,
+        "resumed": false,
+        "path": rel(&st.root, path),
+        "name": file_name(path),
+    })
+}
+
+/// Called when a tab resumes (tab switch, app activation, boot). Compares the linked file on
+/// disk with the session's flushed baseline. A clean session is reloaded from disk silently; a
+/// dirty session is left untouched and reported so the page can ask the user what to do.
+pub async fn doc_check(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let mut state = sess.lock.lock().await;
+    let Some(path) = state.path.clone() else {
+        let dirty = state.rope != state.baseline_rope;
+        return ok(json!({ "changed": false, "dirty": dirty }));
+    };
+    let meta = tokio::fs::metadata(&path).await.map_err(io_err)?;
+    if !meta.is_file() {
+        return Err(ApiError::new(400, "That path is not a file"));
+    }
+    let mtime = mtime_tag(&meta);
+    let size = meta.len();
+    if !state.base_mtime.is_empty() && mtime == state.base_mtime && size == state.base_bytes {
+        let dirty = state.rope != state.baseline_rope;
+        return ok(json!({ "changed": false, "dirty": dirty, "mtime": mtime }));
+    }
+    let disk = read_disk_file(&path).await?;
+    if disk.rope == state.baseline_rope {
+        // Metadata moved (e.g. a touch) but the content is still the baseline.
+        state.base_mtime = disk.mtime.clone();
+        state.base_bytes = disk.bytes;
+        state.base_hash = disk.hash.clone();
+        if state.rope == state.baseline_rope {
+            state.crlf = disk.crlf;
+        }
+        let dirty = state.rope != state.baseline_rope;
+        return ok(json!({ "changed": false, "dirty": dirty, "mtime": disk.mtime }));
+    }
+    let dirty = state.rope != state.baseline_rope;
+    if !dirty {
+        apply_disk_reload_state(&mut state, &disk);
+        let _ = tokio::fs::remove_file(&state.journal).await;
+        return ok(disk_reload_json(&st, &path, &disk, true));
+    }
+    if state.rope == disk.rope {
+        // The external write produced exactly the draft: adopt it as the new baseline, clean.
+        state.baseline_rope = disk.rope.clone();
+        state.crlf = disk.crlf;
+        state.base_mtime = disk.mtime.clone();
+        state.base_bytes = disk.bytes;
+        state.base_hash = disk.hash.clone();
+        let _ = tokio::fs::remove_file(&state.journal).await;
+        return ok(json!({
+            "changed": true,
+            "dirty": false,
+            "reloaded": false,
+            "clean": true,
+            "mtime": disk.mtime,
+        }));
+    }
+    ok(json!({
+        "changed": true,
+        "dirty": true,
+        "reloaded": false,
+        "mtime": disk.mtime,
+    }))
+}
+
+/// User chose "Discard changes and reload": replace the mirror and baseline with the disk file
+/// and drop the journal, keeping the tab linked to the same path.
+pub async fn doc_reload(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let mut state = sess.lock.lock().await;
+    let path = state
+        .path
+        .clone()
+        .ok_or_else(|| ApiError::new(409, "This document is not linked to a file"))?;
+    let disk = read_disk_file(&path).await?;
+    apply_disk_reload_state(&mut state, &disk);
+    let _ = tokio::fs::remove_file(&state.journal).await;
+    ok(disk_reload_json(&st, &path, &disk, true))
+}
+
+/// User chose "Continue with overwrite": keep the unsaved draft and mark it dirty, but move the
+/// session's flushed baseline to the disk file so the next Save overwrites it without asking
+/// again. The journal is rewritten with the new baseline + a snapshot of the draft.
+pub async fn doc_accept_disk(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let mut state = sess.lock.lock().await;
+    let path = state
+        .path
+        .clone()
+        .ok_or_else(|| ApiError::new(409, "This document is not linked to a file"))?;
+    let disk = read_disk_file(&path).await?;
+    state.baseline_rope = disk.rope.clone();
+    state.base_mtime = disk.mtime.clone();
+    state.base_bytes = disk.bytes;
+    state.base_hash = disk.hash.clone();
+    let (rev, rope, baseline, crlf, journal, base_mtime, base_bytes, base_hash) = (
+        state.rev,
+        state.rope.clone(),
+        state.baseline_rope.clone(),
+        state.crlf,
+        state.journal.clone(),
+        state.base_mtime.clone(),
+        state.base_bytes,
+        state.base_hash.clone(),
+    );
+    let client2 = sess.client.clone();
+    let path2 = path.clone();
+    tokio::task::spawn_blocking(move || {
+        docsession::journal_snapshot(
+            &journal,
+            &client2,
+            Some(path2.as_path()),
+            rev,
+            &rope,
+            &baseline,
+            crlf,
+            &base_mtime,
+            base_bytes,
+            &base_hash,
+        )
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Snapshot failed"))?
+    .map_err(io_err)?;
+    let dirty = state.rope != state.baseline_rope;
+    ok(json!({
+        "ok": true,
+        "dirty": dirty,
+        "mtime": disk.mtime,
+        "bytes": disk.bytes,
+        "readonly": disk.readonly,
+        "reason": disk.reason,
+    }))
+}
+
+/// True when this tab's mirror is an untouched new document: no file linked and nothing but
+/// whitespace in the rope. The page keeps the "unsaved changes" flag; this is the content test.
+/// `chars().all(..)` short-circuits at the first non-whitespace character, so a normal document
+/// answers after one character.
+pub async fn doc_blank(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let state = sess.lock.lock().await;
+    let linked = state.path.is_some();
+    let rope = state.rope.clone();
+    drop(state);
+    if linked {
+        return ok(json!({ "blank": false }));
+    }
+    let blank = tokio::task::spawn_blocking(move || rope.chars().all(crate::highlight::js_space))
+        .await
+        .map_err(|_| ApiError::new(500, "Blank check failed"))?;
+    ok(json!({ "blank": blank }))
 }
 
 #[derive(Deserialize, Default)]
@@ -2066,16 +2785,20 @@ pub async fn doc_flush(State(st): St, req: Request) -> Res {
     }
     let (rope, crlf, rev, journal) = (state.rope.clone(), state.crlf, state.rev, state.journal.clone());
     let rope_at_rev = rope.clone();
-    let bytes = tokio::task::spawn_blocking(move || docsession::rope_to_bytes(&rope, crlf))
-        .await
-        .map_err(|_| ApiError::new(500, "Flush failed"))?;
+    let rope_for_hash = rope_at_rev.clone();
+    let (bytes, base_hash) = tokio::task::spawn_blocking(move || {
+        (docsession::rope_to_bytes(&rope, crlf), docsession::rope_hash(&rope_for_hash))
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Flush failed"))?;
     let (path_shown, bytes_written, mtime) = save_bytes(&st, path.clone(), bytes, false, false).await?;
 
     // rotate the journal to a flush marker and bring the session's flushed baseline in step
     let client2 = sess.client.clone();
     let mtime_for_journal = mtime.clone();
+    let hash_for_journal = base_hash.clone();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        docsession::journal_flush_marker(&journal, &client2, Some(path.as_path()), rev, &mtime_for_journal, bytes_written, crlf)
+        docsession::journal_flush_marker(&journal, &client2, Some(path.as_path()), rev, &mtime_for_journal, bytes_written, &hash_for_journal, crlf)
     })
     .await
     .map_err(|_| ApiError::new(500, "Flush failed"))?
@@ -2084,6 +2807,7 @@ pub async fn doc_flush(State(st): St, req: Request) -> Res {
     state.baseline_rope = rope_at_rev;
     state.base_mtime = mtime.clone();
     state.base_bytes = bytes_written;
+    state.base_hash = base_hash;
     ok(json!({ "ok": true, "path": path_shown, "bytes": bytes_written, "mtime": mtime }))
 }
 
@@ -2098,9 +2822,12 @@ pub async fn doc_saveas(State(st): St, req: Request) -> Res {
 
     let (rope, crlf, rev) = (state.rope.clone(), state.crlf, state.rev);
     let rope_at_rev = rope.clone();
-    let bytes = tokio::task::spawn_blocking(move || docsession::rope_to_bytes(&rope, crlf))
-        .await
-        .map_err(|_| ApiError::new(500, "Save failed"))?;
+    let rope_for_hash = rope_at_rev.clone();
+    let (bytes, base_hash) = tokio::task::spawn_blocking(move || {
+        (docsession::rope_to_bytes(&rope, crlf), docsession::rope_hash(&rope_for_hash))
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Save failed"))?;
     let (path_shown, bytes_written, mtime) = save_bytes(&st, abs.clone(), bytes, true, overwrite.unwrap_or(false)).await?;
 
     // re-key: the journal moves to the new path; the old one is spent
@@ -2109,8 +2836,9 @@ pub async fn doc_saveas(State(st): St, req: Request) -> Res {
     let new_journal = docsession::journal_path(&client2, Some(&abs));
     let abs_for_state = abs.clone();
     let mtime_for_journal = mtime.clone();
+    let hash_for_journal = base_hash.clone();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        docsession::journal_flush_marker(&new_journal, &client2, Some(abs.as_path()), rev, &mtime_for_journal, bytes_written, crlf)?;
+        docsession::journal_flush_marker(&new_journal, &client2, Some(abs.as_path()), rev, &mtime_for_journal, bytes_written, &hash_for_journal, crlf)?;
         let _ = std::fs::remove_file(&old_journal);
         Ok(())
     })
@@ -2122,6 +2850,7 @@ pub async fn doc_saveas(State(st): St, req: Request) -> Res {
     state.baseline_rope = rope_at_rev;
     state.base_mtime = mtime.clone();
     state.base_bytes = bytes_written;
+    state.base_hash = base_hash;
     ok(json!({ "ok": true, "path": path_shown, "bytes": bytes_written, "mtime": mtime }))
 }
 

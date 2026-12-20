@@ -43,10 +43,15 @@ final class AppSettings {
     /// Raw value of `AppTheme`; defaults to `system`.
     var theme: String = AppTheme.system.rawValue
 
+    /// Newline-separated folder/file names hidden from Folder Mode everywhere (Global Exclude).
+    var excludedNames: String = ""
+
     init(maxLoadedTabs: Int = AppSettings.defaultMaxLoadedTabs,
-         theme: String = AppTheme.system.rawValue) {
+         theme: String = AppTheme.system.rawValue,
+         excludedNames: String = "") {
         self.maxLoadedTabs = maxLoadedTabs
         self.theme = theme
+        self.excludedNames = excludedNames
     }
 }
 
@@ -116,6 +121,34 @@ final class SettingsManager {
             try? context.save()
             NSApplication.shared.appearance = newValue.appearance
         }
+    }
+
+    /// Global Exclude: folder/file names hidden from Folder Mode everywhere.
+    var excludedNames: [String] {
+        get { Self.parseExcludedNames(settings.excludedNames) }
+        set {
+            let cleaned = Self.normalizeExcludedNames(newValue)
+            let raw = cleaned.joined(separator: "\n")
+            guard settings.excludedNames != raw else { return }
+            settings.excludedNames = raw
+            try? context.save()
+        }
+    }
+
+    static func normalizeExcludedNames(_ names: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in names {
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name != ".", name != "..",
+                  !name.contains("/"), !name.contains("\\") else { continue }
+            if seen.insert(name).inserted { out.append(name) }
+        }
+        return out
+    }
+
+    private static func parseExcludedNames(_ raw: String) -> [String] {
+        normalizeExcludedNames(raw.split(whereSeparator: { $0.isNewline }).map(String.init))
     }
 
     static func clamp(_ value: Int) -> Int {
