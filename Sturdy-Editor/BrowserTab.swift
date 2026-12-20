@@ -522,6 +522,9 @@ final class BrowserTab: NSObject, Identifiable {
         // Persist the caret before the page is torn down (the debounce timer may not have fired).
         _ = try? await page.callJavaScript("return window.mdEditorSaveCursor ? await window.mdEditorSaveCursor() : true")
         _ = try? await page.callJavaScript(
+            "if (window.mdEditorDropHistory) window.mdEditorDropHistory(); return true"
+        )
+        _ = try? await page.callJavaScript(
             """
             const suffix = '.' + tab;
             for (const k of Object.keys(localStorage)) { if (k.endsWith(suffix)) localStorage.removeItem(k); }

@@ -100,6 +100,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/api/doc/flush", post(api::doc_flush))
         .route("/api/doc/saveas", post(api::doc_saveas))
         .route("/api/doc/snapshot", post(api::doc_snapshot))
+        .route("/api/doc/sethistory", post(api::doc_set_history))
         .route("/api/doc/close", post(api::doc_close))
         .route_layer(axum::middleware::from_fn(api::guard_mw));
     Router::new()

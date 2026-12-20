@@ -1029,6 +1029,61 @@ mod tests {
     }
 
     #[test]
+    fn doc_history_roundtrip_and_cleanup() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let client = "history-1";
+        let payload = r#"{"session":"s","doc":"d","ready":true,"state":"{}"}"#;
+
+        // sethistory stores the payload; doc/open returns it.
+        let body = serde_json::json!({ "client": client, "json": payload }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/sethistory", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v = doc_open(client, None);
+        assert_eq!(v["history"].as_str(), Some(payload), "{v}");
+
+        // The cap is the page's UTF-16 length guard, not a UTF-8 byte count: a CJK payload over
+        // 2 MB of bytes but under 1.5M UTF-16 code units is still accepted.
+        let cjk = "字".repeat(700_000);
+        let body = serde_json::json!({ "client": client, "json": cjk }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/sethistory", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v = doc_open(client, None);
+        assert_eq!(v["history"].as_str().map(|h| h.chars().count()), Some(700_000), "{v}");
+
+        // An empty json removes it.
+        let body = serde_json::json!({ "client": client, "json": "" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/sethistory", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v = doc_open(client, None);
+        assert_eq!(v["history"], serde_json::Value::Null, "{v}");
+
+        // A payload above the cap is refused with 413 and leaves the stored file untouched.
+        let body = serde_json::json!({ "client": client, "json": payload }).to_string();
+        assert_eq!(call("POST", "/api/doc/sethistory", &JSON, &body).0, 200);
+        let big = "x".repeat(1_500_001);
+        let body = serde_json::json!({ "client": client, "json": big }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/sethistory", &JSON, &body);
+        assert_eq!(s, 413, "{b}");
+        let v = doc_open(client, None);
+        assert_eq!(v["history"].as_str(), Some(payload), "{v}");
+
+        // Invalid client ids are refused like the other document routes.
+        let body = serde_json::json!({ "client": "", "json": payload }).to_string();
+        assert_eq!(call("POST", "/api/doc/sethistory", &JSON, &body).0, 400);
+
+        // The 30-day GC also removes stale history files (not just journals).
+        let stale = crate::docsession::drafts_dir()
+            .join(format!("{}.history", crate::api::fnv1a_hex("history-stale")));
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(&stale, "old").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 3600);
+        std::fs::File::options().write(true).open(&stale).unwrap().set_modified(old).unwrap();
+        crate::docsession::gc_journals(&crate::docsession::journal_path("history-keep", None));
+        assert!(!stale.exists());
+    }
+
+    #[test]
     fn doc_session_reopen_identical_content_is_clean_after_external_touch() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();

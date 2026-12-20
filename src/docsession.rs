@@ -716,10 +716,11 @@ pub fn gc_journals(keep: &Path) {
     let cutoff = SystemTime::now().checked_sub(JOURNAL_MAX_AGE).unwrap_or(SystemTime::UNIX_EPOCH);
     for e in rd.flatten() {
         let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("journal") {
+        let ext = p.extension().and_then(|x| x.to_str());
+        if ext != Some("journal") && ext != Some("history") {
             continue;
         }
-        if p == keep {
+        if ext == Some("journal") && p == keep {
             continue;
         }
         if let Ok(m) = e.metadata() {

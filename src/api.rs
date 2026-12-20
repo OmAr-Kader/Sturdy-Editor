@@ -1850,6 +1850,43 @@ fn resync() -> Res {
     ok(json!({ "resync": true }))
 }
 
+fn history_path(client: &str) -> PathBuf {
+    docsession::drafts_dir().join(format!("{}.history", fnv1a_hex(client)))
+}
+
+#[derive(Deserialize, Default)]
+struct HistoryReq {
+    client: Option<String>,
+    json: Option<String>,
+}
+
+/// Stores (or, with an empty `json`, drops) this tab's cached undo history. The page builds the
+/// JSON; the helper only writes it, so the synchronous localStorage copy leaves the main thread.
+pub async fn doc_set_history(State(_st): St, req: Request) -> Res {
+    let HistoryReq { client, json } = body(req).await?;
+    let client = client
+        .filter(|c| valid_client(c))
+        .ok_or_else(|| ApiError::new(400, "Invalid client id"))?;
+    let path = history_path(&client);
+    let Some(json) = json.filter(|j| !j.is_empty()) else {
+        let _ = tokio::fs::remove_file(&path).await;
+        return ok(json!({ "ok": true }));
+    };
+    // Same guard as the page's own (UTF-16 code units, like JS string length): this is a
+    // convenience, never the document.
+    if json.encode_utf16().count() > 1_500_000 {
+        return Err(ApiError::new(413, "History too large"));
+    }
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(docsession::drafts_dir())?;
+        write_atomic(&path, json.as_bytes())
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "History write failed"))?
+    .map_err(io_err)?;
+    ok(json!({ "ok": true }))
+}
+
 #[derive(Deserialize, Default)]
 struct DocOpenReq {
     client: Option<String>,
@@ -1995,6 +2032,8 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
                 }),
             });
             st.sessions.lock().unwrap_or_else(|e| e.into_inner()).put(sess);
+            // Cached undo history from the last suspension (disposable; the page consumes it).
+            let history = tokio::fs::read_to_string(history_path(&client)).await.ok();
             return ok(json!({
                 "rev": rev,
                 "bytes": rope.len_bytes() as u64,
@@ -2010,6 +2049,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
                 "diskChanged": false,
                 "path": abs.as_ref().map(|p| rel(&st.root, p)).unwrap_or_default(),
                 "name": abs.as_ref().map(|p| file_name(p)).unwrap_or_default(),
+                "history": history,
             }));
         }
     }
@@ -2047,6 +2087,8 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
         }),
     });
     st.sessions.lock().unwrap_or_else(|e| e.into_inner()).put(sess);
+    // Cached undo history from the last suspension (disposable; the page consumes it).
+    let history = tokio::fs::read_to_string(history_path(&client)).await.ok();
     // Content-compared, exactly like /api/doc/dirty and Compare: identical content is clean no
     // matter how many journal entries or external touches it took to get there.
     let dirty = rec.rope != baseline_rope;
@@ -2067,6 +2109,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
         "diskChanged": rec.disk_changed,
         "path": abs.as_ref().map(|p| rel(&st.root, p)).unwrap_or_default(),
         "name": abs.as_ref().map(|p| file_name(p)).unwrap_or_default(),
+        "history": history,
     }))
 }
 

@@ -80,8 +80,7 @@ window.mdEditorFlush = async () => {
     store.set(KEYS.docOf, linkId());
   }
   if (docReady) store.set(KEYS.name, nameInput.value);
-  saveHistoryState();
-  await saveCursorNow();
+  await Promise.all([saveHistoryState(), saveCursorNow()]);
   return true;
 };
 
@@ -157,30 +156,56 @@ function saveHistoryState() {
   if (ed && ed.view.state.doc.length >= BIG_LIMIT) return;
   try {
     const state = ed ? ed.getStateJSON() : null;
-    if (!state) { store.set(KEYS.state, ''); return; }
+    if (!state) return dropHistoryState();
     const payload = JSON.stringify({ session: SESSION, doc: docIdentity(), ready: true, state });
     // Undo history is a convenience; never let it crowd out the small critical keys in quota.
-    if (payload.length > 1500000 || !store.set(KEYS.state, payload)) store.set(KEYS.state, '');
+    if (payload.length > 1500000) return dropHistoryState();
+    if (serverMode() && docSession) {
+      // The helper writes it next to the journal: no synchronous localStorage copy on the main
+      // thread. keepalive lets the request finish while the page is being torn down.
+      store.set(KEYS.state, '');   // an older localStorage copy must not win on the next boot
+      return fetch('/api/doc/sethistory', {
+        method: 'POST',
+        headers: DELTA_HEADERS,
+        body: JSON.stringify({ client: clientId(), json: payload }),
+        keepalive: true,
+      }).catch(() => {});
+    }
+    store.set(KEYS.state, payload);
   } catch (err) {
     console.error('Could not cache the editor history:', err);
   }
 }
 
-function restoreHistoryState() {
+function dropHistoryState() {
+  store.set(KEYS.state, '');
+  if (serverMode() && docSession) {
+    return fetch('/api/doc/sethistory', {
+      method: 'POST',
+      headers: DELTA_HEADERS,
+      body: JSON.stringify({ client: clientId(), json: '' }),
+      keepalive: true,
+    }).catch(() => {});
+  }
+}
+window.mdEditorDropHistory = () => { dropHistoryState(); return true; };
+
+async function restoreHistoryState(opened) {
+  let raw = store.get(KEYS.state);
+  if (!raw && opened && typeof opened.history === 'string') raw = opened.history;
+  if (!raw) return false;
   try {
-    const raw = store.get(KEYS.state);
-    if (!raw) return false;
     const saved = JSON.parse(raw);
     if (!saved || saved.session !== SESSION || saved.ready !== true ||
         saved.doc !== docIdentity() || !saved.state) {
-      store.set(KEYS.state, '');
+      await dropHistoryState();
       return false;
     }
     ed.setStateJSON(saved.state);
-    store.set(KEYS.state, '');              // one-shot: the live editor is authoritative after this
+    await dropHistoryState();               // one-shot: the live editor is authoritative after this
     return true;
   } catch (err) {
-    store.set(KEYS.state, '');
+    await dropHistoryState();
     console.error('Could not restore the editor history:', err);
     return false;
   }
@@ -289,7 +314,7 @@ async function restoreSessionDraft() {
   }
   // Undo history cached at suspension (same app launch only). If it is newer than the journal
   // (a delta raced the suspension), the page doc wins and the next delta says so wholesale.
-  if (restoreHistoryState() && mirrorText !== null && ed.view.state.doc.toString() !== mirrorText) {
+  if (await restoreHistoryState(r) && mirrorText !== null && ed.view.state.doc.toString() !== mirrorText) {
     deltaBaseUnknown = true;
     dirty = true;
     showLink();
