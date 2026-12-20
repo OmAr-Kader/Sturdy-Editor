@@ -98,3 +98,5 @@ node_modules
 codemirror6/vendor/codemirror6.js
 codemirror6/vendor/cm-diff-worker.js
 examples
+Sturdy-Editor.dmg
+build_dmg.sh

@@ -2,6 +2,20 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>SUPublicEDKey</key>
+    <string>F6HrQhpuE89pPMAkG87KUKduK9I9s2Qc2CyplqkPiUs=</string>
+	<key>SUFeedURL</key>
+	<string>https://gist.githubusercontent.com/OmAr-Kader/f94d2b816e3163ff04f966e4496f027e/raw/appcast.xml</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Sturdy Editor opens and saves the text files you choose in your Desktop folder.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Sturdy Editor opens and saves the text files you choose in your Documents folder.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Sturdy Editor opens and saves the text files you choose in your Downloads folder.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Sturdy Editor opens and saves files on external drives you choose.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Sturdy Editor opens and saves files on network volumes you choose.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -79,6 +93,45 @@
 				<string>diff</string>
 				<string>patch</string>
 				<string>log</string>
+				<string>json5</string>
+				<string>webmanifest</string>
+				<string>scss</string>
+				<string>sass</string>
+				<string>less</string>
+				<string>md</string>
+				<string>markdown</string>
+				<string>mdx</string>
+				<string>cpp</string>
+				<string>cc</string>
+				<string>cxx</string>
+				<string>hpp</string>
+				<string>hh</string>
+				<string>hxx</string>
+				<string>plist</string>
+				<string>xsd</string>
+				<string>xsl</string>
+				<string>xib</string>
+				<string>storyboard</string>
+				<string>php</string>
+				<string>cs</string>
+				<string>scala</string>
+				<string>m</string>
+				<string>mm</string>
+				<string>command</string>
+				<string>rb</string>
+				<string>properties</string>
+				<string>ini</string>
+				<string>cfg</string>
+				<string>lua</string>
+				<string>pl</string>
+				<string>pm</string>
+				<string>ps1</string>
+				<string>groovy</string>
+				<string>gradle</string>
+				<string>proto</string>
+				<string>cmake</string>
+				<string>mdown</string>
+				<string>txt</string>
 			</array>
 			<key>CFBundleTypeName</key>
 			<string>Source File</string>

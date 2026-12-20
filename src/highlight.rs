@@ -58,8 +58,8 @@ fn resolve_plain(raw: &str) -> Option<String> {
         "" | "text" | "txt" | "plain" | "plaintext" | "none" | "nohighlight" => return None,
         "log" | "logs" => return Some("log".to_owned()),
         "markup" | "html" | "htm" | "xhtml" => "html",
-        "xml" | "svg" | "xsl" | "xslt" | "plist" => "xml",
-        "bash" | "sh" | "zsh" | "shell" | "console" | "shellscript" => "shellscript",
+        "xml" | "svg" | "xsl" | "xslt" | "plist" | "xsd" | "xib" | "storyboard" => "xml",
+        "bash" | "sh" | "zsh" | "shell" | "console" | "shellscript" | "command" => "shellscript",
         "js" | "mjs" | "cjs" => "javascript",
         "ts" | "mts" | "cts" => "typescript",
         "kt" | "kts" => "kotlin",
@@ -69,6 +69,11 @@ fn resolve_plain(raw: &str) -> Option<String> {
         "patch" => "diff",
         "golang" => "go",
         "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "webmanifest" => "json",
+        "m" | "mm" => "objective-c",
+        "cfg" => "properties",
+        "pl" | "pm" => "perl",
         "md" | "mdown" => "markdown",
         "psql" | "pgsql" | "plpgsql" | "mysql" | "sqlite" | "tsql" => "sql",
         other => other,
@@ -913,6 +918,7 @@ mod tests {
         for n in [
             "python", "c", "go", "jsx", "tsx", "kotlin", "swift", "rust", "java", "dart", "javascript", "typescript", "json", "yaml", "toml", "bash", "sql", "css", "markup", "diff",
             "py", "pyw", "h", "kt", "kts", "rs", "js", "mjs", "cjs", "ts", "mts", "cts", "jsonc", "yml", "sh", "zsh", "html", "htm", "xhtml", "xml", "svg", "patch", "golang", "psql", "mysql", "markdown",
+            "json5", "webmanifest", "scss", "sass", "less", "mdx", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "plist", "xsd", "xsl", "xib", "storyboard", "php", "cs", "scala", "m", "mm", "command", "rb", "properties", "ini", "cfg", "lua", "pl", "pm", "ps1", "groovy", "gradle", "proto", "cmake", "mdown",
         ] {
             assert!(resolve_lang(n).is_some(), "{n} does not resolve");
         }

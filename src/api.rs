@@ -309,7 +309,7 @@ pub async fn hello(headers: HeaderMap) -> Res {
     if !host_ok(&headers) {
         return Err(ApiError::new(403, "Bad host"));
     }
-    ok(json!({ "app": "md-editor", "api": API_VERSION }))
+    ok(json!({ "app": "sturdy-editor", "api": API_VERSION }))
 }
 
 pub async fn ping(State(st): St) -> Res {
@@ -776,11 +776,20 @@ pub async fn last_open(State(st): St, req: Request) -> Res {
    their cached draft). Only linked files are cached: an untitled document has no identity that can
    survive a relaunch, so the page never asks for it. The cache is a small JSON map on the helper's
    side, keyed by the absolute path, so it is shared by every tab and survives app restarts. */
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CursorPos {
     pub pos: usize,
     #[serde(default)]
     pub anchor: Option<usize>,
+    /// Raw scrollTop in CSS pixels (fallback when the line anchor is unavailable).
+    #[serde(default)]
+    pub scroll_top: Option<f64>,
+    /// 0-based number of the line block at the top of the viewport.
+    #[serde(default)]
+    pub scroll_line: Option<usize>,
+    /// Pixels scrolled past the top of that line block (negative while the top padding is visible).
+    #[serde(default)]
+    pub scroll_offset: Option<f64>,
 }
 
 fn cursors_file() -> PathBuf {
@@ -803,6 +812,9 @@ struct CursorReq {
     path: Option<String>,
     pos: Option<usize>,
     anchor: Option<usize>,
+    scroll_top: Option<f64>,
+    scroll_line: Option<usize>,
+    scroll_offset: Option<f64>,
 }
 
 /// Key of the cache entry: the absolute path, exactly like the link identity in the page, so two
@@ -822,7 +834,13 @@ pub async fn get_cursor(State(st): St, req: Request) -> Res {
     let key = cursor_key(&st, path)?;
     let found = st.cursors.lock().unwrap().get(&key).copied();
     match found {
-        Some(c) => ok(json!({ "pos": c.pos, "anchor": c.anchor })),
+        Some(c) => ok(json!({
+            "pos": c.pos,
+            "anchor": c.anchor,
+            "scroll_top": c.scroll_top,
+            "scroll_line": c.scroll_line,
+            "scroll_offset": c.scroll_offset,
+        })),
         None => ok(json!({})),
     }
 }
@@ -830,10 +848,16 @@ pub async fn get_cursor(State(st): St, req: Request) -> Res {
 /// Stores the caret offset and selection anchor for one linked file. Writes the small cache file only
 /// when the position really changed, so typing does not rewrite it on every debounce tick.
 pub async fn set_cursor(State(st): St, req: Request) -> Res {
-    let CursorReq { path, pos, anchor } = body(req).await?;
+    let CursorReq { path, pos, anchor, scroll_top, scroll_line, scroll_offset } = body(req).await?;
     let key = cursor_key(&st, path)?;
     let pos = pos.ok_or_else(|| ApiError::new(400, "Missing cursor position"))?;
-    let entry = CursorPos { pos, anchor };
+    let entry = CursorPos {
+        pos,
+        anchor,
+        scroll_top: scroll_top.filter(|v| v.is_finite() && *v >= 0.0),
+        scroll_line,
+        scroll_offset: scroll_offset.filter(|v| v.is_finite()),
+    };
     let mut map = st.cursors.lock().unwrap();
     if map.get(&key) != Some(&entry) {
         map.insert(key, entry);

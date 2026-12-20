@@ -167,12 +167,16 @@ const legacy = (mode) => () => StreamLanguage.define(mode);
 // Fence tags that differ from a LANGUAGES key (```bash, ```kt, ```markup ...).
 const FENCE_ALIAS = {
   ts: "typescript", js: "javascript", mjs: "javascript", cjs: "javascript",
-  sh: "shell", bash: "shell", zsh: "shell", console: "shell",
+  sh: "shell", bash: "shell", zsh: "shell", console: "shell", command: "shell",
   rs: "rust", kt: "kotlin", kts: "kotlin", py: "python", yml: "yaml",
+  json5: "json", webmanifest: "json",
   htm: "html", markup: "html", svg: "xml",
-  c: "c/c++", h: "c/c++", cpp: "c/c++", "c++": "c/c++", cc: "c/c++",
-  cs: "c#", csharp: "c#", objc: "objective-c", ps1: "powershell",
+  plist: "xml", xsd: "xml", xsl: "xml", xib: "xml", storyboard: "xml",
+  c: "c/c++", h: "c/c++", cpp: "c/c++", "c++": "c/c++", cc: "c/c++", cxx: "c/c++", hpp: "c/c++", hh: "c/c++", hxx: "c/c++",
+  cs: "c#", csharp: "c#", objc: "objective-c", m: "objective-c", mm: "objective-c", ps1: "powershell",
   docker: "dockerfile", rb: "ruby", golang: "go", patch: "diff",
+  properties: "properties", ini: "properties", cfg: "properties",
+  pl: "perl", pm: "perl", gradle: "groovy", proto: "protobuf",
 };
 const fenceCache = new Map();
 
@@ -803,6 +807,7 @@ function buildEditorExtensions(options = {}, compartments = null) {
 
     extensions = [],
     onChange,
+    onSelectionChange,
 
     // nativeTab(view) -> true: Tab is NOT consumed, so WebKit can accept its inline writing
     // suggestion (or move focus to #tabSink, which the app treats as "indent instead").
@@ -948,6 +953,13 @@ function buildEditorExtensions(options = {}, compartments = null) {
             programmatic: update.transactions.some((tr) => tr.annotation(programmaticChange) === true),
             update,
           });
+        })
+      : [],
+
+    // MD Editor addition: caret/selection changes, including moves that do not edit the text.
+    typeof onSelectionChange === "function"
+      ? EditorView.updateListener.of((update) => {
+          if (update.selectionSet || update.docChanged) onSelectionChange(update);
         })
       : [],
 
@@ -1467,6 +1479,7 @@ export function createCompareView({
 
   onOriginalChange,
   onModifiedChange,
+  onSelectionChange,
 
   folding = false,
   bracketMatching: enableBracketMatching = false,
@@ -1612,6 +1625,7 @@ export function createCompareView({
           readOnly: readOnlyModified,
           extensions: extensionsModified,
           onChange: onModifiedChange,
+          onSelectionChange,
           // MD Editor addition: same Tab/keybinding behavior as the main editor.
           nativeTab,
           keybindings,

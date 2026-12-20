@@ -28,7 +28,7 @@ final class MDHelper: NSObject, MDHelperProtocol, @unchecked Sendable {
             if code == 0 {
                 reply(nil)
             } else {
-                helperLog.error("md_init failed with code \(code, privacy: .public)")
+                helperLog.error("sturdy_init failed with code \(code, privacy: .public)")
                 reply("The editor core did not start (code \(code)).")
             }
         }
@@ -46,7 +46,7 @@ final class MDHelper: NSObject, MDHelperProtocol, @unchecked Sendable {
             defer { md_response_free(&out) }
 
             guard code == 0 else {
-                helperLog.error("md_request failed with code \(code, privacy: .public)")
+                helperLog.error("sturdy_request failed with code \(code, privacy: .public)")
                 reply(0, Data(), Data(), "The editor core could not handle the request (code \(code)).")
                 return
             }

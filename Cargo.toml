@@ -1,8 +1,9 @@
 [package]
-name = "md-editor"
-version = "0.2.0"
+name = "sturdy-editor"
+version = "0.3.5"
 edition = "2021"
 rust-version = "1.88"
+license = "GPL-3.0-or-later"
 description = "Markdown editor core (axum router) linked into the MD Editor XPC service"
 
 [lib]

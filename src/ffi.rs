@@ -110,7 +110,7 @@ fn init_inner(config: &[u8]) -> c_int {
     };
     let root = norm(&cfg.root);
     if !root.is_dir() {
-        eprintln!("md-editor: root folder not found: {}", root.display());
+        eprintln!("sturdy-editor: root folder not found: {}", root.display());
         return MD_ERR_BAD_INPUT;
     }
     let extra: Vec<PathBuf> = cfg.extra_roots.iter().map(|p| norm(p)).filter(|p| p.is_dir()).collect();
@@ -424,13 +424,18 @@ mod tests {
         assert_eq!(s, 200, "{b}");
         assert!(!b.contains("\"pos\""), "{b}");
         // store one, then read it back
-        let body = serde_json::json!({ "path": f, "pos": 7, "anchor": 3 }).to_string();
+        let body = serde_json::json!({
+            "path": f, "pos": 7, "anchor": 3,
+            "scroll_top": 120.5, "scroll_line": 4, "scroll_offset": 12.25
+        }).to_string();
         let (s, _, b) = call("POST", "/api/setcursor", &JSON, &body);
         assert_eq!(s, 200, "{b}");
         let body = serde_json::json!({ "path": f }).to_string();
         let (s, _, b) = call("POST", "/api/getcursor", &JSON, &body);
         assert_eq!(s, 200, "{b}");
         assert!(b.contains("\"pos\":7") && b.contains("\"anchor\":3"), "{b}");
+        assert!(b.contains("\"scroll_top\":120.5") && b.contains("\"scroll_line\":4")
+            && b.contains("\"scroll_offset\":12.25"), "{b}");
         // files the editor cannot open are not cached either
         let body = serde_json::json!({ "path": "/etc/hosts", "pos": 1 }).to_string();
         assert_eq!(call("POST", "/api/setcursor", &JSON, &body).0, 400);

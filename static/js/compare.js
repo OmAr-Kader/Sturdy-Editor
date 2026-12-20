@@ -122,6 +122,7 @@ function installSavedBaseline(saved, mtime = null) {
 }
 
 function applyView(v, syncCompare = true) {
+  const prevView = app.dataset.view;
   app.dataset.view = v;
   document.querySelectorAll('.seg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === v)));
   placeViewThumb();
@@ -136,9 +137,12 @@ function applyView(v, syncCompare = true) {
   } else {
     // Safety net when leaving Compare: keep the main editor in step with edits made there.
     // Skipped while a large file is loading (the editor already holds the new document, while
-    // the compare panes still hold the previous one).
-    const sel = cmp ? cmp.view.b.state.selection.main : null;
-    if (syncCompare && cmp && cmp.getModifiedValue() !== ed.getValue()) {
+    // the compare panes still hold the previous one). Only copy the Compare caret when we are
+    // actually leaving Compare — otherwise a stale Compare pane would overwrite the main caret
+    // when switching between Edit / Split / Preview.
+    const leavingCompare = prevView === 'compare' && cmp;
+    const sel = leavingCompare ? cmp.view.b.state.selection.main : null;
+    if (syncCompare && leavingCompare && cmp.getModifiedValue() !== ed.getValue()) {
       ed.setValue(cmp.getModifiedValue());
       if (serverRoot && docSession) {
         deltaBaseUnknown = true;
@@ -250,6 +254,9 @@ function buildCompareView(original, modified, changes) {
       { key: 'Mod-y', run: redoFromCompare },
     ],
     onModifiedChange: onCompareEdit,
+    onSelectionChange: () => {
+      if (typeof scheduleCursorSave === 'function') scheduleCursorSave();
+    },
   };
   if (changes) options.changes = changes;
   // Fade the new panes in. The old view stayed visible until this point, so the swap is a short
@@ -258,6 +265,7 @@ function buildCompareView(original, modified, changes) {
   // starting the fade (double rAF); otherwise the transition finishes before the first frame.
   cmpEl.classList.add('cmp-fade');
   cmp = CM6.createCompareView(options);
+  if (typeof watchCursorScroll === 'function') watchCursorScroll(cmp.view.b);
   requestAnimationFrame(() => requestAnimationFrame(() => cmpEl.classList.remove('cmp-fade')));
   compareBuilt = { original, modified };
   // Undo/redo from the macOS Edit menu, same as the main editor.

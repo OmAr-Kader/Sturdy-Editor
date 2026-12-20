@@ -69,6 +69,7 @@ async function saveAsServer() {
     data = await api('/api/doc/saveas', { client: clientId(), path: wanted, overwrite: true });
   }
   link = { kind: 'server', path: data.path, name: baseName(data.path) };
+  saveCursorNow();   // remember the caret under the new path too
   setDocExt(extOf(link.name)); render();
   nameInput.value = stripExt(link.name);
   fitName();
@@ -350,6 +351,8 @@ async function openDocument(path, opts = {}) {
   restoreToken++;
   app.dataset.busy = 'false';
   sessionBusy = true;
+  // Flush the previous document's caret under its own path before the link changes below.
+  saveCursorNow();
   const prevLink = link;
   const prevReady = docReady;
   const prevSession = docSession;

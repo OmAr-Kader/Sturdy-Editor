@@ -50,7 +50,7 @@ const TAB = (new URLSearchParams(location.search).get('tab') || '').replace(/[^\
 // ignores (and drops) history left by the previous run.
 const SESSION = (new URLSearchParams(location.search).get('session') || '').replace(/[^\w-]/g, '');
 const tk = (k) => (TAB ? `${k}.${TAB}` : k);
-const KEYS = { doc: tk('sturdyEditor.doc'), name: tk('sturdyEditor.name'), view: tk('sturdyEditor.view'), link: tk('sturdyEditor.link'), dirty: tk('sturdyEditor.dirty'), docOf: tk('sturdyEditor.docOf'), ext: tk('sturdyEditor.ext'), lineno: tk('sturdyEditor.lineno'), state: tk('sturdyEditor.state'), client: tk('sturdyEditor.client'), project: tk('sturdyEditor.project'), sidebar: tk('sturdyEditor.sidebar'), sidebarWidth: 'sturdyEditor.sidebarWidth' };
+const KEYS = { doc: tk('sturdyEditor.doc'), name: tk('sturdyEditor.name'), view: tk('sturdyEditor.view'), link: tk('sturdyEditor.link'), dirty: tk('sturdyEditor.dirty'), docOf: tk('sturdyEditor.docOf'), ext: tk('sturdyEditor.ext'), lineno: tk('sturdyEditor.lineno'), state: tk('sturdyEditor.state'), client: tk('sturdyEditor.client'), project: tk('sturdyEditor.project'), sidebar: tk('sturdyEditor.sidebar'), sidebarWidth: 'sturdyEditor.sidebarWidth', fontSize: 'sturdyEditor.fontSize' };
 // Old builds used the `mdEditor.*` prefix. Those drafts are obsolete (the journal is the draft
 // now) and a single old draft can fill the whole localStorage quota, making the current tab's
 // link/view keys silently fail to persist. In the app (helper mode) the old per-tab localStorage
@@ -86,6 +86,44 @@ const store = {
   },
 };
 
+/* ---------- Editor font size (⌘+ / ⌘−) ----------
+   One global value shared by every tab and file, cached in localStorage so the last size
+   survives reloads and relaunches. The CSS variables drive the editor, Compare panes and
+   Markdown preview. before/afterFontSizeChange (editor.js) keep CodeMirror's layout and the
+   caret stable across the change. */
+const FONT_SIZE_DEFAULT = 14;
+const FONT_SIZE_MIN = 10;
+const FONT_SIZE_MAX = 32;
+const FONT_SIZE_STEP = 1;
+const FONT_SIZE_LINE_RATIO = 24 / 14;
+
+function clampFontSize(size) {
+  return Math.min(FONT_SIZE_MAX, Math.max(FONT_SIZE_MIN, Math.round(size)));
+}
+function currentFontSize() {
+  const saved = parseInt(store.get(KEYS.fontSize), 10);
+  return Number.isFinite(saved) ? clampFontSize(saved) : FONT_SIZE_DEFAULT;
+}
+function applyFontSize(size) {
+  const fs = clampFontSize(size);
+  const root = document.documentElement.style;
+  root.setProperty('--fs', fs + 'px');
+  root.setProperty('--lh', Math.round(fs * FONT_SIZE_LINE_RATIO) + 'px');
+  root.setProperty('--zoom', String(fs / FONT_SIZE_DEFAULT));
+  return fs;
+}
+function setFontSize(size) {
+  const anchor = typeof beforeFontSizeChange === 'function' ? beforeFontSizeChange() : null;
+  const fs = applyFontSize(size);
+  store.set(KEYS.fontSize, String(fs));
+  if (typeof afterFontSizeChange === 'function') afterFontSizeChange(fs, anchor);
+  return fs;
+}
+function zoomFontSize(delta) {
+  return setFontSize(currentFontSize() + delta * FONT_SIZE_STEP);
+}
+applyFontSize(currentFontSize());
+
 // This tab's session id, generated once and kept in localStorage: it identifies the document
 // session (and its journal on the helper) across reloads, tab suspension and helper restarts.
 let clientIdCache = null;
@@ -113,10 +151,17 @@ const CODE_EXTS = {
   py: 'python', pyw: 'python', c: 'c', h: 'c', go: 'go', jsx: 'jsx', tsx: 'tsx',
   kt: 'kotlin', kts: 'kotlin', swift: 'swift', rs: 'rust', java: 'java', dart: 'dart',
   js: 'javascript', mjs: 'javascript', cjs: 'javascript', ts: 'typescript', mts: 'typescript', cts: 'typescript',
-  json: 'json', jsonc: 'json', yaml: 'yaml', yml: 'yaml', toml: 'toml',
-  sh: 'bash', bash: 'bash', zsh: 'bash', sql: 'sql', css: 'css',
+  json: 'json', jsonc: 'json', json5: 'json', webmanifest: 'json', yaml: 'yaml', yml: 'yaml', toml: 'toml',
+  sh: 'bash', bash: 'bash', zsh: 'bash', command: 'shell', sql: 'sql', css: 'css',
+  scss: 'scss', sass: 'sass', less: 'less',
   html: 'markup', htm: 'markup', xhtml: 'markup', xml: 'markup', svg: 'markup',
-  diff: 'diff', patch: 'diff', log: 'log',
+  plist: 'xml', xsd: 'xml', xsl: 'xml', xib: 'xml', storyboard: 'xml',
+  cpp: 'c/c++', cc: 'c/c++', cxx: 'c/c++', hpp: 'c/c++', hh: 'c/c++', hxx: 'c/c++',
+  php: 'php', cs: 'c#', scala: 'scala', m: 'objective-c', mm: 'objective-c',
+  rb: 'ruby', properties: 'properties', ini: 'properties', cfg: 'properties',
+  lua: 'lua', pl: 'perl', pm: 'perl', ps1: 'powershell',
+  groovy: 'groovy', gradle: 'groovy', proto: 'protobuf', cmake: 'cmake',
+  mdx: 'markdown', diff: 'diff', patch: 'diff', log: 'log',
 };
 const extOf = (name) => { const m = /\.([A-Za-z0-9]+)$/.exec(name || ''); return m ? m[1].toLowerCase() : ''; };
 const isKnownExt = (e) => MD_EXTS.includes(e) || e in CODE_EXTS;

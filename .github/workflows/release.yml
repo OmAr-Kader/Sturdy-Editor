@@ -1,0 +1,222 @@
+name: Release DMG
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main]
+    paths:
+      - Cargo.toml
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: Sturdy Editor
+  XCODE_PROJECT: "Sturdy-Editor.xcodeproj"
+  XCODE_SCHEME: Sturdy-Editor
+  # Must be set at workflow/job level so rust-cache and the Xcode Run Script phase
+  # agree on the target dir. Remove if the script phase sets its own CARGO_TARGET_DIR.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  release:
+    name: Build and Publish DMG
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Read release version
+        id: version
+        shell: bash
+        run: |
+          VERSION="$(python3 - <<'PY'
+          import tomllib
+
+          with open("Cargo.toml", "rb") as file:
+              cargo = tomllib.load(file)
+
+          version = cargo.get("package", {}).get("version")
+
+          if isinstance(version, dict):
+              version = None
+
+          if version is None:
+              version = cargo.get("workspace", {}).get("package", {}).get("version")
+
+          if not isinstance(version, str) or not version:
+              raise SystemExit("Could not find package version in Cargo.toml")
+
+          print(version)
+          PY
+          )"
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release version: $VERSION"
+
+      - name: Show Xcode environment
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Add Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Include the Xcode/SDK version: the tree-sitter grammars are compiled
+          # as C via cc, so stale artifacts after an SDK bump are possible.
+          key: xcode-27
+
+      # Ad-hoc signed (not notarized)
+      - name: Build Sturdy Editor
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          xcodebuild \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            ARCHS="arm64 x86_64" \
+            CURRENT_PROJECT_VERSION="$VERSION" \
+            MARKETING_VERSION="$VERSION" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Create DMG
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release/$APP_NAME.app"
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+          DMG_NAME="Sturdy-Editor-${VERSION}-macOS-universal.dmg"
+          STAGING_DIR="$(mktemp -d)"
+
+          trap 'rm -rf "$STAGING_DIR"' EXIT
+
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "Application not found: $APP_PATH"
+            exit 1
+          fi
+
+          mkdir -p "$DIST_DIR"
+          ditto "$APP_PATH" "$STAGING_DIR/$APP_NAME.app"
+          ln -s /Applications "$STAGING_DIR/Applications"
+
+          hdiutil create \
+            -volname "$APP_NAME" \
+            -srcfolder "$STAGING_DIR" \
+            -ov \
+            -format UDZO \
+            "$DIST_DIR/$DMG_NAME"
+
+      - name: Generate Sparkle Appcast
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+
+          GENERATOR="$(find "$RUNNER_TEMP/DerivedData" \
+            -path '*/artifacts/sparkle/Sparkle/bin/generate_appcast' \
+            -type f -print -quit)"
+
+          if [[ -z "$GENERATOR" ]]; then
+            echo "Sparkle generate_appcast not found."
+            exit 1
+          fi
+
+          UPDATES_DIR="$RUNNER_TEMP/sparkle-updates"
+
+          mkdir -p "$UPDATES_DIR"
+
+          DMG_NAME="Sturdy-Editor-${VERSION}-macOS-universal.dmg"
+
+          cp "dist/$DMG_NAME" "$UPDATES_DIR/"
+
+          # Release notes: Markdown file must share the DMG's base name.
+          # Prefix the first line (commit title) with "# " to make it a heading.
+          NOTES_FILE="$UPDATES_DIR/${DMG_NAME%.dmg}.md"
+          git log -1 --pretty=%B | sed '1s/^/# /' > "$NOTES_FILE"
+
+          if [[ ! -s "$NOTES_FILE" ]]; then
+            echo "Release notes are empty."
+            exit 1
+          fi
+
+          DOWNLOAD_PREFIX="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/"
+
+          printf '%s' "$SPARKLE_PRIVATE_KEY" | "$GENERATOR" \
+            --ed-key-file - \
+            --download-url-prefix "$DOWNLOAD_PREFIX" \
+            --embed-release-notes \
+            "$UPDATES_DIR"
+
+          cp "$UPDATES_DIR/appcast.xml" dist/appcast.xml
+
+          grep -q "<description" dist/appcast.xml \
+            || { echo "No release notes in appcast"; exit 1; }
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          DMG_PATH="dist/Sturdy-Editor-${VERSION}-macOS-universal.dmg"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; bump the version in Cargo.toml."
+            exit 1
+          fi
+
+          gh release create "$TAG" "$DMG_PATH" \
+            --target "$GITHUB_SHA" \
+            --title "Sturdy Editor $VERSION" \
+            --notes "$(git log -1 --pretty=%B)"
+
+      - name: Update Sparkle Gist
+        shell: bash
+        env:
+          GIST_ID: ${{ vars.SPARKLE_GIST_ID }}
+          GIST_TOKEN: ${{ secrets.SPARKLE_GIST_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          : "${GIST_ID:?Missing GIST_ID}"
+          : "${GIST_TOKEN:?Missing GIST_TOKEN}"
+
+          jq -n \
+            --rawfile content dist/appcast.xml \
+            '{files: {"appcast.xml": {content: $content}}}' \
+            > "$RUNNER_TEMP/gist-payload.json"
+
+          curl --fail-with-body --silent --show-error \
+            --request PATCH \
+            "https://api.github.com/gists/$GIST_ID" \
+            -H "Authorization: Bearer $GIST_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            -H "Content-Type: application/json" \
+            --data-binary @"$RUNNER_TEMP/gist-payload.json"
+
+          echo "Sparkle Gist updated successfully."
