@@ -89,6 +89,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/api/doc/text", post(api::doc_text))
         .route("/api/doc/stats", post(api::doc_stats))
         .route("/api/doc/dirty", post(api::doc_dirty))
+        .route("/api/doc/blank", post(api::doc_blank))
         .route("/api/doc/render", post(api::doc_render))
         .route("/api/doc/diff", post(api::doc_diff))
         .route("/api/doc/flush", post(api::doc_flush))

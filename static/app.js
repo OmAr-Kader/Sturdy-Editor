@@ -8,7 +8,11 @@
 // The sample placeholder must never stand in for a file that failed to open.
 function clearSampleIfShowing() {
   const sample = $('#sample').textContent.replace(/^\n/, '');
-  if (!link && ed && ed.getValue() === sample) ed.loadDocument('', editorFilename());
+  // A string of a different length cannot equal the sample, so the whole-document copy is only
+  // needed when the lengths already match.
+  if (!link && ed && ed.view.state.doc.length === sample.length && ed.getValue() === sample) {
+    ed.loadDocument('', editorFilename());
+  }
 }
 
 async function openHandedOver(file, cloneFrom = undefined) {
@@ -99,13 +103,22 @@ window.mdEditorOpenFile = async (path) => {
 };
 window.mdEditorOpenProject = async (path) => { await bootReady; await setProject(path); return true; };
 
-// Read by Sturdy Editor.app to avoid opening the same file in two tabs
-window.mdEditorIsBlank = () => {
+// Read by Sturdy Editor.app before reusing or dropping a tab. The decision lives in the helper,
+// which owns the rope; the local check below is only the fallback for a tab without a live session
+// (a fresh draft, where the document is small anyway).
+window.mdEditorIsBlank = async () => {
   // A booting/loading tab is never "blank" and must not be reused/removed: its journal draft
   // (unlinked included) may not have been restored yet.
   if (!docReady || !bootComplete) return false;
+  if (link || dirty) return false;
+  if (docSession && docSession.alive) {
+    try {
+      const r = await api('/api/doc/blank', { client: clientId() }, 4000);
+      if (typeof r.blank === 'boolean') return r.blank;
+    } catch (e) { /* helper unavailable: fall through to the local check */ }
+  }
   const sample = $('#sample').textContent.replace(/^\n/, '');
-  return !link && !dirty && (ed.getValue().trim() === '' || ed.getValue() === sample);
+  return ed.getValue().trim() === '' || ed.getValue() === sample;
 };
 window.mdEditorLinkPath = () => {
   if (link && link.kind === 'server') return fullPath(link.path);

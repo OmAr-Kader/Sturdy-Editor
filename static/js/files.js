@@ -306,8 +306,10 @@ async function applyDocument(original, fileName, newLink, mtime = null, alreadyL
   link = newLink;
   // The session mirror is already LF-normalized; with the helper, `meta.dirty` says whether the
   // journal resumed unflushed edits (baseline unknown until Compare reads the disk copy).
+  // Re-running lfText on mirror text would scan and copy the whole document for nothing
+  // (docsession::normalize_text already stripped the BOM and rewrote CRLF → LF).
   baseline = serverRoot
-    ? (meta && meta.dirty ? null : lfText(original))
+    ? (meta && meta.dirty ? null : original)
     : (newLink && !alreadyLoaded && original.length < BIG_LIMIT ? lfText(original) : null);
   baselineMtime = mtime;
   setDocExt(extOf(fileName));

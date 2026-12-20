@@ -993,6 +993,41 @@ mod tests {
     }
 
     #[test]
+    fn doc_blank_reports_whitespace_only_unlinked_drafts() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let blank = |client: &str| -> bool {
+            let body = serde_json::json!({ "client": client }).to_string();
+            let (s, _, b) = call("POST", "/api/doc/blank", &JSON, &body);
+            assert_eq!(s, 200, "{b}");
+            serde_json::from_str::<serde_json::Value>(&b).unwrap()["blank"].as_bool().unwrap()
+        };
+
+        // a fresh unlinked draft is blank
+        doc_open("blank-1", None);
+        assert!(blank("blank-1"));
+
+        // text makes it non-blank
+        doc_delta_ok("blank-1", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "x" }]), 1);
+        assert!(!blank("blank-1"));
+
+        // whitespace-only text is blank again (JavaScript's whitespace set, not Rust's)
+        doc_delta_ok("blank-1", 1, serde_json::json!([{ "from": 0, "to": 1, "insert": " \n\t\u{a0}" }]), 4);
+        assert!(blank("blank-1"));
+
+        // a linked file is never blank, even when it is empty
+        let f = dir().join("blank-empty.md");
+        std::fs::write(&f, b"").unwrap();
+        doc_open("blank-2", Some(&f));
+        assert!(!blank("blank-2"));
+
+        // an unknown client answers 409, like every other /api/doc/* route
+        let body = serde_json::json!({ "client": "blank-nope" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/blank", &JSON, &body);
+        assert_eq!(s, 409, "{b}");
+    }
+
+    #[test]
     fn doc_diff_replay_property_and_windowed_render() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();

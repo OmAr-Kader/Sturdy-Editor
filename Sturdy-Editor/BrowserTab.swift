@@ -247,7 +247,7 @@ final class BrowserTab: NSObject, Identifiable {
             }
             do {
                 let blank = try await live.callJavaScript(
-                    "return window.mdEditorIsBlank ? window.mdEditorIsBlank() : false"
+                    "return window.mdEditorIsBlank ? await window.mdEditorIsBlank() : false"
                 )
                 s.isBlank = (blank as? Bool) == true
             } catch {
@@ -360,7 +360,7 @@ final class BrowserTab: NSObject, Identifiable {
             try? await Task.sleep(for: .milliseconds(100))
         }
         let result = try? await page.callJavaScript(
-            "return window.mdEditorIsBlank ? window.mdEditorIsBlank() : false"
+            "return window.mdEditorIsBlank ? await window.mdEditorIsBlank() : false"
         )
         return result as? Bool == true
     }

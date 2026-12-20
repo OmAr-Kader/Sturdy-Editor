@@ -1944,6 +1944,27 @@ pub async fn doc_dirty(State(st): St, req: Request) -> Res {
     ok(json!({ "dirty": dirty }))
 }
 
+/// True when this tab's mirror is an untouched new document: no file linked and nothing but
+/// whitespace in the rope. The page keeps the "unsaved changes" flag; this is the content test.
+/// `chars().all(..)` short-circuits at the first non-whitespace character, so a normal document
+/// answers after one character.
+pub async fn doc_blank(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let state = sess.lock.lock().await;
+    let linked = state.path.is_some();
+    let rope = state.rope.clone();
+    drop(state);
+    if linked {
+        return ok(json!({ "blank": false }));
+    }
+    let blank = tokio::task::spawn_blocking(move || rope.chars().all(crate::highlight::js_space))
+        .await
+        .map_err(|_| ApiError::new(500, "Blank check failed"))?;
+    ok(json!({ "blank": blank }))
+}
+
 #[derive(Deserialize, Default)]
 struct DocRenderReq {
     client: Option<String>,
