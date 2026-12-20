@@ -686,25 +686,64 @@ struct IconReq {
     dir: Option<bool>,
 }
 
-/// File-type icon for a tab or project tree: `{ glyph, color }`. `glyph` is a Nerd Font code point
-/// (the app bundles "Symbols Nerd Font Mono" to draw it); `color` is `#rrggbb`, picked for a dark
-/// or light theme. Pure lookup: it never touches the disk, so the name does not have to exist.
-pub async fn file_icon(State(_st): St, req: Request) -> Res {
-    let IconReq { name, dark, dir } = body(req).await?;
-    let raw = name.unwrap_or_default();
-    let trimmed = raw.trim();
-    let is_dir = dir.unwrap_or(false) || trimmed.ends_with('/') || trimmed.ends_with('\\');
+/// One icon lookup, shared by /api/fileicon and /api/fileicons. Pure in-memory lookup (no I/O).
+fn icon_for(name: &str, dark: bool, dir: bool) -> (String, String) {
+    let trimmed = name.trim();
+    let is_dir = dir || trimmed.ends_with('/') || trimmed.ends_with('\\');
     // keep only the last path component, so "dir/Cargo.toml" and "Cargo.toml" give the same icon
     let base = trimmed.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let base = if base.is_empty() { "untitled.md" } else { base };
-    let theme = if dark.unwrap_or(true) { devicons::Theme::Dark } else { devicons::Theme::Light };
+    let theme = if dark { devicons::Theme::Dark } else { devicons::Theme::Light };
     let icon = if is_dir {
         // devicons treats a trailing slash as a directory (and lets directory icons win over dots)
         devicons::icon_for_file(std::path::Path::new(&format!("{base}/")), &Some(theme))
     } else {
         devicons::icon_for_file(base, &Some(theme))
     };
-    ok(json!({ "glyph": icon.icon.to_string(), "color": icon.color }))
+    (icon.icon.to_string(), icon.color.to_string())
+}
+
+/// File-type icon for a tab or project tree: `{ glyph, color }`. `glyph` is a Nerd Font code point
+/// (the app bundles "Symbols Nerd Font Mono" to draw it); `color` is `#rrggbb`, picked for a dark
+/// or light theme. Pure lookup: it never touches the disk, so the name does not have to exist.
+pub async fn file_icon(State(_st): St, req: Request) -> Res {
+    let IconReq { name, dark, dir } = body(req).await?;
+    let (glyph, color) = icon_for(name.as_deref().unwrap_or(""), dark.unwrap_or(true), dir.unwrap_or(false));
+    ok(json!({ "glyph": glyph, "color": color }))
+}
+
+#[derive(Deserialize)]
+struct IconItem {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    dir: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct IconsReq {
+    #[serde(default)]
+    dark: Option<bool>,
+    #[serde(default)]
+    items: Vec<IconItem>,
+}
+
+/// Batch form of /api/fileicon: one request per directory level instead of one per row.
+/// The answer is positional — `icons[i]` belongs to `items[i]` — and always the same length.
+pub async fn file_icons(State(_st): St, req: Request) -> Res {
+    let IconsReq { dark, items } = body(req).await?;
+    if items.len() > 4096 {
+        return Err(ApiError::new(413, "Too many icons"));
+    }
+    let dark = dark.unwrap_or(true);
+    let icons: Vec<Value> = items
+        .into_iter()
+        .map(|it| {
+            let (glyph, color) = icon_for(it.name.as_deref().unwrap_or(""), dark, it.dir.unwrap_or(false));
+            json!({ "glyph": glyph, "color": color })
+        })
+        .collect();
+    ok(json!({ "icons": icons }))
 }
 
 fn last_file() -> PathBuf {

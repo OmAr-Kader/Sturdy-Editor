@@ -71,6 +71,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/api/getcursor", post(api::get_cursor))
         .route("/api/setcursor", post(api::set_cursor))
         .route("/api/fileicon", post(api::file_icon))
+        .route("/api/fileicons", post(api::file_icons))
         .route("/api/read", post(api::read))
         .route("/api/filemeta", post(api::file_meta))
         .route("/api/readrange", post(api::read_range))

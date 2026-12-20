@@ -351,6 +351,52 @@ mod tests {
     }
 
     #[test]
+    fn file_icons_batch_matches_single() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        // The batch route must return exactly what the single route returns, in order.
+        // Cover: a code file, a Markdown file, a directory, a path with a folder prefix,
+        // an empty name, and both themes.
+        let cases: [(&str, bool); 6] = [
+            ("main.rs", false),
+            ("README.md", false),
+            ("src", true),
+            ("src/Cargo.toml", false),
+            ("", false),
+            ("docs/", false),
+        ];
+        for dark in [true, false] {
+            let items: Vec<serde_json::Value> =
+                cases.iter().map(|(name, dir)| serde_json::json!({ "name": name, "dir": dir })).collect();
+            let body = serde_json::json!({ "dark": dark, "items": items }).to_string();
+            let (s, _, out) = call("POST", "/api/fileicons", &JSON, &body);
+            assert_eq!(s, 200, "{out}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            let icons = v["icons"].as_array().expect("icons array");
+            assert_eq!(icons.len(), cases.len(), "one answer per item");
+            for (i, (name, dir)) in cases.iter().enumerate() {
+                let one = serde_json::json!({ "name": name, "dark": dark, "dir": dir }).to_string();
+                let (s1, _, out1) = call("POST", "/api/fileicon", &JSON, &one);
+                assert_eq!(s1, 200, "{out1}");
+                let v1: serde_json::Value = serde_json::from_str(&out1).unwrap();
+                assert_eq!(icons[i]["glyph"], v1["glyph"], "glyph for {name:?} dark={dark}");
+                assert_eq!(icons[i]["color"], v1["color"], "color for {name:?} dark={dark}");
+            }
+        }
+        // Positional even when an item omits its fields, and the default theme is dark.
+        let body = serde_json::json!({ "items": [{}, { "name": "x.rs" }] }).to_string();
+        let (s, _, out) = call("POST", "/api/fileicons", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["icons"].as_array().unwrap().len(), 2);
+        // The cap is enforced so one huge level cannot make an unbounded answer.
+        let many = serde_json::json!({ "items": vec![serde_json::json!({ "name": "a.md" }); 4097] }).to_string();
+        assert_eq!(call("POST", "/api/fileicons", &JSON, &many).0, 413);
+        // Same guard as every other route.
+        assert_eq!(call("POST", "/api/fileicons", &[("Host", "app"), ("Content-Type", "application/json")], "{}").0, 403);
+    }
+
+    #[test]
     fn project_tree_rename_and_clone_draft() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();
