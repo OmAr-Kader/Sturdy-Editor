@@ -53,7 +53,7 @@ async fn fallback(State(_st): State<Arc<AppState>>, req: Request) -> Response {
     if path.starts_with("/api/") {
         return api::not_found(&req);
     }
-    assets::serve(req.method(), &path)
+    assets::serve(req.method(), &path, req.headers())
 }
 
 pub fn router(st: Arc<AppState>) -> Router {
