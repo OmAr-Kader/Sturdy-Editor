@@ -664,6 +664,35 @@ mod tests {
     }
 
     #[test]
+    fn link_open_anchors_references_and_rejections() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let text = "# Hello, **World**!\n\n## Section Two\n\n[ref][id]\n\n[id]: #section-two\n";
+        let render = serde_json::json!({ "text": text }).to_string();
+        let (s, _, b) = call("POST", "/api/render", &JSON, &render);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("<h1 id=\\\"hello-world\\\">"), "{b}");
+        assert!(b.contains("<h2 id=\\\"section-two\\\">"), "{b}");
+        // anchor lookup (text fallback when the tab has no session yet)
+        let body = serde_json::json!({ "href": "#section-two", "text": text }).to_string();
+        let (s, _, b) = call("POST", "/api/link/open", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"kind\":\"anchor\"") && b.contains("\"found\":true") && b.contains("\"slug\":\"section-two\""), "{b}");
+        // reference-style link resolves to the anchor definition
+        let body = serde_json::json!({ "ref": "id", "text": text }).to_string();
+        let (s, _, b) = call("POST", "/api/link/open", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"kind\":\"anchor\"") && b.contains("\"found\":true"), "{b}");
+        // unknown reference, dangerous scheme, missing local file
+        let body = serde_json::json!({ "ref": "nope", "text": text }).to_string();
+        assert_eq!(call("POST", "/api/link/open", &JSON, &body).0, 404);
+        let body = serde_json::json!({ "href": "javascript:alert(1)" }).to_string();
+        assert_eq!(call("POST", "/api/link/open", &JSON, &body).0, 400);
+        let body = serde_json::json!({ "href": "missing-file.md" }).to_string();
+        assert_eq!(call("POST", "/api/link/open", &JSON, &body).0, 404);
+    }
+
+    #[test]
     fn range_requests_and_bad_input() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();

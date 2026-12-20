@@ -78,6 +78,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/api/fileinfo", post(api::file_info))
         .route("/api/pathexists", post(api::path_exists))
         .route("/api/reveal", post(api::reveal))
+        .route("/api/link/open", post(api::link_open))
         .route("/api/ls", post(api::ls))
         .route("/api/project/open", post(api::project_open))
         .route("/api/rename", post(api::rename_path))

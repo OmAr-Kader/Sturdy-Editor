@@ -216,6 +216,7 @@ function createEditorNow() {
     // Tab; if nothing is accepted, focus falls through to #tabSink and suggest.js indents instead.
     nativeTab: (view) => likelySuggestion(view),
     keybindings: editorKeybindings(),
+    onLinkClick: (target) => openLinkTarget(target),
   });
   if (typeof watchCursorScroll === 'function') watchCursorScroll(ed.view);
 

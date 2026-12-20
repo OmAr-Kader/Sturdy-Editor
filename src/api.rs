@@ -7,7 +7,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
-use pulldown_cmark::{html, CodeBlockKind, Event, Options, Parser, Tag};
+use pulldown_cmark::{html, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -414,6 +414,75 @@ fn code_block_html(kind: &CodeBlockKind<'_>, text: &str) -> String {
     out
 }
 
+fn markdown_options() -> Options {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    options
+}
+
+/// Heading anchor slug, matching the preview's old JavaScript slugger:
+/// trim, lowercase, drop everything except letters/numbers/whitespace/hyphens, then collapse
+/// whitespace runs into single hyphens. Kept in Rust so anchor lookups never scan the DOM.
+fn heading_slug(text: &str) -> String {
+    let lower = text.trim().to_lowercase();
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in lower.chars() {
+        if ch.is_alphanumeric() || ch == '-' {
+            if pending_space && !out.is_empty() {
+                out.push('-');
+            }
+            pending_space = false;
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            pending_space = true;
+        }
+    }
+    out
+}
+
+/// Adds the computed `id` to every heading in a block's event stream. pulldown-cmark emits the
+/// heading start before its text, so headings are buffered until their matching end event.
+fn add_heading_ids(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
+    let mut out = Vec::with_capacity(events.len());
+    let mut i = 0;
+    while i < events.len() {
+        if let Event::Start(Tag::Heading { level, id, classes, attrs }) = &events[i] {
+            let level = *level;
+            let existing_id = id.clone();
+            let classes = classes.clone();
+            let attrs = attrs.clone();
+            let mut text = String::new();
+            let mut j = i + 1;
+            while j < events.len() {
+                match &events[j] {
+                    Event::End(TagEnd::Heading(_)) => break,
+                    Event::Text(t) | Event::Code(t) => text.push_str(t),
+                    Event::SoftBreak | Event::HardBreak => text.push(' '),
+                    _ => {}
+                }
+                j += 1;
+            }
+            let id = existing_id.or_else(|| Some(CowStr::from(heading_slug(&text))));
+            out.push(Event::Start(Tag::Heading { level, id, classes, attrs }));
+            if j < events.len() {
+                out.extend(events[i + 1..=j].iter().cloned());
+                i = j + 1;
+            } else {
+                out.extend(events[i + 1..].iter().cloned());
+                i = events.len();
+            }
+        } else {
+            out.push(events[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
 fn flush_block<'a>(cur: &mut Vec<Event<'a>>, out: &mut Vec<(String, String)>) {
     if cur.is_empty() {
         return;
@@ -429,7 +498,8 @@ fn flush_block<'a>(cur: &mut Vec<Event<'a>>, out: &mut Vec<(String, String)>) {
         code_block_html(kind, &text)
     } else {
         let mut s = String::new();
-        html::push_html(&mut s, cur.drain(..));
+        let events = add_heading_ids(cur.drain(..).collect());
+        html::push_html(&mut s, events.into_iter());
         s
     };
     cur.clear();
@@ -443,12 +513,7 @@ fn flush_block<'a>(cur: &mut Vec<Event<'a>>, out: &mut Vec<(String, String)>) {
 /// Splits the document into top-level blocks (paragraph, heading, list, code block, ...) and renders
 /// each one separately. Stable hashes let the page replace only the blocks that changed.
 fn render_blocks(text: &str) -> Vec<(String, String)> {
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_FOOTNOTES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
-    let parser = Parser::new_ext(text, options).filter(|event| {
+    let parser = Parser::new_ext(text, markdown_options()).filter(|event| {
         !matches!(event, pulldown_cmark::Event::Html(_) | pulldown_cmark::Event::InlineHtml(_))
     });
 
@@ -1172,6 +1237,211 @@ pub async fn reveal(State(st): St, req: Request) -> Res {
         return Err(ApiError::new(500, if msg.is_empty() { "Finder could not open the file".to_string() } else { msg }));
     }
     ok(json!({ "ok": true }))
+}
+
+/* ---------- Opening links from Edit / Compare / Preview ---------- */
+
+fn url_scheme(s: &str) -> Option<String> {
+    let idx = s.find(':')?;
+    if idx == 0 {
+        return None;
+    }
+    let scheme = &s[..idx];
+    let mut chars = scheme.chars();
+    if !chars.next()?.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        return None;
+    }
+    Some(scheme.to_ascii_lowercase())
+}
+
+/// Finds a heading whose slug matches `fragment`. Returns the slug and the heading's UTF-16
+/// offset (the same coordinate system as the editor caret / preview render window).
+fn find_heading(text: &str, fragment: &str) -> Option<(String, usize)> {
+    let decoded = percent_decode_str(fragment).decode_utf8_lossy();
+    let want = decoded.trim().to_lowercase();
+    if want.is_empty() {
+        return None;
+    }
+    let parser = Parser::new_ext(text, markdown_options()).into_offset_iter();
+    let mut in_heading = false;
+    let mut heading_text = String::new();
+    let mut heading_start = 0usize;
+    for (event, range) in parser {
+        match event {
+            Event::Start(Tag::Heading { .. }) => {
+                in_heading = true;
+                heading_text.clear();
+                heading_start = range.start;
+            }
+            Event::End(TagEnd::Heading(_)) if in_heading => {
+                let slug = heading_slug(&heading_text);
+                if slug == want {
+                    let offset = text.get(..heading_start).map(|s| s.encode_utf16().count()).unwrap_or(0);
+                    return Some((slug, offset));
+                }
+                in_heading = false;
+            }
+            Event::Text(t) | Event::Code(t) if in_heading => heading_text.push_str(&t),
+            Event::SoftBreak | Event::HardBreak if in_heading => heading_text.push(' '),
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn open_with_system<T: AsRef<std::ffi::OsStr>>(arg: T) -> Result<(), ApiError> {
+    let out = tokio::process::Command::new("/usr/bin/open")
+        .arg(arg)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(io_err)?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(ApiError::new(500, if msg.is_empty() { "The system could not open the link".to_string() } else { msg }));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+struct LinkOpenReq {
+    client: Option<String>,
+    href: Option<String>,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    text: Option<String>,
+}
+
+enum LinkResolved {
+    Anchor { found: bool, slug: String, offset: usize },
+    Target(String),
+}
+
+/// Resolves and opens a link target for Cmd+click in Edit/Compare and plain click in Preview.
+/// `href` is a Markdown destination/autolink; `ref` is a reference-style label resolved against
+/// the document's reference definitions. Fragments (`#heading`) are resolved to the heading slug
+/// and UTF-16 offset without touching the DOM; external URLs and local files are handed to macOS.
+pub async fn link_open(State(st): St, req: Request) -> Res {
+    let LinkOpenReq { client, href, reference, text } = body(req).await?;
+    let href_trim = href.unwrap_or_default().trim().to_string();
+    let reference = reference.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+    if reference.is_none() && href_trim.is_empty() {
+        return Err(ApiError::new(400, "Missing link"));
+    }
+    let needs_text = reference.is_some() || href_trim.starts_with('#');
+    let mut base_dir = st.root.clone();
+    let mut session_rope: Option<ropey::Rope> = None;
+    if let Some(c) = client.as_deref().filter(|c| valid_client(c)) {
+        if let Ok(sess) = session_of(&st, c) {
+            let state = sess.lock.lock().await;
+            if let Some(p) = state.path.as_ref() {
+                if let Some(parent) = p.parent() {
+                    base_dir = parent.to_path_buf();
+                }
+            }
+            if needs_text {
+                session_rope = Some(state.rope.clone());
+            }
+        }
+    }
+    let resolved = if needs_text {
+        let label = reference.clone();
+        let href_for_block = if reference.is_none() { Some(href_trim.clone()) } else { None };
+        let fallback_text = if session_rope.is_none() { text } else { None };
+        tokio::task::spawn_blocking(move || -> Result<LinkResolved, ApiError> {
+            let doc_text = match session_rope {
+                Some(rope) => rope.to_string(),
+                None => fallback_text.unwrap_or_default(),
+            };
+            let raw = if let Some(label) = label {
+                let parser = Parser::new_ext(&doc_text, markdown_options());
+                let normalized = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                parser
+                    .reference_definitions()
+                    .get(&normalized)
+                    .map(|d| d.dest.to_string())
+                    .ok_or_else(|| ApiError::new(404, "Link reference not found"))?
+            } else {
+                href_for_block.unwrap_or_default()
+            };
+            if raw.is_empty() {
+                return Err(ApiError::new(400, "Missing link"));
+            }
+            if let Some(fragment) = raw.strip_prefix('#') {
+                return Ok(match find_heading(&doc_text, fragment) {
+                    Some((slug, offset)) => LinkResolved::Anchor { found: true, slug, offset },
+                    None => LinkResolved::Anchor { found: false, slug: String::new(), offset: 0 },
+                });
+            }
+            Ok(LinkResolved::Target(raw))
+        })
+        .await
+        .map_err(|_| ApiError::new(500, "Link lookup failed"))??
+    } else {
+        LinkResolved::Target(href_trim.clone())
+    };
+    let raw = match resolved {
+        LinkResolved::Anchor { found, slug, offset } => {
+            return ok(if found {
+                json!({ "kind": "anchor", "found": true, "slug": slug, "offset": offset })
+            } else {
+                json!({ "kind": "anchor", "found": false })
+            });
+        }
+        LinkResolved::Target(raw) => raw,
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("//") {
+        let url = format!("https:{}", raw);
+        open_with_system(&url).await?;
+        return ok(json!({ "kind": "external", "url": url }));
+    }
+    if let Some(scheme) = url_scheme(&raw) {
+        match scheme.as_str() {
+            "http" | "https" | "mailto" | "tel" | "ftp" | "ftps" | "xmpp" => {
+                open_with_system(&raw).await?;
+                return ok(json!({ "kind": "external", "url": raw }));
+            }
+            "file" => { /* handled as a local path below */ }
+            "javascript" | "data" | "vbscript" | "blob" | "about" => {
+                return Err(ApiError::new(400, "Unsupported link"));
+            }
+            _ => { /* unknown scheme: fall through and try it as a local path */ }
+        }
+    } else if lower.starts_with("www.") {
+        let url = format!("https://{}", raw);
+        open_with_system(&url).await?;
+        return ok(json!({ "kind": "external", "url": url }));
+    } else if raw.contains('@') && !raw.contains('/') && !raw.contains('\\') && !raw.starts_with('.') {
+        let url = format!("mailto:{}", raw);
+        open_with_system(&url).await?;
+        return ok(json!({ "kind": "external", "url": url }));
+    }
+
+    let mut path_part = raw.as_str();
+    if lower.starts_with("file://") {
+        path_part = &raw[7..];
+        if let Some(rest) = path_part.strip_prefix("localhost") {
+            if rest.starts_with('/') {
+                path_part = rest;
+            }
+        }
+    }
+    let path_part = path_part.split(['#', '?']).next().unwrap_or("");
+    if path_part.is_empty() {
+        return Err(ApiError::new(400, "Missing file path"));
+    }
+    let decoded = percent_decode_str(path_part).decode_utf8_lossy().into_owned();
+    let abs = paths::resolve(&base_dir, &decoded);
+    let meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(ApiError::new(404, "File not found"));
+    }
+    open_with_system(&abs).await?;
+    ok(json!({ "kind": "local", "path": abs.to_string_lossy() }))
 }
 
 /// Registers a project folder chosen by the user in the app's native Open panel. Requires the

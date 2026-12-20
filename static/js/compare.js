@@ -153,7 +153,16 @@ function applyView(v, syncCompare = true) {
     if (sel) applyCursorToView(ed.view, sel.head, sel.anchor);
     if (v === 'edit' || v === 'split') ed.focus();
     // The preview was kept up to date only while visible; catch up once when it is shown again.
-    if ((v === 'split' || v === 'preview') && previewStale) render();
+    // A pending anchor from Edit/Compare is applied as soon as the preview becomes visible.
+    if (v === 'split' || v === 'preview') {
+      if (pendingPreviewAnchor) {
+        const anchor = pendingPreviewAnchor;
+        pendingPreviewAnchor = null;
+        applyPreviewAnchor(anchor);
+      } else if (previewStale) {
+        render();
+      }
+    }
   }
 }
 async function setView(view, persist = true) {
@@ -258,6 +267,7 @@ function buildCompareView(original, modified, changes) {
     onSelectionChange: () => {
       if (typeof scheduleCursorSave === 'function') scheduleCursorSave();
     },
+    onLinkClick: (target) => openLinkTarget(target),
   };
   if (changes) options.changes = changes;
   // Fade the new panes in. The old view stayed visible until this point, so the swap is a short

@@ -690,6 +690,37 @@ async function api(url, body, timeoutMs = 0, outerCtl = null, retried = false) {
   } finally { clearTimeout(timer); }
 }
 
+/* ---------- Opening links (Cmd+click in Edit/Compare, plain click in Preview) ----------
+   Rust resolves reference labels, heading anchors and local paths, then opens external URLs and
+   local files through macOS. The page only sends the clicked target. */
+async function openLinkTarget(target) {
+  const t = typeof target === 'string' ? { href: target } : (target || {});
+  const href = typeof t.href === 'string' ? t.href.trim() : '';
+  const ref = typeof t.ref === 'string' ? t.ref.trim() : '';
+  if (!href && !ref) return;
+  if (serverMode()) {
+    try {
+      const body = {};
+      if (href) body.href = href;
+      if (ref) body.ref = ref;
+      if (docSession) body.client = clientId();
+      else if (!codeLang && (ref || href.startsWith('#'))) body.text = ed.view.state.doc.toString();
+      const r = await api('/api/link/open', body, 15000);
+      if (r && r.kind === 'anchor') {
+        if (r.found) await applyPreviewAnchor(r);
+        return;
+      }
+      return;
+    } catch (err) {
+      setStatus(`Could not open link: ${err.message || err}`, true);
+      return;
+    }
+  }
+  // Static page without the helper: keep the old browser behavior.
+  if (href.startsWith('#')) { scrollPreviewToAnchorFallback(href); return; }
+  if (href && !/^(javascript|data|vbscript):/i.test(href)) window.open(href, '_blank', 'noopener');
+}
+
 const diag = { err: '', shown: false };
 
 async function detectServer() {
