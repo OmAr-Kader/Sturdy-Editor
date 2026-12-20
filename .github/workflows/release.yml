@@ -23,6 +23,7 @@ jobs:
     name: Build and Publish DMG
     runs-on: xcode-27
     timeout-minutes: 45
+    environment: release   # required for environment secrets
 
     steps:
       - name: Checkout
@@ -73,12 +74,70 @@ jobs:
           # as C via cc, so stale artifacts after an SDK bump are possible.
           key: xcode-27
 
-      # Ad-hoc signed (not notarized)
+      - name: Import signing certificate
+        id: signing
+        shell: bash
+        env:
+          CERT_P12_BASE64: ${{ secrets.APPLE_DEV_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_DEV_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          : "${CERT_P12_BASE64:?Missing APPLE_DEV_CERT_P12_BASE64}"
+          : "${CERT_PASSWORD:?Missing APPLE_DEV_CERT_PASSWORD}"
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
+
+          printf '%s' "$CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          security import "$CERT_PATH" \
+            -P "$CERT_PASSWORD" \
+            -f pkcs12 \
+            -A \
+            -k "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+          # Let codesign use the key without a UI prompt.
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+
+          # Keep the user's existing keychains in the search list.
+          EXISTING="$(security list-keychains -d user | tr -d '"' | xargs)"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $EXISTING
+
+          # Pick the identity by SHA-1 (unambiguous, no quoting problems).
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+            | grep "Apple Development" | head -1 | awk '{print $2}')"
+
+          if [[ -z "$IDENTITY" ]]; then
+            echo "No valid 'Apple Development' identity found in the imported .p12."
+            security find-identity -p codesigning "$KEYCHAIN_PATH" || true
+            exit 1
+          fi
+
+          echo "keychain=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+          echo "Signing identity: $IDENTITY"
+
+      # Development-signed (stable identity), not notarized.
       - name: Build Sturdy Editor
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEYCHAIN: ${{ steps.signing.outputs.keychain }}
+          IDENTITY: ${{ steps.signing.outputs.identity }}
         shell: bash
         run: |
+          set -euo pipefail
+          : "${TEAM_ID:?Missing APPLE_TEAM_ID}"
+
           xcodebuild \
             -project "$XCODE_PROJECT" \
             -scheme "$XCODE_SCHEME" \
@@ -89,10 +148,41 @@ jobs:
             CURRENT_PROJECT_VERSION="$VERSION" \
             MARKETING_VERSION="$VERSION" \
             ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="$IDENTITY" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN" \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=YES \
             build
+
+      - name: Verify signature (stable identity, not cdhash-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release/$APP_NAME.app"
+          HELPER_PATH="$APP_PATH/Contents/XPCServices/MDEditorHelper.xpc"
+
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+          for target in "$APP_PATH" "$HELPER_PATH"; do
+            echo "== $target"
+            codesign -dvv "$target" 2>&1 | grep -E "Identifier|Authority|TeamIdentifier" || true
+            REQ="$(codesign -d -r- "$target" 2>&1 | grep designated || true)"
+            echo "$REQ"
+            # A cdhash-only requirement means TCC grants reset on every build.
+            if [[ -z "$REQ" || "$REQ" == *'cdhash H"'* ]]; then
+              echo "Designated requirement is not identity-based: $target"
+              exit 1
+            fi
+          done
+
+          echo "App entitlements:"
+          codesign -d --entitlements - "$APP_PATH" 2>&1 || true
+          echo "Helper entitlements:"
+          codesign -d --entitlements - "$HELPER_PATH" 2>&1 || true
 
       - name: Create DMG
         shell: bash
@@ -220,3 +310,10 @@ jobs:
             --data-binary @"$RUNNER_TEMP/gist-payload.json"
 
           echo "Sparkle Gist updated successfully."
+
+      - name: Remove signing keychain
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/cert.p12"
