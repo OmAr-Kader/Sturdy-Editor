@@ -1076,6 +1076,32 @@ struct LsReq {
     dir: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct ExcludeReq {
+    names: Option<Vec<String>>,
+}
+
+/// Replaces the Global Exclude list (folder/file names hidden from Folder Mode).
+pub async fn set_excluded(State(st): St, req: Request) -> Res {
+    let ExcludeReq { names } = body(req).await?;
+    let mut set = std::collections::HashSet::new();
+    for raw in names.unwrap_or_default() {
+        let name = raw.trim();
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+            continue;
+        }
+        set.insert(name.to_string());
+    }
+    let list = {
+        let mut guard = st.excluded.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = set;
+        let mut names: Vec<String> = guard.iter().cloned().collect();
+        names.sort();
+        names
+    };
+    ok(json!({ "names": list }))
+}
+
 pub async fn ls(State(st): St, req: Request) -> Res {
     let LsReq { dir } = body(req).await?;
     let dir = dir.filter(|d| !d.is_empty()).unwrap_or_else(|| ".".into());
@@ -1084,17 +1110,18 @@ pub async fn ls(State(st): St, req: Request) -> Res {
     if !meta.is_dir() {
         return Err(ApiError::new(400, "That path is not a folder"));
     }
+    let excluded = st.excluded.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut entries: Vec<(bool, String)> = vec![]; // (is_dir, name)
     let mut rd = tokio::fs::read_dir(&abs).await.map_err(io_err)?;
     while let Some(ent) = rd.next_entry().await.map_err(io_err)? {
         let name = ent.file_name().to_string_lossy().into_owned();
         let Ok(ft) = ent.file_type().await else { continue };
-        if name.starts_with('.') || ft.is_symlink() {
+        if ft.is_symlink() || excluded.contains(&name) {
             continue;
         }
         if ft.is_dir() {
             entries.push((true, name));
-        } else if ft.is_file() && has_allowed_ext(std::path::Path::new(&name)) {
+        } else if ft.is_file() && !name.starts_with('.') && has_allowed_ext(std::path::Path::new(&name)) {
             entries.push((false, name));
         }
     }

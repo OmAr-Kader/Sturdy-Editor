@@ -46,6 +46,8 @@ pub struct AppState {
     /// Secret the app presents when it reports the result of a native file dialog. Never sent to
     /// the web page. Empty = dialogs disabled.
     pub native_token: String,
+    /// Global Exclude names from Settings: folders/files hidden from Folder Mode everywhere.
+    pub excluded: Mutex<HashSet<String>>,
 }
 
 async fn fallback(State(_st): State<Arc<AppState>>, req: Request) -> Response {
@@ -81,6 +83,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/api/reveal", post(api::reveal))
         .route("/api/link/open", post(api::link_open))
         .route("/api/ls", post(api::ls))
+        .route("/api/exclude", post(api::set_excluded))
         .route("/api/project/open", post(api::project_open))
         .route("/api/rename", post(api::rename_path))
         .route("/api/trash", post(api::trash_path))
@@ -115,7 +118,17 @@ pub fn router(st: Arc<AppState>) -> Router {
 }
 
 /// Builds the shared state from the app's configuration.
-pub(crate) fn make_state(root: PathBuf, extra_roots: Vec<PathBuf>, native_token: String) -> Arc<AppState> {
+pub(crate) fn make_state(
+    root: PathBuf,
+    extra_roots: Vec<PathBuf>,
+    native_token: String,
+    excluded_names: Vec<String>,
+) -> Arc<AppState> {
+    let excluded: HashSet<String> = excluded_names
+        .into_iter()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty() && n != "." && n != ".." && !n.contains('/') && !n.contains('\\'))
+        .collect();
     Arc::new(AppState {
         root,
         approved: Mutex::new(api::load_allowed()),
@@ -126,5 +139,6 @@ pub(crate) fn make_state(root: PathBuf, extra_roots: Vec<PathBuf>, native_token:
         save_locks: Mutex::new(HashMap::new()),
         sessions: Mutex::new(Default::default()),
         native_token,
+        excluded: Mutex::new(excluded),
     })
 }

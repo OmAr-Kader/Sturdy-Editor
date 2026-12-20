@@ -66,9 +66,16 @@ private nonisolated final class HelperConnection: @unchecked Sendable {
     private var connection: NSXPCConnection?
     private var started = false
     private var generation = 0
-    private let config: Data
+    private var config: Data
 
     init(config: Data) { self.config = config }
+
+    /// Replaces the config sent on the next start (and after a helper restart).
+    func updateConfig(_ data: Data) {
+        lock.lock()
+        config = data
+        lock.unlock()
+    }
 
     // MARK: Connection management
 
@@ -123,9 +130,9 @@ private nonisolated final class HelperConnection: @unchecked Sendable {
         c?.invalidate()
     }
 
-    private func isStarted() -> (Bool, Int) {
+    private func isStarted() -> (Bool, Int, Data) {
         lock.lock(); defer { lock.unlock() }
-        return (started && connection != nil, generation)
+        return (started && connection != nil, generation, config)
     }
 
     private func markStarted(generation gen: Int) {
@@ -136,9 +143,8 @@ private nonisolated final class HelperConnection: @unchecked Sendable {
     // MARK: Calls
 
     func ensureStarted() async throws {
-        let (alreadyStarted, gen) = isStarted()
+        let (alreadyStarted, gen, cfg) = isStarted()
         if alreadyStarted { return }
-        let cfg = config
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let once = OneShot(cont)
             do {
@@ -224,14 +230,50 @@ final class ServerManager {
         let token = bytes.map { String(format: "%02x", $0) }.joined()
         nativeToken = token
 
+        helper = HelperConnection(config: Self.configData(nativeToken: token, excludedNames: []))
+    }
+
+    private static func configData(nativeToken: String, excludedNames: [String]) -> Data {
         // Same scope as before: the home folder plus external drives.
         let config: [String: Any] = [
             "root": NSHomeDirectory(),
             "extra_roots": ["/Volumes"],
             "home": NSHomeDirectory(),
-            "native_token": token,
+            "native_token": nativeToken,
+            "excluded_names": excludedNames,
         ]
-        helper = HelperConnection(config: (try? JSONSerialization.data(withJSONObject: config)) ?? Data())
+        return (try? JSONSerialization.data(withJSONObject: config)) ?? Data()
+    }
+
+    /// Remembers the Global Exclude list for the next helper start without starting it yet.
+    func configureExcludedNames(_ names: [String]) {
+        let cleaned = Self.cleanExcludedNames(names)
+        helper.updateConfig(Self.configData(nativeToken: nativeToken, excludedNames: cleaned))
+    }
+
+    /// Pushes the Global Exclude list to the helper and remembers it for restarts.
+    func setExcludedNames(_ names: [String]) async {
+        let cleaned = Self.cleanExcludedNames(names)
+        configureExcludedNames(cleaned)
+        let body = try? JSONSerialization.data(withJSONObject: ["names": cleaned])
+        _ = try? await helper.send(
+            method: "POST",
+            target: "/api/exclude",
+            headers: ["X-MD-Editor": "1", "Content-Type": "application/json"],
+            body: body
+        )
+    }
+
+    private static func cleanExcludedNames(_ names: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in names {
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name != ".", name != "..",
+                  !name.contains("/"), !name.contains("\\") else { continue }
+            if seen.insert(name).inserted { out.append(name) }
+        }
+        return out
     }
 
     // MARK: - Lifecycle

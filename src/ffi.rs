@@ -76,6 +76,8 @@ struct Config {
     home: Option<String>,
     #[serde(default)]
     native_token: String,
+    #[serde(default)]
+    excluded_names: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -125,7 +127,7 @@ fn init_inner(config: &[u8]) -> c_int {
     else {
         return MD_ERR_INIT;
     };
-    let app = crate::router(crate::make_state(root, extra, cfg.native_token));
+    let app = crate::router(crate::make_state(root, extra, cfg.native_token, cfg.excluded_names));
     let _ = CORE.set(Core { rt, app });
     MD_OK
 }
@@ -476,18 +478,37 @@ mod tests {
         init();
         let proj = dir().join("project-tree-test");
         let sub = proj.join("sub");
+        let hidden = proj.join(".hidden");
         std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
         let a = proj.join("a.md");
         let b = sub.join("b.md");
         std::fs::write(&a, "# a\n").unwrap();
         std::fs::write(&b, "# b\n").unwrap();
+        std::fs::write(proj.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(hidden.join(".secret.md"), "# secret\n").unwrap();
 
-        // /api/ls lists folders and supported files with absolute paths.
+        // /api/ls lists folders (including dot-prefixed ones) and supported files with absolute paths.
         let body = serde_json::json!({ "dir": proj }).to_string();
         let (s, _, out) = call("POST", "/api/ls", &JSON, &body);
         assert_eq!(s, 200, "{out}");
         assert!(out.contains("\"name\":\"sub\"") && out.contains("\"name\":\"a.md\""), "{out}");
+        assert!(out.contains("\"name\":\".hidden\""), "{out}");
+        assert!(!out.contains("\"name\":\".env\""), "{out}");
         assert!(out.contains(&a.to_string_lossy().to_string()), "{out}");
+
+        // Global Exclude hides matching folder and file names from /api/ls.
+        let body = serde_json::json!({ "names": [".hidden", "a.md"] }).to_string();
+        let (s, _, out) = call("POST", "/api/exclude", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        let body = serde_json::json!({ "dir": proj }).to_string();
+        let (s, _, out) = call("POST", "/api/ls", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
+        assert!(!out.contains("\"name\":\".hidden\"") && !out.contains("\"name\":\"a.md\""), "{out}");
+        assert!(out.contains("\"name\":\"sub\""), "{out}");
+        let body = serde_json::json!({ "names": [] }).to_string();
+        let (s, _, out) = call("POST", "/api/exclude", &JSON, &body);
+        assert_eq!(s, 200, "{out}");
 
         // Real rename of a file: old path disappears, new path exists.
         let body = serde_json::json!({ "path": a, "newName": "renamed.md" }).to_string();
