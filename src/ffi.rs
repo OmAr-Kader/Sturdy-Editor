@@ -893,6 +893,113 @@ mod tests {
     }
 
     #[test]
+    fn doc_check_auto_reloads_clean_and_resolves_dirty() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        // clean: an external change is reloaded automatically
+        let f = dir().join("check-clean.md");
+        std::fs::write(&f, "v1\n").unwrap();
+        doc_open("check-clean", Some(&f));
+        std::fs::write(&f, "v2\n").unwrap();
+        let body = serde_json::json!({ "client": "check-clean" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/check", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!((v["changed"].as_bool(), v["dirty"].as_bool(), v["reloaded"].as_bool()), (Some(true), Some(false), Some(true)), "{v}");
+        assert_eq!(v["rev"].as_u64(), Some(0), "{v}");
+        assert_eq!(doc_text_all("check-clean"), "v2\n");
+        let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body);
+        assert_eq!((s, b.contains("\"dirty\":false")), (200, true), "{b}");
+        let (s, _, b) = call("POST", "/api/doc/check", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["changed"].as_bool(), Some(false), "{v}");
+
+        // dirty: check reports the conflict; accept-disk keeps the draft and lets Save overwrite
+        let f2 = dir().join("check-dirty.md");
+        std::fs::write(&f2, "v1\n").unwrap();
+        doc_open("check-dirty", Some(&f2));
+        doc_delta_ok("check-dirty", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "draft " }]), 9);
+        std::fs::write(&f2, "v2\n").unwrap();
+        let body2 = serde_json::json!({ "client": "check-dirty" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/check", &JSON, &body2);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!((v["changed"].as_bool(), v["dirty"].as_bool(), v["reloaded"].as_bool()), (Some(true), Some(true), Some(false)), "{v}");
+        assert_eq!(doc_text_all("check-dirty"), "draft v1\n");
+        let (s, _, b) = call("POST", "/api/doc/accept-disk", &JSON, &body2);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"dirty\":true"), "{b}");
+        let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body2);
+        assert_eq!((s, b.contains("\"dirty\":true")), (200, true), "{b}");
+        let (s, _, b) = call("POST", "/api/doc/flush", &JSON, &body2);
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "draft v1\n");
+
+        // dirty: discard reloads the disk copy and clears dirty
+        let f3 = dir().join("check-discard.md");
+        std::fs::write(&f3, "v1\n").unwrap();
+        doc_open("check-discard", Some(&f3));
+        doc_delta_ok("check-discard", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "draft " }]), 9);
+        std::fs::write(&f3, "v2\n").unwrap();
+        let body3 = serde_json::json!({ "client": "check-discard" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/reload", &JSON, &body3);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!((v["reloaded"].as_bool(), v["dirty"].as_bool()), (Some(true), Some(false)), "{v}");
+        assert_eq!(doc_text_all("check-discard"), "v2\n");
+        let (s, _, b) = call("POST", "/api/doc/dirty", &JSON, &body3);
+        assert_eq!((s, b.contains("\"dirty\":false")), (200, true), "{b}");
+    }
+
+    #[test]
+    fn doc_open_reports_disk_changed_only_for_dirty_drafts() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        // dirty snapshot + external change: draft kept, diskChanged reported
+        let f = dir().join("open-changed-dirty.md");
+        std::fs::write(&f, "v1\n").unwrap();
+        doc_open("open-changed-dirty", Some(&f));
+        doc_delta_ok("open-changed-dirty", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "draft " }]), 9);
+        let body = serde_json::json!({ "client": "open-changed-dirty" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/snapshot", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        std::fs::write(&f, "v2\n").unwrap();
+        evict_session("open-changed-dirty");
+        let v = doc_open("open-changed-dirty", Some(&f));
+        assert_eq!((v["resumed"].as_bool(), v["dirty"].as_bool(), v["diskChanged"].as_bool()), (Some(true), Some(true), Some(true)), "{v}");
+        assert_eq!(doc_text_all("open-changed-dirty"), "draft v1\n");
+
+        // clean snapshot + external change: disk wins silently
+        let f2 = dir().join("open-changed-clean.md");
+        std::fs::write(&f2, "v1\n").unwrap();
+        doc_open("open-changed-clean", Some(&f2));
+        let body2 = serde_json::json!({ "client": "open-changed-clean" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/snapshot", &JSON, &body2);
+        assert_eq!(s, 200, "{b}");
+        std::fs::write(&f2, "v2\n").unwrap();
+        evict_session("open-changed-clean");
+        let v = doc_open("open-changed-clean", Some(&f2));
+        assert_eq!((v["resumed"].as_bool(), v["dirty"].as_bool(), v["diskChanged"].as_bool()), (Some(false), Some(false), Some(false)), "{v}");
+        assert_eq!(doc_text_all("open-changed-clean"), "v2\n");
+
+        // dirty snapshot + metadata-only touch (same bytes): no diskChanged
+        let f3 = dir().join("open-touched-dirty.md");
+        std::fs::write(&f3, "v1\n").unwrap();
+        doc_open("open-touched-dirty", Some(&f3));
+        doc_delta_ok("open-touched-dirty", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "draft " }]), 9);
+        let body3 = serde_json::json!({ "client": "open-touched-dirty" }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/snapshot", &JSON, &body3);
+        assert_eq!(s, 200, "{b}");
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(&f3, "v1\n").unwrap();
+        evict_session("open-touched-dirty");
+        let v = doc_open("open-touched-dirty", Some(&f3));
+        assert_eq!((v["resumed"].as_bool(), v["dirty"].as_bool(), v["diskChanged"].as_bool()), (Some(true), Some(true), Some(false)), "{v}");
+        assert_eq!(doc_text_all("open-touched-dirty"), "draft v1\n");
+    }
+
+    #[test]
     fn doc_session_reopen_identical_content_is_clean_after_external_touch() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();

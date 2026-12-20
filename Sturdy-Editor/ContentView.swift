@@ -78,6 +78,7 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             viewModel.refreshSelectedProjectTree()
+            viewModel.checkSelectedDisk()
         }
         .onReceive(NotificationCenter.default.publisher(for: .newTabRequested)) { _ in
             viewModel.addTab()

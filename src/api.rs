@@ -1645,7 +1645,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
     // "Open in new tab": clone the source tab's live draft (or its journal) instead of starting
     // from disk, so unsaved edits follow the user into the new tab.
     if let Some(source) = clone_from.filter(|s| valid_client(s) && *s != client) {
-        let mut cloned: Option<(ropey::Rope, ropey::Rope, u64, bool, String, u64)> = None;
+        let mut cloned: Option<(ropey::Rope, ropey::Rope, u64, bool, String, u64, String)> = None;
         let src = st.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&source);
         if let Some(src_sess) = src {
             let state = src_sess.lock.lock().await;
@@ -1657,6 +1657,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
                     state.crlf,
                     state.base_mtime.clone(),
                     state.base_bytes,
+                    state.base_hash.clone(),
                 ));
             }
         }
@@ -1671,6 +1672,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
             .await
             .map_err(|_| ApiError::new(500, "Session recovery failed"))?;
             let baseline = file.as_ref().map(|(_, _, r, _)| r.clone()).unwrap_or_default();
+            let base_hash = docsession::rope_hash(&baseline);
             cloned = Some((
                 recovered.rope,
                 baseline,
@@ -1678,15 +1680,18 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
                 recovered.crlf,
                 file.as_ref().map(|(m, _, _, _)| m.clone()).unwrap_or_default(),
                 file.as_ref().map(|(_, b, _, _)| *b).unwrap_or(0),
+                base_hash,
             ));
         }
-        if let Some((rope, baseline_rope, rev, crlf, base_mtime, base_bytes)) = cloned {
+        if let Some((rope, baseline_rope, rev, crlf, base_mtime, base_bytes, base_hash)) = cloned {
             let journal = docsession::journal_path(&client, abs.as_deref());
             let journal2 = journal.clone();
             let client2 = client.clone();
             let abs3 = abs.clone();
             let rope2 = rope.clone();
+            let baseline2 = baseline_rope.clone();
             let mtime2 = base_mtime.clone();
+            let hash2 = base_hash.clone();
             tokio::task::spawn_blocking(move || {
                 docsession::journal_snapshot(
                     &journal2,
@@ -1694,9 +1699,11 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
                     abs3.as_deref(),
                     rev,
                     &rope2,
+                    &baseline2,
                     crlf,
                     &mtime2,
                     base_bytes,
+                    &hash2,
                 )
             })
             .await
@@ -1714,6 +1721,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
                     crlf,
                     base_mtime,
                     base_bytes,
+                    base_hash,
                 }),
             });
             st.sessions.lock().unwrap_or_else(|e| e.into_inner()).put(sess);
@@ -1729,6 +1737,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
                 "reason": reason,
                 "resumed": dirty,
                 "dirty": dirty,
+                "diskChanged": false,
                 "path": abs.as_ref().map(|p| rel(&st.root, p)).unwrap_or_default(),
                 "name": abs.as_ref().map(|p| file_name(p)).unwrap_or_default(),
             }));
@@ -1750,6 +1759,8 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
 
     let base_mtime = file.as_ref().map(|(m, _, _, _)| m.clone()).unwrap_or_default();
     let base_bytes = file.as_ref().map(|(_, b, _, _)| *b).unwrap_or(0);
+    let baseline_rope = file.as_ref().map(|(_, _, rope, _)| rope.clone()).unwrap_or_default();
+    let base_hash = docsession::rope_hash(&baseline_rope);
     let sess = Arc::new(docsession::DocSession {
         client: client.clone(),
         lock: tokio::sync::Mutex::new(docsession::SessionState {
@@ -1758,16 +1769,16 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
             rev: rec.rev,
             rope: rec.rope.clone(),
             // the flushed baseline: the file as it was opened, or the mirror at the last flush
-            baseline_rope: file.as_ref().map(|(_, _, rope, _)| rope.clone()).unwrap_or_default(),
+            baseline_rope: baseline_rope.clone(),
             crlf: rec.crlf,
             base_mtime: base_mtime.clone(),
             base_bytes,
+            base_hash,
         }),
     });
     st.sessions.lock().unwrap_or_else(|e| e.into_inner()).put(sess);
     // Content-compared, exactly like /api/doc/dirty and Compare: identical content is clean no
     // matter how many journal entries or external touches it took to get there.
-    let baseline_rope = file.as_ref().map(|(_, _, rope, _)| rope.clone()).unwrap_or_default();
     let dirty = rec.rope != baseline_rope;
     ok(json!({
         "rev": rec.rev,
@@ -1783,6 +1794,7 @@ pub async fn doc_open(State(st): St, req: Request) -> Res {
         "reason": reason,
         "resumed": rec.resumed,
         "dirty": dirty,
+        "diskChanged": rec.disk_changed,
         "path": abs.as_ref().map(|p| rel(&st.root, p)).unwrap_or_default(),
         "name": abs.as_ref().map(|p| file_name(p)).unwrap_or_default(),
     }))
@@ -1815,8 +1827,8 @@ pub async fn doc_delta(State(st): St, req: Request) -> Res {
     }
     let new_rev = state.rev + 1;
     let rope = state.rope.clone();
-    let (path, journal, base_mtime, base_bytes, crlf) =
-        (state.path.clone(), state.journal.clone(), state.base_mtime.clone(), state.base_bytes, state.crlf);
+    let (path, journal, base_mtime, base_bytes, base_hash, crlf) =
+        (state.path.clone(), state.journal.clone(), state.base_mtime.clone(), state.base_bytes, state.base_hash.clone(), state.crlf);
 
     let client2 = sess.client.clone();
     let applied = tokio::task::spawn_blocking(move || -> std::io::Result<Result<ropey::Rope, ()>> {
@@ -1827,7 +1839,7 @@ pub async fn doc_delta(State(st): St, req: Request) -> Res {
         if rope.len_utf16_cu() != want_len {
             return Ok(Err(()));
         }
-        docsession::journal_entry(&journal, &client2, path.as_deref(), new_rev, &edits, &base_mtime, base_bytes, crlf)?;
+        docsession::journal_entry(&journal, &client2, path.as_deref(), new_rev, &edits, &base_mtime, base_bytes, &base_hash, crlf)?;
         Ok(Ok(rope))
     })
     .await
@@ -1891,18 +1903,20 @@ pub async fn doc_snapshot(State(st): St, req: Request) -> Res {
         return resync();
     };
     let state = sess.lock.lock().await;
-    let (rev, rope, crlf, base_mtime, base_bytes, path, journal) = (
+    let (rev, rope, baseline, crlf, base_mtime, base_bytes, base_hash, path, journal) = (
         state.rev,
         state.rope.clone(),
+        state.baseline_rope.clone(),
         state.crlf,
         state.base_mtime.clone(),
         state.base_bytes,
+        state.base_hash.clone(),
         state.path.clone(),
         state.journal.clone(),
     );
     let client2 = sess.client.clone();
     tokio::task::spawn_blocking(move || {
-        docsession::journal_snapshot(&journal, &client2, path.as_deref(), rev, &rope, crlf, &base_mtime, base_bytes)
+        docsession::journal_snapshot(&journal, &client2, path.as_deref(), rev, &rope, &baseline, crlf, &base_mtime, base_bytes, &base_hash)
     })
     .await
     .map_err(|_| ApiError::new(500, "Snapshot failed"))?
@@ -1981,6 +1995,219 @@ pub async fn doc_dirty(State(st): St, req: Request) -> Res {
         .await
         .map_err(|_| ApiError::new(500, "Dirty check failed"))?;
     ok(json!({ "dirty": dirty }))
+}
+
+/* ---------- disk-change checks on tab/app resume ---------- */
+
+struct DiskFile {
+    rope: ropey::Rope,
+    crlf: bool,
+    mtime: String,
+    bytes: u64,
+    max_line: usize,
+    readonly: bool,
+    reason: String,
+    hash: String,
+}
+
+async fn read_disk_file(path: &std::path::Path) -> Result<DiskFile, ApiError> {
+    let meta = tokio::fs::metadata(path).await.map_err(io_err)?;
+    if !meta.is_file() {
+        return Err(ApiError::new(400, "That path is not a file"));
+    }
+    if meta.len() > docsession::OPEN_LIMIT {
+        return Err(ApiError::new(
+            413,
+            format!(
+                "This file is {} MB; the largest file that opens is {} MB",
+                meta.len() / (1024 * 1024),
+                docsession::OPEN_LIMIT / (1024 * 1024)
+            ),
+        ));
+    }
+    let raw = tokio::fs::read(path).await.map_err(io_err)?;
+    let mtime = mtime_tag(&meta);
+    let bytes = meta.len();
+    let (rope, crlf, max_line, readonly, reason, hash) = tokio::task::spawn_blocking(move || {
+        let problem = text_problem(&raw);
+        let crlf = raw.windows(2).any(|w| w == b"\r\n");
+        let text = docsession::normalize_text(&String::from_utf8_lossy(&raw));
+        let rope = ropey::Rope::from_str(&text);
+        let hash = docsession::rope_hash(&rope);
+        let max_line = max_line_len(&raw);
+        (rope, crlf, max_line, problem.is_some(), problem.unwrap_or("").to_string(), hash)
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Read failed"))?;
+    Ok(DiskFile { rope, crlf, mtime, bytes, max_line, readonly, reason, hash })
+}
+
+fn apply_disk_reload_state(state: &mut docsession::SessionState, disk: &DiskFile) {
+    state.rope = disk.rope.clone();
+    state.baseline_rope = disk.rope.clone();
+    state.rev = 0;
+    state.crlf = disk.crlf;
+    state.base_mtime = disk.mtime.clone();
+    state.base_bytes = disk.bytes;
+    state.base_hash = disk.hash.clone();
+}
+
+fn disk_reload_json(st: &AppState, path: &std::path::Path, disk: &DiskFile, changed: bool) -> Value {
+    json!({
+        "changed": changed,
+        "dirty": false,
+        "reloaded": true,
+        "rev": 0,
+        "bytes": disk.rope.len_bytes() as u64,
+        "len": disk.rope.len_utf16_cu(),
+        "file_bytes": disk.bytes,
+        "crlf": disk.crlf,
+        "mtime": disk.mtime,
+        "max_line": disk.max_line,
+        "readonly": disk.readonly,
+        "reason": disk.reason,
+        "resumed": false,
+        "path": rel(&st.root, path),
+        "name": file_name(path),
+    })
+}
+
+/// Called when a tab resumes (tab switch, app activation, boot). Compares the linked file on
+/// disk with the session's flushed baseline. A clean session is reloaded from disk silently; a
+/// dirty session is left untouched and reported so the page can ask the user what to do.
+pub async fn doc_check(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let mut state = sess.lock.lock().await;
+    let Some(path) = state.path.clone() else {
+        let dirty = state.rope != state.baseline_rope;
+        return ok(json!({ "changed": false, "dirty": dirty }));
+    };
+    let meta = tokio::fs::metadata(&path).await.map_err(io_err)?;
+    if !meta.is_file() {
+        return Err(ApiError::new(400, "That path is not a file"));
+    }
+    let mtime = mtime_tag(&meta);
+    let size = meta.len();
+    if !state.base_mtime.is_empty() && mtime == state.base_mtime && size == state.base_bytes {
+        let dirty = state.rope != state.baseline_rope;
+        return ok(json!({ "changed": false, "dirty": dirty, "mtime": mtime }));
+    }
+    let disk = read_disk_file(&path).await?;
+    if disk.rope == state.baseline_rope {
+        // Metadata moved (e.g. a touch) but the content is still the baseline.
+        state.base_mtime = disk.mtime.clone();
+        state.base_bytes = disk.bytes;
+        state.base_hash = disk.hash.clone();
+        if state.rope == state.baseline_rope {
+            state.crlf = disk.crlf;
+        }
+        let dirty = state.rope != state.baseline_rope;
+        return ok(json!({ "changed": false, "dirty": dirty, "mtime": disk.mtime }));
+    }
+    let dirty = state.rope != state.baseline_rope;
+    if !dirty {
+        apply_disk_reload_state(&mut state, &disk);
+        let _ = tokio::fs::remove_file(&state.journal).await;
+        return ok(disk_reload_json(&st, &path, &disk, true));
+    }
+    if state.rope == disk.rope {
+        // The external write produced exactly the draft: adopt it as the new baseline, clean.
+        state.baseline_rope = disk.rope.clone();
+        state.crlf = disk.crlf;
+        state.base_mtime = disk.mtime.clone();
+        state.base_bytes = disk.bytes;
+        state.base_hash = disk.hash.clone();
+        let _ = tokio::fs::remove_file(&state.journal).await;
+        return ok(json!({
+            "changed": true,
+            "dirty": false,
+            "reloaded": false,
+            "clean": true,
+            "mtime": disk.mtime,
+        }));
+    }
+    ok(json!({
+        "changed": true,
+        "dirty": true,
+        "reloaded": false,
+        "mtime": disk.mtime,
+    }))
+}
+
+/// User chose "Discard changes and reload": replace the mirror and baseline with the disk file
+/// and drop the journal, keeping the tab linked to the same path.
+pub async fn doc_reload(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let mut state = sess.lock.lock().await;
+    let path = state
+        .path
+        .clone()
+        .ok_or_else(|| ApiError::new(409, "This document is not linked to a file"))?;
+    let disk = read_disk_file(&path).await?;
+    apply_disk_reload_state(&mut state, &disk);
+    let _ = tokio::fs::remove_file(&state.journal).await;
+    ok(disk_reload_json(&st, &path, &disk, true))
+}
+
+/// User chose "Continue with overwrite": keep the unsaved draft and mark it dirty, but move the
+/// session's flushed baseline to the disk file so the next Save overwrites it without asking
+/// again. The journal is rewritten with the new baseline + a snapshot of the draft.
+pub async fn doc_accept_disk(State(st): St, req: Request) -> Res {
+    let DocClientReq { client } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let mut state = sess.lock.lock().await;
+    let path = state
+        .path
+        .clone()
+        .ok_or_else(|| ApiError::new(409, "This document is not linked to a file"))?;
+    let disk = read_disk_file(&path).await?;
+    state.baseline_rope = disk.rope.clone();
+    state.base_mtime = disk.mtime.clone();
+    state.base_bytes = disk.bytes;
+    state.base_hash = disk.hash.clone();
+    let (rev, rope, baseline, crlf, journal, base_mtime, base_bytes, base_hash) = (
+        state.rev,
+        state.rope.clone(),
+        state.baseline_rope.clone(),
+        state.crlf,
+        state.journal.clone(),
+        state.base_mtime.clone(),
+        state.base_bytes,
+        state.base_hash.clone(),
+    );
+    let client2 = sess.client.clone();
+    let path2 = path.clone();
+    tokio::task::spawn_blocking(move || {
+        docsession::journal_snapshot(
+            &journal,
+            &client2,
+            Some(path2.as_path()),
+            rev,
+            &rope,
+            &baseline,
+            crlf,
+            &base_mtime,
+            base_bytes,
+            &base_hash,
+        )
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Snapshot failed"))?
+    .map_err(io_err)?;
+    let dirty = state.rope != state.baseline_rope;
+    ok(json!({
+        "ok": true,
+        "dirty": dirty,
+        "mtime": disk.mtime,
+        "bytes": disk.bytes,
+        "readonly": disk.readonly,
+        "reason": disk.reason,
+    }))
 }
 
 /// True when this tab's mirror is an untouched new document: no file linked and nothing but
@@ -2126,16 +2353,20 @@ pub async fn doc_flush(State(st): St, req: Request) -> Res {
     }
     let (rope, crlf, rev, journal) = (state.rope.clone(), state.crlf, state.rev, state.journal.clone());
     let rope_at_rev = rope.clone();
-    let bytes = tokio::task::spawn_blocking(move || docsession::rope_to_bytes(&rope, crlf))
-        .await
-        .map_err(|_| ApiError::new(500, "Flush failed"))?;
+    let rope_for_hash = rope_at_rev.clone();
+    let (bytes, base_hash) = tokio::task::spawn_blocking(move || {
+        (docsession::rope_to_bytes(&rope, crlf), docsession::rope_hash(&rope_for_hash))
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Flush failed"))?;
     let (path_shown, bytes_written, mtime) = save_bytes(&st, path.clone(), bytes, false, false).await?;
 
     // rotate the journal to a flush marker and bring the session's flushed baseline in step
     let client2 = sess.client.clone();
     let mtime_for_journal = mtime.clone();
+    let hash_for_journal = base_hash.clone();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        docsession::journal_flush_marker(&journal, &client2, Some(path.as_path()), rev, &mtime_for_journal, bytes_written, crlf)
+        docsession::journal_flush_marker(&journal, &client2, Some(path.as_path()), rev, &mtime_for_journal, bytes_written, &hash_for_journal, crlf)
     })
     .await
     .map_err(|_| ApiError::new(500, "Flush failed"))?
@@ -2144,6 +2375,7 @@ pub async fn doc_flush(State(st): St, req: Request) -> Res {
     state.baseline_rope = rope_at_rev;
     state.base_mtime = mtime.clone();
     state.base_bytes = bytes_written;
+    state.base_hash = base_hash;
     ok(json!({ "ok": true, "path": path_shown, "bytes": bytes_written, "mtime": mtime }))
 }
 
@@ -2158,9 +2390,12 @@ pub async fn doc_saveas(State(st): St, req: Request) -> Res {
 
     let (rope, crlf, rev) = (state.rope.clone(), state.crlf, state.rev);
     let rope_at_rev = rope.clone();
-    let bytes = tokio::task::spawn_blocking(move || docsession::rope_to_bytes(&rope, crlf))
-        .await
-        .map_err(|_| ApiError::new(500, "Save failed"))?;
+    let rope_for_hash = rope_at_rev.clone();
+    let (bytes, base_hash) = tokio::task::spawn_blocking(move || {
+        (docsession::rope_to_bytes(&rope, crlf), docsession::rope_hash(&rope_for_hash))
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "Save failed"))?;
     let (path_shown, bytes_written, mtime) = save_bytes(&st, abs.clone(), bytes, true, overwrite.unwrap_or(false)).await?;
 
     // re-key: the journal moves to the new path; the old one is spent
@@ -2169,8 +2404,9 @@ pub async fn doc_saveas(State(st): St, req: Request) -> Res {
     let new_journal = docsession::journal_path(&client2, Some(&abs));
     let abs_for_state = abs.clone();
     let mtime_for_journal = mtime.clone();
+    let hash_for_journal = base_hash.clone();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        docsession::journal_flush_marker(&new_journal, &client2, Some(abs.as_path()), rev, &mtime_for_journal, bytes_written, crlf)?;
+        docsession::journal_flush_marker(&new_journal, &client2, Some(abs.as_path()), rev, &mtime_for_journal, bytes_written, &hash_for_journal, crlf)?;
         let _ = std::fs::remove_file(&old_journal);
         Ok(())
     })
@@ -2182,6 +2418,7 @@ pub async fn doc_saveas(State(st): St, req: Request) -> Res {
     state.baseline_rope = rope_at_rev;
     state.base_mtime = mtime.clone();
     state.base_bytes = bytes_written;
+    state.base_hash = base_hash;
     ok(json!({ "ok": true, "path": path_shown, "bytes": bytes_written, "mtime": mtime }))
 }
 

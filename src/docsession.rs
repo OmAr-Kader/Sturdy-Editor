@@ -53,6 +53,10 @@ struct JHeader {
     base_mtime: String,
     #[serde(default)]
     base_bytes: u64,
+    /// Content hash of the flushed baseline, so a metadata-only touch (same bytes, new mtime)
+    /// is not mistaken for an external edit.
+    #[serde(default)]
+    base_hash: String,
     #[serde(default)]
     crlf: bool,
 }
@@ -91,6 +95,8 @@ pub struct SessionState {
     /// mtime/size of the file the flushed base was written from (updated at flush).
     pub base_mtime: String,
     pub base_bytes: u64,
+    /// Content hash of `baseline_rope` (updated whenever the baseline moves).
+    pub base_hash: String,
 }
 
 pub struct DocSession {
@@ -281,6 +287,8 @@ pub struct Recovered {
     pub crlf: bool,
     /// Recovered content differs from the file on disk.
     pub resumed: bool,
+    /// The file on disk changed since the journal's baseline and a draft was recovered.
+    pub disk_changed: bool,
 }
 
 /// The file the session is linked to: (mtime tag, size, LF-normalized rope, crlf flag).
@@ -288,9 +296,21 @@ pub type FileBase = (String, u64, Rope, bool);
 
 fn fresh(file: &Option<FileBase>) -> Recovered {
     match file {
-        Some((_, _, rope, crlf)) => Recovered { rope: rope.clone(), rev: 0, crlf: *crlf, resumed: false },
-        None => Recovered { rope: Rope::new(), rev: 0, crlf: false, resumed: false },
+        Some((_, _, rope, crlf)) => Recovered { rope: rope.clone(), rev: 0, crlf: *crlf, resumed: false, disk_changed: false },
+        None => Recovered { rope: Rope::new(), rev: 0, crlf: false, resumed: false, disk_changed: false },
     }
+}
+
+/// FNV-1a hash of the rope's UTF-8 bytes, without materializing the whole document.
+pub fn rope_hash(rope: &Rope) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in rope.chunks() {
+        for b in chunk.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{h:016x}")
 }
 
 /// Decides what the mirror is at open time. See the module comment for the conflict rules.
@@ -301,11 +321,18 @@ pub fn recover(client: &str, path: Option<&Path>, file: Option<FileBase>) -> Rec
     };
 
     // Does the file on disk still match what the mirror's flushed base was written from?
-    let file_matches = match (&file, &j.marker) {
+    // Metadata is the fast path; if only the mtime/size moved, compare the content hash so a
+    // touch that kept the same bytes is not treated as an external edit.
+    let meta_matches = match (&file, &j.marker) {
         (Some((m, b, _, _)), Some((_, mk))) => *m == mk.mtime && *b == mk.bytes,
         (Some((m, b, _, _)), None) => *m == j.header.base_mtime && *b == j.header.base_bytes,
         (None, _) => false,
     };
+    let content_matches = match (&file, &j.header.base_hash) {
+        (Some((_, _, rope, _)), h) if !h.is_empty() => rope_hash(rope) == *h,
+        _ => false,
+    };
+    let file_matches = meta_matches || content_matches;
 
     // Candidate bases, best rev wins (a tie prefers the snapshot: it is self-contained).
     let file_cand = file.as_ref().filter(|_| file_matches).map(|(m, b, rope, _)| {
@@ -360,6 +387,7 @@ pub fn recover(client: &str, path: Option<&Path>, file: Option<FileBase>) -> Rec
         rope,
         rev,
         resumed: true,
+        disk_changed: path.is_some() && !file_matches,
     }
 }
 
@@ -601,6 +629,7 @@ pub fn journal_entry(
     edits: &[Edit],
     base_mtime: &str,
     base_bytes: u64,
+    base_hash: &str,
     crlf: bool,
 ) -> std::io::Result<()> {
     if !journal.exists() {
@@ -613,6 +642,7 @@ pub fn journal_entry(
             path: path.map(|p| p.to_string_lossy().into_owned()),
             base_mtime: base_mtime.to_string(),
             base_bytes,
+            base_hash: base_hash.to_string(),
             crlf,
         };
         append_line(journal, &header)?;
@@ -620,44 +650,48 @@ pub fn journal_entry(
     append_line(journal, &JEntry { rev, edits: edits.to_vec() })
 }
 
-/// Rewrites the journal to header + last flush marker + a snapshot of the whole mirror (the
-/// "cached whole version"). Called when a tab is suspended: it bounds the journal and keeps
-/// the draft recoverable even if the file later changes on disk.
+/// Rewrites the journal to header + a snapshot of the whole mirror (the "cached whole version").
+/// Called when a tab is suspended: it bounds the journal and keeps the draft recoverable even if
+/// the file later changes on disk. A clean session has nothing beyond the file, so its journal is
+/// simply removed: a later external edit must win silently, not resurrect the old content.
 pub fn journal_snapshot(
     journal: &Path,
     client: &str,
     path: Option<&Path>,
     rev: u64,
     rope: &Rope,
+    baseline: &Rope,
     crlf: bool,
     base_mtime: &str,
     base_bytes: u64,
+    base_hash: &str,
 ) -> std::io::Result<()> {
-    let j = read_journal(journal, client);
-    let header = match &j {
-        Some(old) => old.header.clone(),
-        None => JHeader {
-            v: JOURNAL_V,
-            client: client.to_string(),
-            path: path.map(|p| p.to_string_lossy().into_owned()),
-            base_mtime: base_mtime.to_string(),
-            base_bytes,
-            crlf,
-        },
+    if rope == baseline {
+        let _ = std::fs::remove_file(journal);
+        return Ok(());
+    }
+    let header = JHeader {
+        v: JOURNAL_V,
+        client: client.to_string(),
+        path: path.map(|p| p.to_string_lossy().into_owned()),
+        base_mtime: base_mtime.to_string(),
+        base_bytes,
+        base_hash: base_hash.to_string(),
+        crlf,
     };
-    let marker = j.as_ref().and_then(|old| old.marker.as_ref().map(|(_, m)| m.clone()));
     let snap = JSnap { snap: true, rev, text: rope.to_string() };
-    rotate_journal(journal, &header, marker.as_ref(), &snap)
+    rotate_journal(journal, &header, None, &snap)
 }
 
 /// Rewrites the journal to header + flush marker after a successful flush.
-pub fn journal_flush_marker(journal: &Path, client: &str, path: Option<&Path>, rev: u64, mtime: &str, bytes: u64, crlf: bool) -> std::io::Result<()> {
+pub fn journal_flush_marker(journal: &Path, client: &str, path: Option<&Path>, rev: u64, mtime: &str, bytes: u64, base_hash: &str, crlf: bool) -> std::io::Result<()> {
     let header = JHeader {
         v: JOURNAL_V,
         client: client.to_string(),
         path: path.map(|p| p.to_string_lossy().into_owned()),
         base_mtime: mtime.to_string(),
         base_bytes: bytes,
+        base_hash: base_hash.to_string(),
         crlf,
     };
     let marker = JMarker { flush: true, rev, mtime: mtime.to_string(), bytes };

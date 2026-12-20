@@ -421,6 +421,14 @@ final class BrowserTab: NSObject, Identifiable {
         )
     }
 
+    /// Checks the linked file on disk when the tab/app becomes active again.
+    func checkDiskForChanges() async {
+        guard let page, !page.isLoading else { return }
+        _ = try? await page.callJavaScript(
+            "return window.mdEditorCheckDisk ? await window.mdEditorCheckDisk() : false"
+        )
+    }
+
     // MARK: - Project / path updates from the page
 
     private func handleProjectMessage(_ message: Any) {

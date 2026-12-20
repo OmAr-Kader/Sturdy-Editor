@@ -582,16 +582,21 @@ function flushDeltaForSuspension() {
 
 // Caches the whole mirror in the journal (the helper writes its own copy; no text crosses the
 // wire). No file on disk is written — the file only ever changes through an explicit Save.
+// Returns the fetch promise so suspension/termination can await the snapshot before the page
+// is torn down (an aborted snapshot would leave only raw entries, which cannot be replayed
+// onto an externally changed file).
 function fireDocSnapshot() {
-  if (!docSession || !docSession.alive) return;
+  if (!docSession || !docSession.alive) return Promise.resolve();
   try {
-    fetch('/api/doc/snapshot', {
+    return fetch('/api/doc/snapshot', {
       method: 'POST',
       headers: DELTA_HEADERS,
       body: JSON.stringify({ client: clientId() }),
       keepalive: true,
     }).catch(() => {});
-  } catch (e) { /* ignore */ }
+  } catch (e) {
+    return Promise.resolve();
+  }
 }
 
 // Ends this tab's session for `path` (or the current one). Called when a different document

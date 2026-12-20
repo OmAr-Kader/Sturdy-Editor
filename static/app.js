@@ -71,8 +71,10 @@ async function openLastFromLauncher() {
 window.mdEditorFlush = async () => {
   clearTimeout(saveTimer);
   if (serverMode()) {
-    flushDeltaForSuspension();
-    fireDocSnapshot();
+    // Swift awaits this before tearing the page down: let pending edits land in the journal,
+    // then wait for the snapshot so a dirty draft survives even if the file changes on disk.
+    await drainDelta();
+    await fireDocSnapshot();
   } else if (docReady) {
     store.set(KEYS.doc, hugeMode ? '' : ed.getValue());
     store.set(KEYS.docOf, linkId());
@@ -102,6 +104,13 @@ window.mdEditorOpenFile = async (path) => {
   return true;
 };
 window.mdEditorOpenProject = async (path) => { await bootReady; await setProject(path); return true; };
+
+// Called by Sturdy Editor.app when the tab or app becomes active again. The helper compares the
+// linked file on disk with the session; a clean tab reloads silently, a dirty tab asks first.
+window.mdEditorCheckDisk = async () => {
+  if (!bootComplete) return false;
+  return checkDiskForCurrentTab();
+};
 
 // Read by Sturdy Editor.app before reusing or dropping a tab. The decision lives in the helper,
 // which owns the rope; the local check below is only the fallback for a tab without a live session
@@ -297,6 +306,7 @@ async function restoreSessionDraft() {
   scheduleSave();
   scheduleDirtyCheck();   // the chip must converge to the content truth even if a flag leaked in
   if (docReady) await restoreCursorPosition();   // focus Edit/Compare after a retry succeeds too
+  if (docReady && link && r.diskChanged && r.dirty) await resolveDiskConflictAfterOpen(r);
 }
 
 function bootApp() {

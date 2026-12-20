@@ -764,6 +764,28 @@ button, select, input { font: inherit; color: inherit; }
 
 .diag p { margin: 0 0 10px; line-height: 1.5; }
 .diag-actions button.btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+
+.disk-modal {
+  position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center;
+  padding: 16px; background: rgba(0, 0, 0, .38);
+}
+.disk-modal-box {
+  width: min(480px, calc(100vw - 32px)); padding: 18px 20px 16px;
+  background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, .32); font: 13px/1.5 var(--ui);
+}
+.disk-modal-box h2 { margin: 0 0 8px; font-size: 15px; }
+.disk-modal-box .verdict { margin: 0 0 10px; line-height: 1.5; font-weight: 600; overflow-wrap: anywhere; }
+.disk-modal-box p { margin: 0 0 10px; line-height: 1.5; }
+.disk-modal-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; margin-top: 14px; }
+.disk-modal-actions button {
+  background: transparent; border: 1px solid var(--line); border-radius: 8px; padding: 6px 11px;
+  cursor: pointer; color: var(--text); font-size: 13px;
+}
+.disk-modal-actions button:hover { background: var(--hover); }
+.disk-modal-actions button.btn-primary {
+  background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600;
+}
 .filelist { max-height: 46vh; overflow: auto; margin: 0 0 10px; border: 1px solid var(--line); border-radius: 8px; }
 .filelist button {
   display: block; width: 100%; text-align: left; background: transparent; border: 0; border-bottom: 1px solid var(--line);

@@ -14,7 +14,10 @@ final class BrowserViewModel {
         didSet {
             persist()
             reconcileLivePages()
-            if oldValue != selectedTabID { refreshSelectedProjectTree() }
+            if oldValue != selectedTabID {
+                refreshSelectedProjectTree()
+                checkSelectedDisk()
+            }
         }
     }
 
@@ -195,6 +198,12 @@ final class BrowserViewModel {
     func refreshSelectedProjectTree() {
         guard let tab = selectedTab else { return }
         Task { await tab.refreshProjectTree() }
+    }
+
+    /// Re-checks the selected tab's linked file on disk (tab switch / app activation).
+    func checkSelectedDisk() {
+        guard let tab = selectedTab else { return }
+        Task { await tab.checkDiskForChanges() }
     }
 
     // MARK: - Undo / Redo
