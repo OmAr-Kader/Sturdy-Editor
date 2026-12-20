@@ -34,7 +34,9 @@ preview.addEventListener('click', (e) => {
 /* ---------- Stats & autosave ---------- */
 let statsSeq = 0, statsCtl = null, statsTimer = 0;
 function paintStats(words, chars, lines) {
-  statsEl.innerHTML = `<span><b>${words.toLocaleString()}</b> words</span><span class="sep" aria-hidden="true"></span><span><b>${chars.toLocaleString()}</b> chars</span><span class="sep" aria-hidden="true"></span><span><b>${lines.toLocaleString()}</b> lines</span>`;
+  animateStatusResize(() => {
+    statsEl.innerHTML = `<span><b>${words.toLocaleString()}</b> words</span><span class="sep" aria-hidden="true"></span><span><b>${chars.toLocaleString()}</b> chars</span><span class="sep" aria-hidden="true"></span><span><b>${lines.toLocaleString()}</b> lines</span>`;
+  });
 }
 function localWords() {
   const text = ed.view.state.doc.toString();
@@ -51,7 +53,9 @@ async function updateStats() {
   const lines = doc.lines;
   if (hugeMode && !serverRoot) {
     // counting words locally would serialize the whole document; the helper does it when present
-    statsEl.innerHTML = `<span><b>${chars.toLocaleString()}</b> chars</span><span class="sep" aria-hidden="true"></span><span><b>${lines.toLocaleString()}</b> lines</span>`;
+    animateStatusResize(() => {
+      statsEl.innerHTML = `<span><b>${chars.toLocaleString()}</b> chars</span><span class="sep" aria-hidden="true"></span><span><b>${lines.toLocaleString()}</b> lines</span>`;
+    });
     return;
   }
   if (!serverRoot || !docSession) {

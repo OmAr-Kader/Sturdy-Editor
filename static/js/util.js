@@ -21,6 +21,42 @@ const cmpEl = $('#cmp');
 const cmpLabel = $('#cmpLabel');
 const cmpCopy = $('#cmpCopy');
 
+/* ---------- Status pill resize animation ----------
+   The footer pill is centered and its content changes constantly (stats, link chip, save status).
+   Its intrinsic width/height therefore snap on every update, making the whole bar jump. Run the
+   DOM update between two measurements and animate the pill from the old size to the new one. */
+const statusPill = document.querySelector('.status-in');
+let statusResizeTimer = 0;
+function animateStatusResize(update) {
+  if (!statusPill) { update(); return; }
+  const from = statusPill.getBoundingClientRect();
+  update();
+  clearTimeout(statusResizeTimer);
+  // Measure the intrinsic (auto) size with transitions off, then animate from the size on screen.
+  statusPill.style.transition = 'none';
+  statusPill.style.width = '';
+  statusPill.style.height = '';
+  const to = statusPill.getBoundingClientRect();
+  if (!from.width || (Math.abs(to.width - from.width) < 0.5 && Math.abs(to.height - from.height) < 0.5)) {
+    statusPill.style.transition = '';
+    statusPill.classList.remove('resizing');
+    return;
+  }
+  statusPill.style.width = from.width + 'px';
+  statusPill.style.height = from.height + 'px';
+  statusPill.classList.add('resizing');
+  statusPill.getBoundingClientRect();   // commit the start size before enabling the transition
+  statusPill.style.transition = 'width .22s var(--ease), height .22s var(--ease)';
+  statusPill.style.width = to.width + 'px';
+  statusPill.style.height = to.height + 'px';
+  statusResizeTimer = setTimeout(() => {
+    statusPill.style.transition = '';
+    statusPill.style.width = '';
+    statusPill.style.height = '';
+    statusPill.classList.remove('resizing');
+  }, 260);
+}
+
 /* ---------- The editor handles (created in editor.js / compare.js, used everywhere at call time) ---------- */
 var ed = null;    // the CodeMirror 6 editor handle (wrapper API: getValue, loadDocument, view, ...)
 var cmp = null;   // the compare view handle, created on first use of the Compare view

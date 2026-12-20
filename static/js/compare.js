@@ -45,7 +45,7 @@ let baselineMtime = null; // server tag for baseline
 let compareBuilt = null;  // { original, modified } the mounted compare view was built from
 let compareToken = 0;     // invalidates an async worker diff that resolved late
 let compareComputing = false;
-const LARGE_DIFF = 200000;   // combined characters above which the worker computes the diff
+const LARGE_DIFF = 200000;   // combined characters above which the helper diffs (the worker does the rest)
 
 const compareOk = () => !!(link && serverRoot);
 function validView(v) {
@@ -142,7 +142,8 @@ function applyView(v, syncCompare = true) {
     // when switching between Edit / Split / Preview.
     const leavingCompare = prevView === 'compare' && cmp;
     const sel = leavingCompare ? cmp.view.b.state.selection.main : null;
-    if (syncCompare && leavingCompare && cmp.getModifiedValue() !== ed.getValue()) {
+    // Both sides are CodeMirror Text: eq() compares content without materializing either document.
+    if (syncCompare && leavingCompare && !cmp.view.b.state.doc.eq(ed.view.state.doc)) {
       ed.setValue(cmp.getModifiedValue());
       if (serverRoot && docSession) {
         deltaBaseUnknown = true;
@@ -273,19 +274,22 @@ function buildCompareView(original, modified, changes) {
   updateCompareLabel();
 }
 
-// The initial diff runs off the main thread for large documents; the merge view is only mounted
-// once the changes are known. With the helper, the diff is computed on the helper from the
-// session mirror vs its flushed baseline — neither string is shipped anywhere. Without it, the
-// Web Worker path computes it. A failure falls back to the synchronous path.
+// The initial diff always runs off the main thread; the merge view is only mounted once the
+// changes are known. Large documents keep the helper's diff (session mirror vs flushed baseline,
+// computed on a blocking thread — neither string is shipped anywhere). Smaller ones use the
+// wrapper's Web Worker, which runs the same @codemirror/merge algorithm as the synchronous path,
+// so the bars and counts are identical — only the thread changes. A failure falls back to the
+// synchronous path.
 async function mountCompare() {
   const original = baseline || '';
   const modified = ed.getValue();
   const token = ++compareToken;
-  if (original.length + modified.length > LARGE_DIFF) {
+  const large = original.length + modified.length > LARGE_DIFF;
+  if (large || typeof CM6.computeDiff === 'function') {
     compareComputing = true;
-    cmpLabel.textContent = 'Computing diff…';
+    if (large) cmpLabel.textContent = 'Computing diff…';
     let changes = null;
-    if (serverRoot) {
+    if (large && serverRoot) {
       try {
         // every pending edit must be acked first: the diff must describe exactly the
         // document the page shows
@@ -365,7 +369,7 @@ function onCompareEdit(info) {
 let compareLangName = null;
 function refreshCompare() {
   if (app.dataset.view !== 'compare') return;
-  if (!cmp) return;   // a large worker diff is still running; it rechecks the text when it lands
+  if (!cmp) return;   // the initial diff is still running; it rechecks the text when it lands
   const text = ed.getValue();
   const original = baseline || '';
   if (original.length + text.length > LARGE_DIFF) {

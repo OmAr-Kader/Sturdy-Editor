@@ -352,6 +352,8 @@ button, select, input { font: inherit; color: inherit; }
 [data-mode="code"] .pane-preview { display: none; }
 [data-view="preview"] .panes { grid-template-columns: 1fr; }
 [data-view="preview"] .pane-edit { display: none; }
+/* Preview-only view uses the whole pane, like Edit-only does, instead of a centered 68ch column. */
+[data-view="preview"] .prose { max-width: none; margin: 0; }
 /* Large files: no Markdown preview (the rendered DOM would be huge); the editor spans the pane. */
 
 /* ---------- Editor (CodeMirror 6) ----------
@@ -484,6 +486,10 @@ button, select, input { font: inherit; color: inherit; }
   backdrop-filter: blur(24px) saturate(160%);
   pointer-events: auto;
 }
+/* While the pill animates its width, keep the content at its natural size so text never
+   reflows into extra lines inside the temporarily narrower box. */
+.status-in.resizing { overflow: hidden; }
+.status-in.resizing > * { flex-shrink: 0; }
 .status b { color: var(--text); font-weight: 600; }
 #stats { display: inline-flex; align-items: center; gap: 16px; }
 .status .sep { display: inline-block; width: 1px; height: 14px; background: var(--line); flex: none; }
