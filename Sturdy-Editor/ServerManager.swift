@@ -31,6 +31,12 @@ nonisolated struct HelperReply {
     let body: Data
 }
 
+/// The kind of path the helper was handed: "file" or "dir".
+struct OpenedPath: Sendable {
+    let path: String
+    let kind: String
+}
+
 // MARK: - XPC connection
 
 /// Calls resume a continuation at most once, even if both the reply and the error handler fire.
@@ -305,16 +311,15 @@ final class ServerManager {
                               body: try JSONSerialization.data(withJSONObject: json))
     }
 
-    /// Tells the server that the user opened this file (Finder / `open -a` / Terminal), which
-    /// approves it for reading and saving even outside the server's folders.
-    /// Returns the normalized absolute path the server will use for it.
-    func registerFile(_ path: String) async throws -> String {
+    /// Tells the helper the user opened this path (Finder / drop / panel). The helper decides whether
+    /// it is a file (and approves it) or a folder (which still needs `registerProject` to be approved).
+    func open(_ path: String) async throws -> OpenedPath {
         let reply = try await post("/api/open", json: ["path": path])
         let json = try? JSONSerialization.jsonObject(with: reply.body) as? [String: Any]
         guard json?["ok"] as? Bool == true, let abs = json?["path"] as? String else {
             throw ServerError.rejected((json?["error"] as? String) ?? "Unexpected response from the helper")
         }
-        return abs
+        return OpenedPath(path: abs, kind: (json?["kind"] as? String) ?? "file")
     }
 
     /// Registers a project folder chosen by the user in the native Open panel. The helper only

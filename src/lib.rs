@@ -90,6 +90,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/api/doc/open", post(api::doc_open))
         .route("/api/doc/delta", post(api::doc_delta))
         .route("/api/doc/text", post(api::doc_text))
+        .route("/api/doc/baseline", post(api::doc_baseline))
         .route("/api/doc/stats", post(api::doc_stats))
         .route("/api/doc/dirty", post(api::doc_dirty))
         .route("/api/doc/check", post(api::doc_check))

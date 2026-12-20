@@ -56,6 +56,23 @@ function validView(v) {
 
 async function readDisk() {
   if (link) {
+    // With a live session the helper holds the flushed baseline — exactly what /api/doc/diff
+    // compares against — so Compare never re-reads the file or normalizes it here.
+    if (serverRoot && docSession && docSession.alive) {
+      const chunks = [];
+      let offset = 0;
+      while (true) {
+        const part = await api('/api/doc/baseline', { client: clientId(), offset, length: BIG_CHUNK }, 15000);
+        if (typeof part.next !== 'number' || (part.next <= offset && !part.done)) {
+          throw new Error('The helper returned an invalid baseline chunk');
+        }
+        chunks.push(part.content || '');
+        offset = part.next;
+        if (part.done) break;
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+      return { text: chunks.join(''), mtime: null, readonly: false, reason: '' };
+    }
     // A large original is read with the same chunked /api/readrange reader the editor open uses.
     const meta = await api('/api/filemeta', { path: link.path }, 8000);
     if (meta.bytes > MAX_NATIVE_FILE_SIZE) {
@@ -209,7 +226,7 @@ async function reloadBaseline() {
   try {
     // Bring the session's flushed baseline in step with the disk as it is now, then re-read
     // the text for the right pane.
-    if (serverRoot) await resyncDocSession();
+    const open = serverRoot ? await resyncDocSession() : null;
     const disk = await readDisk();
     if (disk.readonly) setDocReadonly(true, disk.reason);
     setBaseline(disk.text, disk.mtime);   // refreshes the panes and recomputes the label
@@ -217,7 +234,9 @@ async function reloadBaseline() {
     // documentEdited(), minus its big-mode shortcut: this runs once per click, like the save path.
     const d = link && baseline !== null ? lfText(ed.getValue()) !== baseline : true;
     if (d !== dirty) { dirty = d; showLink(); }
-    setStatus(disk.readonly ? disk.reason : `Reloaded from disk at ${clock()}`);
+    const readonly = disk.readonly || !!(open && open.readonly);
+    const reason = disk.readonly ? disk.reason : ((open && open.reason) || '');
+    setStatus(readonly ? reason : `Reloaded from disk at ${clock()}`);
   } catch (err) {
     cmpLabel.textContent = prev;
     setStatus(`Compare: could not read the file on disk: ${err.message}`, true);

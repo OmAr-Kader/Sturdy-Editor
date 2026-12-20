@@ -717,6 +717,57 @@ mod tests {
     }
 
     #[test]
+    fn open_reports_kind_without_approving_folders() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+
+        // a file -> { ok, kind: "file", path } and it becomes readable through /api/read
+        let outside_file = std::env::temp_dir().join(format!("md-editor-open-file-{}.md", std::process::id()));
+        std::fs::write(&outside_file, "# open\n").unwrap();
+        let body = serde_json::json!({ "path": outside_file }).to_string();
+        let (s, _, b) = call("POST", "/api/open", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["ok"], true, "{b}");
+        assert_eq!(v["kind"], "file", "{b}");
+        assert_eq!(v["path"], outside_file.to_string_lossy().as_ref(), "{b}");
+        let (s, _, b) = call("POST", "/api/read", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("# open"), "{b}");
+
+        // a folder -> { ok, kind: "dir" } and it is NOT approved (a later /api/read of a file
+        // inside it outside the root still fails with 403)
+        let outside_dir = std::env::temp_dir().join(format!("md-editor-open-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let inside = outside_dir.join("secret.md");
+        std::fs::write(&inside, "secret").unwrap();
+        let folder_body = serde_json::json!({ "path": outside_dir }).to_string();
+        let (s, _, b) = call("POST", "/api/open", &JSON, &folder_body);
+        assert_eq!(s, 200, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["ok"], true, "{b}");
+        assert_eq!(v["kind"], "dir", "{b}");
+        assert_eq!(v["path"], outside_dir.to_string_lossy().as_ref(), "{b}");
+        let inside_body = serde_json::json!({ "path": inside }).to_string();
+        let (s, _, b) = call("POST", "/api/read", &JSON, &inside_body);
+        assert_eq!(s, 403, "{b}");
+        assert!(b.contains("\"outside\":true"), "{b}");
+
+        // an unsupported file type -> 400 "That file type is not supported"
+        let weird = dir().join("open-kind.weird");
+        std::fs::write(&weird, "x").unwrap();
+        let weird_body = serde_json::json!({ "path": weird }).to_string();
+        let (s, _, b) = call("POST", "/api/open", &JSON, &weird_body);
+        assert_eq!(s, 400, "{b}");
+        assert!(b.contains("That file type is not supported"), "{b}");
+
+        // a missing path -> 404
+        let missing = serde_json::json!({ "path": dir().join("open-kind-missing.md") }).to_string();
+        let (s, _, b) = call("POST", "/api/open", &JSON, &missing);
+        assert_eq!(s, 404, "{b}");
+    }
+
+    #[test]
     fn fileinfo_policy_and_reveal_refusals() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();
@@ -858,6 +909,57 @@ mod tests {
         // a second burst composes onto the recovered rev
         doc_delta_ok("sess-1", 1, serde_json::json!([{ "from": 0, "to": 0, "insert": ">> " }]), 16);
         assert_eq!(doc_text_all("sess-1"), ">> hello world!\n");
+    }
+
+    #[test]
+    fn doc_baseline_reads_the_flushed_baseline_in_chunks() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let f = dir().join("baseline.md");
+        let raw = format!("\u{feff}{}", "héllo wörld\r\n".repeat(400));
+        let expected = "héllo wörld\n".repeat(400);
+        std::fs::write(&f, raw).unwrap();
+        doc_open("baseline-1", Some(&f));
+
+        let read_baseline = |client: &str| -> String {
+            let mut out = String::new();
+            let mut offset = 0u64;
+            let mut chunks = 0;
+            loop {
+                let body = serde_json::json!({ "client": client, "offset": offset, "length": 4096 }).to_string();
+                let (s, _, b) = call("POST", "/api/doc/baseline", &JSON, &body);
+                assert_eq!(s, 200, "{b}");
+                let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+                out.push_str(v["content"].as_str().unwrap());
+                let next = v["next"].as_u64().unwrap();
+                let done = v["done"].as_bool().unwrap();
+                assert!(next > offset, "chunk made no progress: {v}");
+                offset = next;
+                chunks += 1;
+                if done {
+                    assert_eq!(offset as usize, out.len(), "{v}");
+                    break;
+                }
+                assert!(chunks < 100, "too many chunks");
+            }
+            assert!(chunks > 1, "expected multiple 4 KiB chunks");
+            out
+        };
+
+        // The baseline is the file text: LF-normalized, BOM stripped, read in chunks.
+        assert_eq!(read_baseline("baseline-1"), expected);
+
+        // After a delta the baseline is still the file, not the mirror.
+        let len16 = expected.encode_utf16().count();
+        doc_delta_ok("baseline-1", 0, serde_json::json!([{ "from": 0, "to": 0, "insert": "x" }]), len16 + 1);
+        assert_eq!(doc_text_all("baseline-1"), format!("x{expected}"));
+        assert_eq!(read_baseline("baseline-1"), expected);
+
+        // After a flush the baseline is the flushed text.
+        let body = serde_json::json!({ "client": "baseline-1", "path": f }).to_string();
+        let (s, _, b) = call("POST", "/api/doc/flush", &JSON, &body);
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(read_baseline("baseline-1"), format!("x{expected}"));
     }
 
     #[test]

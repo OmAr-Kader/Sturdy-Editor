@@ -411,6 +411,7 @@ async function resyncDocSession() {
   const prevAcked = lastAckedRev;
   const epoch = sessionEpoch;
   let unknownNow = wasUnknown;
+  let opened = null;
   try {
     const r = await requestDocOpen(path);
     if (sessionEpoch !== epoch) return;
@@ -418,6 +419,9 @@ async function resyncDocSession() {
     // during boot): adopting the session must not silently clear it.
     unknownNow = wasUnknown || deltaBaseUnknown;
     adoptDocSession(r);
+    // The open answer is also where the file's read-only state comes from now: Compare no longer
+    // re-reads the file to find out.
+    if (r.readonly) setDocReadonly(true, r.reason || '');
     if (unknownNow || prevAcked === null || r.rev !== prevAcked) {
       const mirror = await readSessionText(null, 0);
       if (docSession && docSession.path === (r.path || null)) {
@@ -426,6 +430,7 @@ async function resyncDocSession() {
         deltaBaseUnknown = true;
       }
     }
+    opened = r;
   } catch (err) {
     deltaBaseUnknown = unknownNow;
     markSessionDead();
@@ -434,6 +439,7 @@ async function resyncDocSession() {
     sessionBusy = false;
   }
   pumpDelta();
+  return opened;
 }
 
 // Waits (bounded) until every pending edit has been acked, so server-side views (Compare's

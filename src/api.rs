@@ -828,18 +828,24 @@ pub async fn open_file(State(st): St, req: Request) -> Res {
     let PathReq { path } = body(req).await?;
     let p = path.filter(|s| !s.trim().is_empty() && !s.contains('\0')).ok_or_else(|| ApiError::new(400, "Invalid path"))?;
     let abs = paths::resolve(&st.root, &p);
+    let meta = tokio::fs::metadata(&abs).await.map_err(io_err)?;
+
+    if meta.is_dir() {
+        // A folder is NOT approved here: that still requires the app's private dialog token
+        // (/api/project/open). This only tells the app which kind of path it was handed, so the
+        // shell never has to stat the filesystem itself.
+        return ok(json!({ "ok": true, "kind": "dir", "path": abs.to_string_lossy() }));
+    }
+    if !meta.is_file() {
+        return Err(ApiError::new(400, "That path is not a file"));
+    }
     if !has_allowed_ext(&abs) {
         return Err(ApiError::new(400, "That file type is not supported"));
-    }
-    match tokio::fs::metadata(&abs).await {
-        Ok(m) if m.is_file() => {}
-        Ok(_) => return Err(ApiError::new(400, "That path is not a file")),
-        Err(e) => return Err(io_err(e)),
     }
     approve(&st, abs.clone());
     *st.last_open.lock().unwrap() = Some(abs.clone());
     let _ = write_atomic(&last_file(), json!({ "path": abs.to_string_lossy() }).to_string().as_bytes());
-    ok(json!({ "ok": true, "path": abs.to_string_lossy() }))
+    ok(json!({ "ok": true, "kind": "file", "path": abs.to_string_lossy() }))
 }
 
 /// The page opened with ?open asks for the file handed over by the launcher. With several tabs
@@ -2226,6 +2232,20 @@ pub async fn doc_delta(State(st): St, req: Request) -> Res {
     ok(json!({ "rev": new_rev }))
 }
 
+/// One UTF-8 chunk of a rope, ending on a char boundary. `next` is the byte offset for the
+/// following request; `done` says the rope is exhausted.
+fn rope_chunk(rope: &ropey::Rope, offset: u64, length: usize) -> (String, u64, bool) {
+    let len = rope.len_bytes();
+    let offset = (offset as usize).min(len);
+    let mut end = (offset + length).min(len);
+    let start = rope.char_to_byte(rope.byte_to_char(end));
+    if start < end {
+        end = start;
+    }
+    let content = rope.get_byte_slice(offset..end).map(|s| s.to_string()).unwrap_or_default();
+    (content, end as u64, end >= len)
+}
+
 #[derive(Deserialize, Default)]
 struct DocTextReq {
     client: Option<String>,
@@ -2244,20 +2264,32 @@ pub async fn doc_text(State(st): St, req: Request) -> Res {
     drop(state);
     let offset = offset.unwrap_or(0);
     let wanted = length.unwrap_or(1024 * 1024).clamp(4096, 1024 * 1024);
-    let out = tokio::task::spawn_blocking(move || {
-        let len = rope.len_bytes();
-        let offset = (offset as usize).min(len);
-        let mut end = (offset + wanted).min(len);
-        // end on a char boundary: byte_to_char rounds into the char, char_to_byte back to its start
-        let start = rope.char_to_byte(rope.byte_to_char(end));
-        if start < end {
-            end = start;
-        }
-        let content = rope.get_byte_slice(offset..end).map(|s| s.to_string()).unwrap_or_default();
-        (content, end as u64, end >= len)
-    })
-    .await
-    .map_err(|_| ApiError::new(500, "Read failed"))?;
+    let out = tokio::task::spawn_blocking(move || rope_chunk(&rope, offset, wanted))
+        .await
+        .map_err(|_| ApiError::new(500, "Read failed"))?;
+    ok(json!({ "content": out.0, "next": out.1, "done": out.2 }))
+}
+
+#[derive(Deserialize, Default)]
+struct DocBaselineReq {
+    client: Option<String>,
+    offset: Option<u64>,
+    length: Option<usize>,
+}
+
+/// Chunked read of the flushed baseline — the file as opened, or the mirror at the last flush.
+/// Compare's right pane uses this instead of re-reading the file and normalizing it in the page;
+/// it is by construction the same text /api/doc/diff compares against.
+pub async fn doc_baseline(State(st): St, req: Request) -> Res {
+    let DocBaselineReq { client, offset, length } = body(req).await?;
+    let client = client.unwrap_or_default();
+    let sess = session_of(&st, &client)?;
+    let rope = sess.lock.lock().await.baseline_rope.clone();
+    let offset = offset.unwrap_or(0);
+    let wanted = length.unwrap_or(1024 * 1024).clamp(4096, 1024 * 1024);
+    let out = tokio::task::spawn_blocking(move || rope_chunk(&rope, offset, wanted))
+        .await
+        .map_err(|_| ApiError::new(500, "Read failed"))?;
     ok(json!({ "content": out.0, "next": out.1, "done": out.2 }))
 }
 

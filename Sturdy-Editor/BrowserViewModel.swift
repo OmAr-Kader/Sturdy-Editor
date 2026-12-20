@@ -266,27 +266,26 @@ final class BrowserViewModel {
     }
 
     private func openOne(_ url: URL) async {
-        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-        if isDir {
-            guard let path = await registerProject(url) else { return }
-            let opened = addTab(projectPath: path)
-            await removeBlankTabs(except: opened)
+        guard let opened = await register(url) else { return }
+        if opened.kind == "dir" {
+            guard let path = await registerProject(opened.path) else { return }
+            let tab = addTab(projectPath: path)
+            await removeBlankTabs(except: tab)
             return
         }
-        guard let path = await register(url) else { return }
-        if let existing = await tab(showing: path) {
+        if let existing = await tab(showing: opened.path) {
             selectTab(existing)
             return
         }
-        let opened = addTab(openFile: path)
-        await removeBlankTabs(except: opened)
+        let tab = addTab(openFile: opened.path)
+        await removeBlankTabs(except: tab)
     }
 
-    /// Approves the file with the helper and returns the path the helper will use; alerts and
-    /// returns nil when it refuses (unsupported type, unreadable, ...).
-    private func register(_ url: URL) async -> String? {
+    /// Hands the path to the helper and returns its kind and normalized path; alerts and returns
+    /// nil when it refuses (unsupported type, unreadable, ...).
+    private func register(_ url: URL) async -> OpenedPath? {
         do {
-            return try await ServerManager.shared.registerFile(url.standardizedFileURL.path)
+            return try await ServerManager.shared.open(url.standardizedFileURL.path)
         } catch {
             let alert = NSAlert()
             alert.messageText = "Could not open \(url.lastPathComponent)"
@@ -297,12 +296,12 @@ final class BrowserViewModel {
         }
     }
 
-    private func registerProject(_ url: URL) async -> String? {
+    private func registerProject(_ path: String) async -> String? {
         do {
-            return try await ServerManager.shared.registerProject(url.standardizedFileURL.path)
+            return try await ServerManager.shared.registerProject(path)
         } catch {
             let alert = NSAlert()
-            alert.messageText = "Could not open \(url.lastPathComponent)"
+            alert.messageText = "Could not open \((path as NSString).lastPathComponent)"
             alert.informativeText = error.localizedDescription
             alert.alertStyle = .warning
             alert.runModal()
@@ -345,27 +344,26 @@ final class BrowserViewModel {
             }
 
             guard let url = await Self.chooseFile() else { return }     // cancelled
-            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            if isDir {
-                guard let path = await registerProject(url) else { return }
+            guard let opened = await register(url) else { return }
+            if opened.kind == "dir" {
+                guard let path = await registerProject(opened.path) else { return }
                 selectTab(target)
                 await target.openProject(path)
                 Self.bringAppForward()
                 return
             }
-            guard let path = await register(url) else { return }
-
-            if let existing = await tab(showing: path, excluding: target) {
-                if created {                       // the placeholder this click added has no use now
-                    await target.clearStoredState()
-                    selectTab(existing)
-                    removeTab(target)
-                } else {
-                    selectTab(existing)
-                }
-            } else {
+            guard let existing = await tab(showing: opened.path, excluding: target) else {
                 selectTab(target)
-                await target.openFile(path)
+                await target.openFile(opened.path)
+                Self.bringAppForward()
+                return
+            }
+            if created {                           // the placeholder this click added has no use now
+                await target.clearStoredState()
+                selectTab(existing)
+                removeTab(target)
+            } else {
+                selectTab(existing)
             }
             Self.bringAppForward()
         }
