@@ -1554,11 +1554,15 @@ pub async fn name_check(State(st): St, req: Request) -> Res {
     let NameCheckReq { path, base, ext } = body(req).await?;
     let base = base.unwrap_or_default();
     let ext = ext.unwrap_or_default();
-    if let Some(problem) = base_problem(&base) {
-        return ok(json!({ "ok": false, "problem": problem }));
-    }
     let name = if ext.is_empty() { base.clone() } else { format!("{base}.{ext}") };
-    if let Some(problem) = full_name_problem(&name) {
+    // With an extension, `base` is the typed part (200-char cap) and `name` is the full file name.
+    // Without one (the tree and the toolbar rename field), `base` is already the full name.
+    let problem = if ext.is_empty() {
+        full_name_problem(&name)
+    } else {
+        base_problem(&base).or_else(|| full_name_problem(&name))
+    };
+    if let Some(problem) = problem {
         return ok(json!({ "ok": false, "problem": problem }));
     }
     let abs = to_abs_any(&st, path)?;

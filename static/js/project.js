@@ -734,7 +734,7 @@ async function applyPathRename(oldAbs, newAbs, isDir, notifyApp) {
       link = { kind: 'server', path: next, name: baseName(next) };
       if (docSession) docSession.path = next;
       setDocExt(extOf(link.name));
-      nameInput.value = stripExt(link.name);
+      nameInput.value = link.name;
       fitName();
       store.set(KEYS.name, nameInput.value);
       resetRenameState();

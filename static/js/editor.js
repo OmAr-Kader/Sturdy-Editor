@@ -485,6 +485,7 @@ function afterFontSizeChange(_fs, anchor) {
       const delta = (top - rect.top) - item.caretOffsetY;
       if (Math.abs(delta) > 0.5) view.scrollDOM.scrollTop += delta;
     }
+    if (typeof markWideBlocks === 'function') markWideBlocks();
     restorePreviewScrollAnchor(current.preview);
   });
 }

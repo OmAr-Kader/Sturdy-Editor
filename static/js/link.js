@@ -9,6 +9,10 @@ function safeName() {
   return stripExt(nameInput.value.trim() || 'untitled').replace(/[\\/:*?"<>|]+/g, '-');
 }
 
+function safeFileName() {
+  return fullDocName(nameInput.value).replace(/[\\/:*?"<>|]+/g, '-');
+}
+
 function download(filename, text, type) {
   const blob = new Blob([text], { type });
   const url = URL.createObjectURL(blob);
@@ -69,7 +73,7 @@ function syncMedia() {
 }
 
 function updateTitle() {
-  const n = link ? link.name : (nameInput.value.trim() || 'untitled') + '.' + docExt;
+  const n = link ? link.name : fullDocName(nameInput.value);
   document.title = (dirty ? '• ' : '') + n;
 }
 
@@ -109,9 +113,10 @@ function showLink() {
 
 
 /* ---------- Renaming a linked file ----------
-   Typing never unlinks the document. The ✓ / ✗ pair after the name field is the only way to
-   commit: ✓ saves the current text as a NEW file in the linked file's folder (never overwriting
-   an existing file) and moves the link there; ✗ puts the old name back. */
+   The name field shows the full file name, extension included, so the extension can be changed
+   too. Typing never unlinks the document. The ✓ / ✗ pair after the name field is the only way to
+   commit: ✓ renames the file on disk (never overwriting an existing file) and moves the link
+   there; ✗ puts the old name back. */
 const nameOkBtn = $('#nameOk');
 const nameCancelBtn = $('#nameCancel');
 const renameActions = $('#renameActions');
@@ -121,18 +126,20 @@ let renameCheckSeq = 0;
 let renameBusy = false;
 let renameProblem = '';
 
-const nameBaseValue = () => nameInput.value.trim();
+const nameFieldValue = () => nameInput.value.trim();
 
 function candidateFileName() {
-  return stripExt(nameBaseValue() || 'untitled') + '.' + docExt;
+  const name = nameFieldValue();
+  if (!link) return fullDocName(name);
+  return name || ('untitled.' + docExt);
 }
 
 function oldNameValue() {
-  return link ? stripExt(link.name) : (renameOriginal ?? nameInput.value);
+  return link ? link.name : (renameOriginal ?? nameInput.value);
 }
 
 function renameChanged() {
-  return nameBaseValue() !== oldNameValue();
+  return nameFieldValue() !== oldNameValue();
 }
 
 function setRenameState(problem = '', checking = false) {
@@ -147,7 +154,7 @@ function setRenameState(problem = '', checking = false) {
   nameInput.classList.toggle('bad', !!renameProblem && changed);
   nameInput.classList.toggle('good', valid);
   nameOkBtn.title = renameProblem
-    || (checking ? 'Checking the name…' : (changed ? `Save a copy as ${candidateFileName()}` : 'The name has not changed'));
+    || (checking ? 'Checking the name…' : (changed ? `Rename to ${candidateFileName()}` : 'The name has not changed'));
   nameCancelBtn.title = changed ? `Keep ${link ? link.name : 'the current name'}` : 'The name has not changed';
 }
 
@@ -161,14 +168,22 @@ function resetRenameState() {
 function scheduleRenameCheck() {
   clearTimeout(renameCheckTimer);
   const seq = ++renameCheckSeq;
-  const base = nameBaseValue();
-  if (!link || !serverRoot || !renameChanged()) { setRenameState('', false); return; }
+  const base = nameFieldValue();
+  if (!renameChanged()) { setRenameState('', false); return; }
+  if (!link) {
+    const ext = extOf(base);
+    if (base && ext && !isKnownExt(ext)) { setRenameState('That file type is not supported', false); return; }
+    setRenameState('', false);
+    return;
+  }
+  if (!serverRoot) { setRenameState('', false); return; }
   setRenameState('', true);
   renameCheckTimer = setTimeout(async () => {
     try {
-      const r = await api('/api/namecheck', { path: link.path, base, ext: docExt }, 5000);
+      const r = await api('/api/namecheck', { path: link.path, base, ext: '' }, 5000);
       if (seq !== renameCheckSeq) return;
       if (!r.ok) { setRenameState(r.problem || 'That name is not allowed', false); return; }
+      if (!isKnownExt(extOf(r.name))) { setRenameState('That file type is not supported', false); return; }
       setRenameState(r.exists ? 'A file with that name already exists' : '', false);
     } catch (err) {
       if (seq !== renameCheckSeq) return;
@@ -179,10 +194,25 @@ function scheduleRenameCheck() {
 
 async function commitRename() {
   if (renameBusy) return;
-  const base = nameBaseValue();
+  const name = nameFieldValue();
   if (!link) {
-    // Unlinked: the name is only the title used by Save/Export. Accept it.
-    renameOriginal = base;
+    // Unlinked: the name is only the title used by Save/Export, but the extension still picks
+    // the document type (Markdown vs code) and the extension Save/Export appends.
+    let next = name || ('untitled.' + docExt);
+    const ext = extOf(next);
+    if (!ext) {
+      next = fullDocName(next);
+    } else if (!isKnownExt(ext)) {
+      setRenameState('That file type is not supported', false);
+      setStatus('That file type is not supported', true);
+      return;
+    }
+    nameInput.value = next;
+    fitName();
+    if (ext && ext !== docExt) { setDocExt(ext); render(); }
+    updateTitle();
+    scheduleSave();
+    renameOriginal = next;
     setRenameState('', false);
     nameInput.blur();
     return;
@@ -193,8 +223,13 @@ async function commitRename() {
   setRenameState('', false);
   try {
     await syncSessionForSave();
-    const check = await api('/api/namecheck', { path: link.path, base, ext: docExt }, 5000);
+    const check = await api('/api/namecheck', { path: link.path, base: name, ext: '' }, 5000);
     if (!check.ok) { setRenameState(check.problem, false); setStatus(check.problem, true); return; }
+    if (!isKnownExt(extOf(check.name))) {
+      setRenameState('That file type is not supported', false);
+      setStatus('That file type is not supported', true);
+      return;
+    }
     if (check.exists) { setRenameState('A file with that name already exists', false); return; }
     const oldFull = fullPath(link.path);
     // A real rename on disk: the old name disappears, so renaming back to it works and the
@@ -206,6 +241,10 @@ async function commitRename() {
     if (err.status === 409) {
       setStatus('A file with that name already exists — nothing was overwritten', true);
       setRenameState('A file with that name already exists', false);
+    } else if (err.status === 400) {
+      const problem = err.message || 'That name is not allowed';
+      setStatus(problem, true);
+      setRenameState(problem, false);
     } else {
       setStatus(`Could not rename: ${err.message || err}`, true);
     }
@@ -217,7 +256,7 @@ async function commitRename() {
 
 function cancelRename() {
   if (renameBusy) return;
-  nameInput.value = link ? stripExt(link.name) : (renameOriginal ?? nameInput.value);
+  nameInput.value = link ? link.name : (renameOriginal ?? nameInput.value);
   fitName();
   updateTitle();
   scheduleSave();

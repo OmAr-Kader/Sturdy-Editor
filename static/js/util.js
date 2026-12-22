@@ -8,7 +8,6 @@
 const $ = (s) => document.querySelector(s);
 const app = $('#app');
 const edHost = $('#edStack');   // .editor-stack: the CodeMirror 6 editor mounts here (js/editor.js)
-const extEl = document.querySelector('.file .ext');
 const saveBtn = $('#btnSave');
 const preview = $('#preview');
 const previewPane = $('#previewPane');
@@ -203,6 +202,15 @@ const extOf = (name) => { const m = /\.([A-Za-z0-9]+)$/.exec(name || ''); return
 const isKnownExt = (e) => MD_EXTS.includes(e) || e in CODE_EXTS;
 let docExt = 'md';                    // extension of the document being edited (new documents are .md)
 let codeLang = null;                  // set when docExt is a code type, otherwise null (Markdown mode)
+
+// The full name shown in the toolbar field. Older builds stored only the base name, so append the
+// document extension when the stored name does not already end with a known one.
+function fullDocName(name) {
+  const n = (name || '').trim();
+  if (!n) return 'untitled.' + docExt;
+  if (isKnownExt(extOf(n))) return n;
+  return (n.replace(/\.+$/, '') || 'untitled') + '.' + docExt;
+}
 
 // Identity of the document in this tab, used to reject undo history saved for another file.
 // In server mode it is the full link path; in no-server mode docOf holds the same value.

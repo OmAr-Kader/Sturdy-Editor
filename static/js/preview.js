@@ -311,6 +311,7 @@ function applyPreviewBlocks(blocks) {
   else preview.appendChild(frag);
   activateMedia(preview);        // start loads only once attached (WebKit drops earlier ones)
   previewBlocks = prev.slice(0, start).concat(added, prev.slice(oldEnd));
+  markWideBlocks();
 }
 
 /* The quiet "…" markers shown when a large document's preview is windowed around the caret. */
@@ -345,6 +346,59 @@ function clearPreviewEdges() {
   previewEdgeBottom = null;   // the nodes themselves are gone with the pane's content
 }
 
+/* Preview-only view: tables and code blocks wider than the centered 68ch column get just enough
+   width for their content (capped at the pane), aligned at the start. Measure at the column width
+   (temporarily unmarking) so a block can shrink back when the pane grows or its content gets
+   shorter. */
+function markWideBlocks() {
+  if (!preview) return;
+  preview.classList.remove('preview-has-wide');
+  const blocks = [];
+  for (const el of preview.children) {
+    if (el.tagName === 'TABLE' || el.classList.contains('codeblock')) blocks.push(el);
+  }
+  for (const el of blocks) {
+    el.classList.remove('preview-wide');
+    el.style.removeProperty('--preview-wide-w');
+    el.style.removeProperty('--preview-wide-ml');
+  }
+  if (app.dataset.view !== 'preview' || !blocks.length || previewPane.clientWidth <= 0) return;
+  const wide = [];
+  for (const el of blocks) {
+    const scroller = el.tagName === 'TABLE' ? el : el.querySelector('pre');
+    if (!scroller || scroller.scrollWidth <= scroller.clientWidth + 1) continue;
+    const naturalWidth = scroller.scrollWidth + Math.max(0, scroller.offsetWidth - scroller.clientWidth);
+    wide.push({ el, naturalWidth });
+  }
+  if (!wide.length) return;
+  preview.classList.add('preview-has-wide');
+  const padX = parseFloat(getComputedStyle(preview).paddingLeft) || 0;
+  const paneRect = previewPane.getBoundingClientRect();
+  const paneLeft = paneRect.left + previewPane.clientLeft;
+  const paneWidth = previewPane.clientWidth;
+  const paneRight = paneLeft + paneWidth;
+  const proseRect = preview.getBoundingClientRect();
+  const proseLeft = proseRect.left + padX;
+  for (const { el, naturalWidth } of wide) {
+    const width = Math.min(naturalWidth, paneWidth);
+    const marginLeft = proseLeft + width > paneRight + 0.5 ? paneLeft - proseLeft : 0;
+    el.style.setProperty('--preview-wide-w', width + 'px');
+    el.style.setProperty('--preview-wide-ml', marginLeft + 'px');
+    el.classList.add('preview-wide');
+  }
+}
+
+let wideResizeFrame = 0;
+function scheduleMarkWideBlocks() {
+  if (wideResizeFrame) return;
+  wideResizeFrame = requestAnimationFrame(() => {
+    wideResizeFrame = 0;
+    markWideBlocks();
+  });
+}
+if (window.ResizeObserver) new ResizeObserver(scheduleMarkWideBlocks).observe(previewPane);
+window.addEventListener('resize', scheduleMarkWideBlocks);
+
 let previewSeq = 0;
 async function renderPreview(aroundOverride = null) {
   const seq = ++previewSeq;
@@ -370,6 +424,7 @@ async function renderPreview(aroundOverride = null) {
       clearPreviewEdges();
       enhance(preview);
       activateMedia(preview);
+      markWideBlocks();
       return;
     }
     setPreviewEdges(!!r.moreTop, !!r.moreBottom);

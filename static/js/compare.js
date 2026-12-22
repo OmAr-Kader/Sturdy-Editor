@@ -181,6 +181,7 @@ function applyView(v, syncCompare = true) {
       }
     }
   }
+  if (typeof markWideBlocks === 'function') markWideBlocks();
 }
 async function setView(view, persist = true) {
   if (persist) { wanted = view; store.set(viewKey(), view); }

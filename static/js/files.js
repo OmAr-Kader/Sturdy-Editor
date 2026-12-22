@@ -47,7 +47,7 @@ async function saveAsServer() {
   if (dialogOpen) return;
   dialogOpen = true;
   try {
-    const r = await api('/api/picksave', { name: safeName() + '.' + docExt, ext: docExt });
+    const r = await api('/api/picksave', { name: safeFileName(), ext: docExt });
     if (r.cancelled) return;
     wanted = r.path;
     overwrite = !r.appended;   // the OS panel already asked about overwriting this exact name
@@ -71,7 +71,7 @@ async function saveAsServer() {
   link = { kind: 'server', path: data.path, name: baseName(data.path) };
   saveCursorNow();   // remember the caret under the new path too
   setDocExt(extOf(link.name)); render();
-  nameInput.value = stripExt(link.name);
+  nameInput.value = link.name;
   fitName();
   store.set(KEYS.name, nameInput.value);
   resetRenameState();
@@ -120,7 +120,7 @@ async function saveMd(saveAs = false) {
       return; // never fall back to a silent download after a real error
     }
     const text = withEol(ed.getValue());
-    download(safeName() + '.' + docExt, text, codeLang ? 'text/plain;charset=utf-8' : 'text/markdown;charset=utf-8');
+    download(safeFileName(), text, codeLang ? 'text/plain;charset=utf-8' : 'text/markdown;charset=utf-8');
     setStatus(
       'Not linked to a file, so a copy was downloaded. Click the "Not linked" chip to see how to enable Save in place.',
       true
@@ -245,11 +245,11 @@ function askYesNo(title, message, okLabel = 'OK') {
   });
 }
 
-// The name the editor's language detection runs on: the linked file, or "untitled.<docExt>".
+// The name the editor's language detection runs on: the linked file, or the full name in the field.
 // The CODE_EXTS map above stays the source of truth for which files open as code; the actual
 // language NAME is resolved by the wrapper's detectLanguage() from this file name.
 function editorFilename() {
-  return link ? link.name : (nameInput.value.trim() || 'untitled') + '.' + docExt;
+  return link ? link.name : fullDocName(nameInput.value);
 }
 
 // Switches between Markdown mode (editor + preview) and code mode (editor only) by file extension.
@@ -258,7 +258,6 @@ function setDocExt(ext) {
   docExt = isKnownExt(ext) ? ext : 'md';
   codeLang = CODE_EXTS[docExt] || null;
   app.dataset.mode = codeLang ? 'code' : 'md';
-  extEl.textContent = '.' + docExt;
   saveBtn.textContent = codeLang ? 'Save' : 'Save .md';
   ed.setPlaceholder(codeLang ? '' : 'Write Markdown here…');
   ed.view.contentDOM.setAttribute('aria-label', codeLang ? 'Source code' : 'Markdown source');
@@ -323,7 +322,7 @@ async function applyDocument(original, fileName, newLink, mtime = null, alreadyL
   setHugeMode(ed.view.state.doc.length >= BIG_LIMIT);
   docReady = true;
   setDocReadonly(!!(flags && flags.readonly), (flags && flags.reason) || '');
-  nameInput.value = stripExt(fileName);
+  nameInput.value = fileName;
   fitName();
   resetRenameState();
   resetScroll();

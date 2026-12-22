@@ -417,6 +417,11 @@ mod tests {
         assert_eq!(s, 200, "{out}");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["name"], "folder");
+        // A full name (no appended extension) uses the full-name limit, not the 200-char base cap.
+        let long_full = "a".repeat(201);
+        let v = check(&long_full, "");
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["name"], long_full);
 
         // /api/rename now refuses a name Windows cannot create, with the same message.
         let body = serde_json::json!({ "path": f, "newName": "a:b.md" }).to_string();

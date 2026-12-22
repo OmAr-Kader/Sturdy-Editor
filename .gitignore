@@ -100,3 +100,5 @@ codemirror6/vendor/cm-diff-worker.js
 examples
 Sturdy-Editor.dmg
 build_dmg.sh
+repomix.config.json
+project-tree.md

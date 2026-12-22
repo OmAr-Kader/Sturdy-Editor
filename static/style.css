@@ -178,7 +178,6 @@ button, select, input { font: inherit; color: inherit; }
 }
 .name:hover { border-color: var(--line); }
 .name:focus { border-color: var(--accent); outline: none; }
-.ext { color: var(--muted); font-family: var(--mono); font-size: 12px; margin-left: -8px; }
 .rename-actions { display: inline-flex; align-items: center; gap: 1px; margin-left: 4px; align-self: center; }
 .rename-actions[hidden] { display: none; }
 .rename-actions button {
@@ -352,8 +351,25 @@ button, select, input { font: inherit; color: inherit; }
 [data-mode="code"] .pane-preview { display: none; }
 [data-view="preview"] .panes { grid-template-columns: 1fr; }
 [data-view="preview"] .pane-edit { display: none; }
-/* Preview-only view uses the whole pane, like Edit-only does, instead of a centered 68ch column. */
-[data-view="preview"] .prose { max-width: none; margin: 0; }
+/* Preview-only view keeps the centered 68ch reading column. Small tables and code blocks shrink to
+   their content; wide ones get just enough width (capped at the pane), aligned at the start
+   (preview.js marks them .preview-wide and sets the breakout geometry). */
+[data-view="preview"] .prose > table,
+[data-view="preview"] .prose > .codeblock {
+  width: fit-content;
+  max-width: 100%;
+}
+/* When the document has a wide table/code block, the whole reading column moves to the leading
+   edge instead of staying centered. */
+[data-view="preview"] .prose.preview-has-wide {
+  margin-left: 0;
+  margin-right: auto;
+}
+[data-view="preview"] .prose > .preview-wide {
+  width: var(--preview-wide-w, auto);
+  max-width: none;
+  margin-left: var(--preview-wide-ml, 0);
+}
 /* Large files: no Markdown preview (the rendered DOM would be huge); the editor spans the pane. */
 
 /* ---------- Editor (CodeMirror 6) ----------
@@ -703,6 +719,9 @@ button, select, input { font: inherit; color: inherit; }
   .pane { border: 0; border-radius: 0; }
   .pane-preview { overflow: visible; background: #fff; }
   .prose { max-width: none; padding: 0; }
+  [data-view="preview"] .prose > table,
+  [data-view="preview"] .prose > .codeblock { width: auto !important; max-width: none !important; }
+  [data-view="preview"] .prose > .preview-wide { width: auto !important; margin-left: 0 !important; }
 }
 
 /* ---------- File link chip & save status ---------- */

@@ -284,7 +284,7 @@ async function restoreSessionDraft() {
     baselineMtime = r.mtime || null;
     dirty = !!r.dirty;
     setDocExt(extOf(r.name));
-    nameInput.value = stripExt(r.name);
+    nameInput.value = r.name;
     fitName();
     resetRenameState();
     resetScroll();
@@ -336,6 +336,10 @@ async function restoreSessionDraft() {
 
 function bootApp() {
   setDocExt(store.get(KEYS.ext) || 'md');
+  // The name field must be populated before the first loadDocument so editorFilename() (language
+  // detection) sees the restored extension, not the HTML default.
+  nameInput.value = fullDocName(store.get(KEYS.name));
+  fitName();
   // First paint: with the helper, a tab that will show a file starts EMPTY — the placeholder
   // must never flash before the file (or its loading progress) arrives. A fresh tab keeps the
   // sample; without the helper, today's localStorage draft loads.
@@ -358,8 +362,6 @@ function bootApp() {
   docReady = !serverLikely() || !fileExpected;
   if (!serverLikely()) restoreHistoryState();
   setHugeMode(ed.view.state.doc.length >= BIG_LIMIT);
-  nameInput.value = store.get(KEYS.name) || 'untitled';
-  fitName();
   resetRenameState();
   updateTitle();
   wanted = store.get(viewKey()) || '';
